@@ -1,0 +1,353 @@
+"""Project knowledge loader — two-tier loading model.
+
+Knowledge files are partitioned into two tiers:
+- Primary (all files without knowledge_level: detail): loaded directly from disk
+  at project start. Not indexed in the database.
+- Detail (knowledge_level: detail): indexed in DB with metadata + summary only.
+  Content is NOT loaded automatically — agent loads on demand via knowledge_rw load.
+
+Dynamic loading allows the agent to bring detail files into context mid-conversation.
+Unloading happens when the associated task completes or on explicit unload.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import frontmatter
+
+MAX_FILE_SIZE = 512 * 1024  # 512 KB per file
+
+_CROSS_REF_RE = re.compile(r"\[\[([^\]]+)\]\]")
+
+CATEGORY_PRIORITY = ["domain", "technical", "skills", "system"]
+
+_log = logging.getLogger("agent_core.knowledge")
+
+
+@dataclass
+class KnowledgeEntry:
+    knowledge_id: str
+    slug: str
+    title: str
+    fs_path: str
+    category: str
+    cross_references: list[str]
+    word_count: int
+    knowledge_level: str = "auto"
+    parent_slug: str | None = None
+    children_slugs: list[str] = field(default_factory=list)
+    summary: str = ""
+    depth: int = 0
+
+
+@dataclass
+class DynamicLoadRecord:
+    slug: str
+    loaded_at_turn: int
+    task_id: str | None  # associated task; released when task completes
+
+
+@dataclass
+class KnowledgeContextResult:
+    loaded_entries: list[KnowledgeEntry] = field(default_factory=list)
+    loaded_content: dict[str, str] = field(default_factory=dict)  # slug -> content (static)
+    overflow_slugs: list[str] = field(default_factory=list)  # files too large to load
+    overflow_entries: dict[str, KnowledgeEntry] = field(default_factory=dict)  # metadata for overflow files
+    # Hierarchy additions
+    deferred_entries: dict[str, KnowledgeEntry] = field(default_factory=dict)  # detail files
+    dynamically_loaded: dict[str, str] = field(default_factory=dict)  # slug -> content (dynamic)
+    dynamic_records: dict[str, DynamicLoadRecord] = field(default_factory=dict)
+
+
+def _category_sort_key(category: str) -> int:
+    try:
+        return CATEGORY_PRIORITY.index(category)
+    except ValueError:
+        return len(CATEGORY_PRIORITY)
+
+
+def _matches_filter(slug: str, category: str, filters: list[str]) -> bool:
+    """Return True if the entry matches any of the filter patterns."""
+    for f in filters:
+        if f.endswith("/*"):
+            prefix = f[:-2]
+            if category == prefix or slug.startswith(f"{prefix}/"):
+                return True
+        elif f == slug or f == category:
+            return True
+    return False
+
+
+async def load_project_context(
+    project_id: str,
+    db_session: Any,
+    cache: Any,
+    knowledge_filter: list[str] | None = None,
+    knowledge_dir: str | Path | None = None,
+) -> KnowledgeContextResult:
+    """Load project knowledge using a two-tier model.
+
+    Tier 1 — Primary files: read directly from disk (knowledge_dir).
+        All .md files in the knowledge directory that do NOT have
+        knowledge_level: detail in frontmatter are loaded in full.
+
+    Tier 2 — Detail files: indexed in DB, only metadata+summary exposed.
+        Agent loads content on demand via knowledge_rw load.
+    """
+    result = KnowledgeContextResult()
+
+    # --- Tier 1: Load primary files directly from disk ---
+    if knowledge_dir:
+        kdir = Path(knowledge_dir)
+        if kdir.exists():
+            primary_entries = await _load_primary_from_disk(kdir, knowledge_filter)
+            for entry, content in primary_entries:
+                result.loaded_entries.append(entry)
+                result.loaded_content[entry.slug] = content
+
+    # --- Tier 2: Detail files from DB (deferred, on-demand) ---
+    cached = await cache.get_or_load(project_id, db_session)
+    entries = cached.entries
+
+    if knowledge_filter:
+        entries = [e for e in entries if _matches_filter(e.slug, e.category, knowledge_filter)]
+
+    for entry in entries:
+        # Current indexes contain detail files only. Keep this compatibility path
+        # for callers/tests backed by older caches that still contain primary rows.
+        if knowledge_dir is None and entry.knowledge_level != "detail":
+            content = cached.content.get(entry.slug)
+            if content is None and entry.slug not in cached.content:
+                content = await _try_read_file(entry)
+            if content is not None:
+                result.loaded_entries.append(entry)
+                result.loaded_content[entry.slug] = content
+            elif entry.slug in cached.content and not entry.fs_path:
+                # Legacy caches used None without a path as an oversized-file
+                # sentinel. Preserve that behavior for callers that still use it.
+                result.overflow_slugs.append(entry.slug)
+                result.overflow_entries[entry.slug] = entry
+            elif entry.fs_path and Path(entry.fs_path).exists() and Path(entry.fs_path).stat().st_size > MAX_FILE_SIZE:
+                result.overflow_slugs.append(entry.slug)
+                result.overflow_entries[entry.slug] = entry
+            continue
+        result.deferred_entries[entry.slug] = entry
+
+    result.loaded_entries.sort(key=lambda entry: (_category_sort_key(entry.category), entry.slug))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Dynamic loading / unloading
+# ---------------------------------------------------------------------------
+
+
+def load_dynamic_entry(
+    result: KnowledgeContextResult,
+    slug: str,
+    content: str,
+    current_turn: int,
+    task_id: str | None = None,
+) -> None:
+    """Load a detail file into dynamic context."""
+    if slug in result.dynamically_loaded:
+        return
+    result.dynamically_loaded[slug] = content
+    result.dynamic_records[slug] = DynamicLoadRecord(
+        slug=slug,
+        loaded_at_turn=current_turn,
+        task_id=task_id,
+    )
+    result.deferred_entries.pop(slug, None)
+
+
+def unload_dynamic_entry(result: KnowledgeContextResult, slug: str) -> bool:
+    """Remove a dynamically loaded file from context. Returns True if removed."""
+    content = result.dynamically_loaded.pop(slug, None)
+    result.dynamic_records.pop(slug, None)  # always clean up, even if content was empty
+    return content is not None
+
+
+def unload_by_task(result: KnowledgeContextResult, task_id: str) -> list[str]:
+    """Release all dynamic knowledge associated with a completed task."""
+    unloaded: list[str] = []
+    for slug, record in list(result.dynamic_records.items()):
+        if record.task_id == task_id:
+            unload_dynamic_entry(result, slug)
+            unloaded.append(slug)
+    return unloaded
+
+
+def unload_all_dynamic(result: KnowledgeContextResult) -> list[str]:
+    """Release all dynamic knowledge (conversation end or topic switch)."""
+    unloaded = list(result.dynamically_loaded.keys())
+    for slug in unloaded:
+        unload_dynamic_entry(result, slug)
+    return unloaded
+
+
+def refresh_dynamic_entry(
+    result: KnowledgeContextResult,
+    slug: str,
+    new_content: str,
+) -> bool:
+    """Refresh a dynamically loaded file's content. Returns True if refreshed."""
+    if slug not in result.dynamically_loaded:
+        return False
+    result.dynamically_loaded[slug] = new_content
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Context update (called after knowledge_rw write)
+# ---------------------------------------------------------------------------
+
+
+def update_context_file(result: KnowledgeContextResult, slug: str, new_content: str) -> None:
+    """Update a single file in an already-loaded context."""
+    if slug in result.dynamically_loaded:
+        result.dynamically_loaded[slug] = new_content
+    else:
+        result.loaded_content[slug] = new_content
+        if slug in result.overflow_slugs:
+            result.overflow_slugs.remove(slug)
+            if not any(e.slug == slug for e in result.loaded_entries):
+                # Reuse the real DB-backed entry captured at load time instead of
+                # fabricating one with an empty knowledge_id
+                entry = result.overflow_entries.pop(slug, None)
+                if entry is not None:
+                    entry.word_count = len(new_content.split())
+                    result.loaded_entries.append(entry)
+                else:
+                    # Compatibility for older callers that tracked only a slug.
+                    result.loaded_entries.append(KnowledgeEntry(
+                        knowledge_id=f"memory:{slug}",
+                        slug=slug,
+                        title=slug.rsplit("/", 1)[-1].replace("-", " ").title(),
+                        fs_path="",
+                        category=slug.split("/", 1)[0],
+                        cross_references=[],
+                        word_count=len(new_content.split()),
+                    ))
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+async def _load_primary_from_disk(
+    knowledge_dir: Path,
+    knowledge_filter: list[str] | None = None,
+) -> list[tuple[KnowledgeEntry, str]]:
+    """Scan knowledge_dir for primary files (non-detail) and return entries with content."""
+    results: list[tuple[KnowledgeEntry, str]] = []
+
+    def _scan() -> list[tuple[Path, str, dict, str]]:
+        items = []
+        for md_path in sorted(knowledge_dir.rglob("*.md")):
+            if any(part.startswith(".") for part in md_path.parts):
+                continue
+            if md_path.stat().st_size > MAX_FILE_SIZE:
+                continue
+            try:
+                content = md_path.read_text("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            post = frontmatter.loads(content)
+            meta = post.metadata
+            if meta.get("knowledge_level") == "detail":
+                continue
+            items.append((md_path, content, meta, post.content))
+        return items
+
+    items = await asyncio.to_thread(_scan)
+
+    for md_path, content, meta, body in items:
+        slug = str(md_path.relative_to(knowledge_dir).with_suffix("")).replace("\\", "/")
+        category = meta.get("category") or slug.split("/")[0]
+
+        if knowledge_filter and not _matches_filter(slug, category, knowledge_filter):
+            continue
+
+        title = meta.get("title") or md_path.stem.replace("-", " ").title()
+        cross_refs = _CROSS_REF_RE.findall(body) if body else []
+
+        entry = KnowledgeEntry(
+            knowledge_id=f"disk:{slug}",
+            slug=slug,
+            title=title,
+            fs_path=str(md_path),
+            category=category,
+            cross_references=cross_refs,
+            word_count=len(body.split()) if body else 0,
+            knowledge_level="auto",
+            summary=meta.get("summary", ""),
+        )
+        results.append((entry, content))
+
+    results.sort(key=lambda x: (_category_sort_key(x[0].category), x[0].slug))
+    return results
+
+
+async def _try_read_file(entry: KnowledgeEntry) -> str | None:
+    """Read a knowledge file, returning None on any error or size limit."""
+    p = Path(entry.fs_path)
+    try:
+        stat = await asyncio.to_thread(p.stat)
+    except OSError:
+        _log.debug("Cannot stat knowledge file %s (slug=%s)", entry.fs_path, entry.slug, exc_info=True)
+        return None
+    if stat.st_size > MAX_FILE_SIZE:
+        return None
+    try:
+        return await asyncio.to_thread(p.read_text, "utf-8")
+    except (OSError, UnicodeDecodeError):
+        _log.debug("Cannot read knowledge file %s (slug=%s)", entry.fs_path, entry.slug, exc_info=True)
+        return None
+
+
+async def _fetch_all_entries(db_session: Any, project_id: str) -> list[KnowledgeEntry]:
+    """Fetch all knowledge_metadata rows for this project + global."""
+    if db_session is None:
+        return []
+    try:
+        from sqlalchemy import text
+        query = text("""
+            SELECT
+                knowledge_id, slug, title, fs_path, category,
+                cross_references, word_count,
+                knowledge_level, parent_slug, children_slugs, summary, depth
+            FROM knowledge_metadata
+            WHERE (project_id = :pid OR project_id IS NULL)
+              AND is_archived = 0
+        """)
+        rows = (await db_session.execute(query, {"pid": project_id})).mappings().all()
+        entries = []
+        for row in rows:
+            cross_refs = json.loads(row["cross_references"]) if row["cross_references"] else []
+            children = json.loads(row["children_slugs"]) if row["children_slugs"] else []
+            entries.append(KnowledgeEntry(
+                knowledge_id=str(row["knowledge_id"]),
+                slug=row["slug"],
+                title=row["title"],
+                fs_path=row["fs_path"],
+                category=row["category"],
+                cross_references=cross_refs,
+                word_count=int(row["word_count"] or 0),
+                knowledge_level=row["knowledge_level"] or "auto",
+                parent_slug=row["parent_slug"],
+                children_slugs=children,
+                summary=row["summary"] or "",
+                depth=int(row["depth"] or 0),
+            ))
+        return entries
+    except Exception as e:
+        _log.error("Failed to fetch knowledge entries for project %s: %s", project_id, e, exc_info=True)
+        raise

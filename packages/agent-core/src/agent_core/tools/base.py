@@ -1,0 +1,192 @@
+"""Abstract Tool interface."""
+from __future__ import annotations
+
+import asyncio
+import logging
+from abc import ABC, abstractmethod
+from typing import Any
+
+_log = logging.getLogger("agent_core.tools")
+
+
+class Tool(ABC):
+    """Abstract base for all agent tools."""
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Tool name as used in LLM tool calls."""
+        ...
+
+    @property
+    @abstractmethod
+    def description(self) -> str:
+        """Human-readable description for the LLM."""
+        ...
+
+    @property
+    @abstractmethod
+    def parameters(self) -> dict:
+        """JSON Schema for the tool's input parameters."""
+        ...
+
+    @abstractmethod
+    async def execute(self, params: dict[str, Any], context: "ToolContext") -> dict[str, Any]:
+        """Execute the tool and return a result dict."""
+        ...
+
+    def to_definition(self):
+        """Convert to ToolDefinition for LLM providers."""
+        from agent_core.providers.base import ToolDefinition
+        return ToolDefinition(
+            name=self.name,
+            description=self.description,
+            parameters=self.parameters,
+        )
+
+
+class ToolContext:
+    """Runtime context passed to tools during execution."""
+
+    def __init__(
+        self,
+        project_id: str,
+        project_fs_path: str,
+        conversation_id: str,
+        user_id: str,
+        db_session=None,
+        http_client=None,
+        browser=None,
+        project_context=None,
+        current_turn: int = 0,
+        current_task_id: str | None = None,
+        knowledge_cache=None,
+        session=None,
+        framework_root: str | None = None,
+        secret_key: str = "",
+        session_memories: list | None = None,
+    ) -> None:
+        self.project_id = project_id
+        self.project_fs_path = project_fs_path
+        self.conversation_id = conversation_id
+        self.user_id = user_id
+        self.db_session = db_session
+        self.http_client = http_client
+        self.browser = browser
+        self.project_context = project_context
+        self.current_turn = current_turn
+        self.current_task_id = current_task_id
+        self.knowledge_cache = knowledge_cache
+        self.session = session
+        self.framework_root = framework_root
+        self.secret_key = secret_key
+        self.session_memories: list[dict] = session_memories if session_memories is not None else []
+        self.ssl_verify: bool = False
+        self.browser_ssl_verify: bool = True
+        self.integration_settings: dict[str, str] = {}
+        self._tool_registry: dict[str, Tool] = {}
+        self.http_client_no_proxy = None
+        self._browser_lock = asyncio.Lock()
+
+    async def ensure_browser(self):
+        """Lazily start and return the shared Playwright Chromium browser."""
+        if self.browser is not None:
+            return self.browser
+        async with self._browser_lock:
+            if self.browser is not None:
+                return self.browser
+            import os
+            from playwright.async_api import async_playwright
+
+            playwright = await async_playwright().start()
+            try:
+                proxy_url = (
+                    self.cfg("HTTPS_PROXY")
+                    or self.cfg("HTTP_PROXY")
+                    or os.environ.get("https_proxy")
+                    or os.environ.get("http_proxy")
+                )
+                launch_kwargs: dict = {"headless": True}
+                if proxy_url:
+                    launch_kwargs["proxy"] = {"server": proxy_url}
+                browser = await playwright.chromium.launch(**launch_kwargs)
+            except Exception:
+                await playwright.stop()
+                raise
+            self._playwright = playwright
+            self.browser = browser
+            return browser
+
+    _CREDENTIAL_KEYS = frozenset({
+        "TOKEN", "SECRET", "PASSWORD", "COOKIE", "KEY", "CREDENTIAL", "AUTH",
+    })
+
+    def cfg(self, key: str, default: str = "") -> str:
+        """Read a config value — prefers injected settings over os.environ.
+
+        Credential keys (containing TOKEN, SECRET, PASSWORD, COOKIE, KEY,
+        CREDENTIAL, or AUTH) are never read from os.environ; they must be
+        stored in user_tokens and retrieved via get_token().
+        """
+        from_settings = self.integration_settings.get(key)
+        if from_settings:
+            return from_settings
+        upper = key.upper()
+        if any(segment in upper for segment in self._CREDENTIAL_KEYS):
+            return default
+        import os
+        return os.environ.get(key, default)
+
+    @property
+    def conversation_media_dir(self) -> str:
+        from pathlib import Path
+        return str(Path(self.project_fs_path) / ".tmp" / "media" / self.conversation_id)
+
+    def register_tool(self, tool: Tool) -> None:
+        self._tool_registry[tool.name] = tool
+
+    def get_tool(self, name: str) -> Tool | None:
+        return self._tool_registry.get(name)
+
+    def knowledge_dir(self) -> str:
+        from pathlib import Path
+        return str(Path(self.project_fs_path) / "knowledge")
+
+    def tests_dir(self) -> str:
+        from pathlib import Path
+        return str(Path(self.project_fs_path) / "tests")
+
+    async def cleanup(self) -> None:
+        """Release resources (browser, HTTP client, playwright) at end of session."""
+        if self.http_client is not None:
+            try:
+                await self.http_client.aclose()
+            except Exception:
+                _log.debug("http_client close failed", exc_info=True)
+            self.http_client = None
+        if self.http_client_no_proxy is not None:
+            try:
+                await self.http_client_no_proxy.aclose()
+            except Exception:
+                _log.debug("http_client_no_proxy close failed", exc_info=True)
+            self.http_client_no_proxy = None
+        page = getattr(self, "_browser_page", None)
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:
+                _log.debug("browser page close failed", exc_info=True)
+        self._browser_page = None
+        if self.browser is not None:
+            try:
+                await self.browser.close()
+            except Exception:
+                _log.debug("browser close failed", exc_info=True)
+            self.browser = None
+        pw = getattr(self, "_playwright", None)
+        if pw is not None:
+            try:
+                await pw.stop()
+            except Exception:
+                _log.debug("playwright stop failed", exc_info=True)
+            self._playwright = None

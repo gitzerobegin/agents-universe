@@ -1,0 +1,201 @@
+"""Project management router."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import shutil
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel
+
+_log = logging.getLogger("agent_world.projects")
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.database import get_db
+from api.dependencies.auth import UserInfo, authorize_project, get_current_user
+from api.models.project import Project
+from api.paths import KNOWLEDGE_TEMPLATE_DIR, PROJECTS_ROOT, PACKAGE_ROOT
+
+router = APIRouter(prefix="/api/projects")
+
+
+def _to_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9-]", "-", name.lower().strip()).strip("-")[:50] or "project"
+
+
+class ProjectCreateBody(BaseModel):
+    display_name: str
+
+
+class ProjectDeleteBody(BaseModel):
+    confirmation: str
+
+
+def _error(exc) -> HTTPException:
+    return HTTPException(
+        status_code=exc.status,
+        detail={
+            "code": exc.code,
+            "message": exc.message,
+            "deletion_id": getattr(exc, "deletion_id", None),
+            "retryable": getattr(exc, "retryable", False),
+        },
+    )
+
+
+async def _serialize_project(project: Project, db: AsyncSession, user_id: str) -> dict:
+    child = await db.execute(select(Project.project_id).where(Project.parent_id == project.project_id).limit(1))
+    return {
+        "project_id": str(project.project_id),
+        "slug": project.slug,
+        "display_name": project.display_name,
+        "description": project.description,
+        "parent_id": str(project.parent_id) if project.parent_id else None,
+        "can_delete": project.created_by is not None and project.created_by == user_id and child.first() is None,
+        "fs_path": str(PROJECTS_ROOT / project.slug),
+    }
+
+
+@router.post("")
+async def create_project(
+    body: ProjectCreateBody,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """Create a new project with initialized knowledge from templates."""
+    # 1. Generate unique slug
+    base_slug = _to_slug(body.display_name)
+    slug = base_slug
+    suffix = 1
+    while True:
+        existing = await db.execute(
+            select(Project).where(Project.slug == slug)
+        )
+        if not existing.scalar_one_or_none():
+            break
+        suffix += 1
+        slug = f"{base_slug}-{suffix}"
+
+    # 2. Compute filesystem path
+    fs_path = PROJECTS_ROOT / slug
+
+    # 3. Insert project record — commit DB first to release locks quickly
+    project = Project(
+        slug=slug,
+        display_name=body.display_name,
+        created_by=current_user.user_id,
+    )
+    db.add(project)
+    await db.commit()
+    await db.refresh(project)
+
+    # 4. Create directories and copy templates AFTER commit (no lock held)
+    def _init_filesystem() -> Path:
+        knowledge_dir = fs_path / "knowledge"
+        knowledge_dir.mkdir(parents=True, exist_ok=True)
+        tests_dir = fs_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        (fs_path / ".tmp" / "media").mkdir(parents=True, exist_ok=True)
+        (fs_path / ".tmp" / "work").mkdir(parents=True, exist_ok=True)
+
+        # Copy test scaffold (package.json, playwright.config.ts, tsconfig.json)
+        scaffold_dir = PACKAGE_ROOT / "scaffold" / "tests"
+        if scaffold_dir.exists():
+            for f in scaffold_dir.iterdir():
+                if f.is_file():
+                    dest = tests_dir / f.name
+                    if not dest.exists():
+                        shutil.copy2(f, dest)
+
+        if KNOWLEDGE_TEMPLATE_DIR.exists():
+            import frontmatter
+            for template_file in KNOWLEDGE_TEMPLATE_DIR.rglob("*.md"):
+                post = frontmatter.loads(template_file.read_text("utf-8"))
+                slug_val = post.metadata.get("slug")
+                if slug_val:
+                    dest = knowledge_dir / f"{slug_val}.md"
+                else:
+                    rel = template_file.relative_to(KNOWLEDGE_TEMPLATE_DIR)
+                    dest = knowledge_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(template_file, dest)
+        return knowledge_dir
+
+    knowledge_dir = await asyncio.to_thread(_init_filesystem)
+
+    # 5. Index knowledge files, then reset scores to 0 for fresh templates
+    project_id = str(project.project_id)
+    try:
+        from agent_core.knowledge.index import index_directory
+        from api.database import AsyncSessionLocal
+        from sqlalchemy import text
+
+        async with AsyncSessionLocal() as index_db:
+            await index_directory(knowledge_dir, project_id, index_db)
+            await index_db.execute(
+                text("UPDATE knowledge_metadata SET completeness_score = 0, coverage_breadth = 0, recency_score = 0 WHERE project_id = :pid"),
+                {"pid": project_id},
+            )
+            await index_db.commit()
+    except Exception:
+        _log.warning("Knowledge auto-index failed for project %s", project_id, exc_info=True)
+
+    serialized = await _serialize_project(project, db, current_user.user_id)
+    serialized["onboarding_recommended"] = True
+    return serialized
+
+
+@router.get("")
+async def list_projects(
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """List all active projects (shared across all users)."""
+    _log.info(
+        "list_projects called by user=%s (%s)",
+        current_user.user_id, current_user.display_name,
+    )
+    result = await db.execute(
+        select(Project)
+        .where(Project.is_active == True)  # noqa: E712
+        .order_by(Project.created_at.asc())
+    )
+    projects = result.scalars().all()
+    _log.info(
+        "list_projects returning %d projects: %s",
+        len(projects),
+        [(p.slug, p.created_by, p.is_active) for p in projects],
+    )
+    return [await _serialize_project(p, db, current_user.user_id) for p in projects]
+
+
+@router.get("/{project_id}")
+async def get_project(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(authorize_project),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    return await _serialize_project(project, db, current_user.user_id)
+
+
+@router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_project_route(
+    project_id: str,
+    body: ProjectDeleteBody,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    from api.services.project_deletion import DeletionError, delete_project
+    try:
+        await delete_project(db, project_id, current_user.user_id, body.confirmation)
+    except DeletionError as exc:
+        raise _error(exc) from exc
+    cache = getattr(request.app.state, "knowledge_cache", None)
+    if cache is not None:
+        cache.invalidate(project_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

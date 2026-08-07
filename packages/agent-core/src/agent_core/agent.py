@@ -1,0 +1,1023 @@
+"""Agent orchestrator — the tool-call and agentic loop."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, default=_json_default)
+
+import frontmatter
+
+from .knowledge.loader import KnowledgeContextResult
+from .providers.base import LLMProvider, Message, StopReason, ToolDefinition
+from .providers.registry import get_provider
+from .session import ConversationSession
+from .skills.registry import SkillRegistry
+from .tools.base import Tool, ToolContext
+from .tools.registry import build_tool_registry
+
+_log = logging.getLogger("agent_core.agent")
+
+# Upper bound on accumulated streamed tool-call arguments (chars) to avoid
+# unbounded memory growth from a runaway stream.
+_MAX_TOOL_ARGS_CHARS = 2_000_000
+
+
+@dataclass
+class AgentConfig:
+    slug: str
+    description: str
+    system_prompt: str
+    tools: list[str] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)
+    workflows: list[str] = field(default_factory=list)
+    knowledge: list[str] = field(default_factory=list)
+    max_tokens: int = 128000
+    token_budget: int = 100000
+
+    @classmethod
+    def from_file(cls, path: str) -> "AgentConfig":
+        post = frontmatter.load(path)
+        meta = post.metadata
+        return cls(
+            slug=meta["slug"],
+            description=meta.get("description", ""),
+            system_prompt=post.content,
+            tools=meta.get("tools", []),
+            skills=meta.get("skills", []),
+            workflows=meta.get("workflows", []),
+            knowledge=meta.get("knowledge", []),
+            max_tokens=meta.get("max_tokens", 128000),
+            token_budget=meta.get("token_budget", 100000),
+        )
+
+
+class Agent:
+    """The main agent orchestrator.
+
+    Runs in two modes:
+    - Chat mode: single LLM call + tool loop
+    - Task mode: plan_task → execute each task sequentially
+    """
+
+    def __init__(
+        self,
+        config: AgentConfig,
+        credentials: dict[str, dict],  # {config_id: {api_key, base_url?, ...}}
+        tier_models: dict[str, dict],  # {config_id: {provider, model}}
+        skill_registry: SkillRegistry,
+        tool_context: ToolContext,
+        project_context: KnowledgeContextResult | None = None,
+        db_session: Any = None,
+        pending_task_context: str = "",
+        personal_memory_context: str = "",
+        active_plan_context: str = "",
+        workflow_registry: Any = None,
+    ) -> None:
+        self._config = config
+        self._credentials = credentials
+        self._tier_models = tier_models
+        self._skill_registry = skill_registry
+        self._workflow_registry = workflow_registry
+        self._tool_ctx = tool_context
+        self._project_context = project_context
+        self._db = db_session
+        self._pending_task_context = pending_task_context
+        self._personal_memory_context = personal_memory_context
+        self._active_plan_context = active_plan_context
+        self._tools = build_tool_registry(config.tools)
+        self._turn = 0
+        self._current_task_id: str | None = None
+        self._prompt_dirty = False
+        self._static_prompt_cache: str | None = None
+        self._provider_cache: dict[str, LLMProvider] = {}
+        self._task_plan: list[dict] | None = None  # Live task status tracking
+        for tool in self._tools.values():
+            self._tool_ctx.register_tool(tool)
+        # Link project context to tool context
+        if project_context is not None:
+            self._tool_ctx.project_context = project_context
+
+    def _get_provider(self, config_id: str) -> LLMProvider:
+        """Instantiate (or retrieve cached) LLM provider for a given config_id."""
+        model_cfg = self._tier_models.get(config_id)
+        if not model_cfg:
+            if not self._tier_models:
+                raise RuntimeError(
+                    "No model configured. Go to Settings → AI Models to add a provider."
+                )
+            config_id = next(iter(self._tier_models))
+            model_cfg = self._tier_models[config_id]
+        provider_type = model_cfg.get("provider", "openai")
+        model_name = model_cfg.get("model", "")
+        cache_key = f"{config_id}:{model_name}"
+        if cache_key in self._provider_cache:
+            return self._provider_cache[cache_key]
+        creds = self._credentials.get(config_id, {})
+        merged = {**creds, **{k: v for k, v in model_cfg.items() if k != "provider"}}
+        provider = get_provider(provider_type, merged)
+        self._provider_cache[cache_key] = provider
+        return provider
+
+    @staticmethod
+    def _accumulate_tool_delta(buffer: dict, delta: dict) -> None:
+        """Accumulate a streaming tool-call delta chunk into the buffer keyed by index."""
+        idx = delta.get("index", 0)
+        if idx not in buffer:
+            buffer[idx] = {"id": delta.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}}
+        tc = buffer[idx]
+        new_id = delta.get("id", "")
+        if new_id:
+            tc["id"] = new_id
+        fn = delta.get("function", {})
+        if fn.get("name"):
+            tc["function"]["name"] = fn["name"]
+        tc["function"]["arguments"] = tc["function"].get("arguments", "") + fn.get("arguments", "")
+
+    @staticmethod
+    def _history_tool_call_summary(messages: list[Message]) -> tuple[str, list[str]]:
+        """Return a compact, secret-safe summary of tool-call history."""
+        pending: set[str] = set()
+        roles: list[str] = []
+        for message in messages:
+            if message.role == "assistant" and message.tool_calls:
+                tool_names = [
+                    str(call.get("function", {}).get("name", "?"))
+                    for call in message.tool_calls
+                ]
+                roles.append(f"assistant[{','.join(tool_names)}]")
+                pending.update(
+                    str(call.get("id"))
+                    for call in message.tool_calls
+                    if call.get("id")
+                )
+            elif message.role == "tool":
+                roles.append(f"tool[{message.name or '?'}]")
+                if message.tool_call_id:
+                    pending.discard(message.tool_call_id)
+            else:
+                roles.append(message.role)
+        return " -> ".join(roles), sorted(pending)
+
+    @staticmethod
+    def _build_task_messages(
+        messages: list[Message], plan_tool_id: str, task_title: str
+    ) -> list[Message]:
+        """Fork a valid tool-result history for execution of one planned task.
+
+        The outer loop cannot append its final plan summary until every task has
+        finished. The nested task request must nevertheless acknowledge the
+        enclosing plan_task call before adding its task-specific user message.
+        """
+        return messages + [
+            Message(
+                role="tool",
+                content=json.dumps({
+                    "status": "accepted",
+                    "message": "Plan accepted; task execution is in progress.",
+                }),
+                tool_call_id=plan_tool_id,
+                name="plan_task",
+            ),
+            Message(role="user", content=f"Execute this task: {task_title}"),
+        ]
+
+    @staticmethod
+    def _normalize_task_plan(tasks: list[dict]) -> list[dict]:
+        """Rewrite planner-local task IDs to globally unique IDs for persistence."""
+        original_ids = [str(task.get("id") or f"task-{idx}") for idx, task in enumerate(tasks)]
+        task_ids = [str(uuid.uuid4()) for _ in tasks]
+        id_map: dict[str, str] = {}
+        for original_id, task_id in zip(original_ids, task_ids, strict=True):
+            id_map.setdefault(original_id, task_id)
+
+        normalized: list[dict] = []
+        for task, original_id, task_id in zip(tasks, original_ids, task_ids, strict=True):
+            normalized_task = dict(task)
+            normalized_task["id"] = task_id
+            depends_on = normalized_task.get("depends_on")
+            if isinstance(depends_on, list):
+                normalized_task["depends_on"] = [
+                    id_map.get(str(dep), str(dep)) for dep in depends_on
+                ]
+            normalized.append(normalized_task)
+
+        return normalized
+
+    async def run(
+        self,
+        user_message: str,
+        history: list[Message],
+        session: ConversationSession,
+        provider_override: str | None = None,
+    ) -> None:
+        """Entry point for a single user turn. Emits events to session."""
+        from .compressor import compress_history, estimate_history_tokens
+
+        # Advance turn counter and sync to tool context
+        self._turn += 1
+        self._tool_ctx.current_turn = self._turn
+        self._tool_ctx.current_task_id = self._current_task_id
+
+        # 1. Select model config via override or first available
+        config_id = provider_override if (provider_override and provider_override in self._tier_models) else None
+        if not config_id:
+            if not self._tier_models:
+                raise RuntimeError("No model configured. Go to Settings → AI Models to add a provider.")
+            config_id = next(iter(self._tier_models))
+        model_cfg = self._tier_models.get(config_id, {})
+        provider_key = model_cfg.get("provider", "openai")
+        await session.emit("model_selected", provider=provider_key, model=model_cfg.get("model", ""), tier=None)
+
+        # 2. Emit context usage info
+        if self._project_context and self._project_context.loaded_entries:
+            await session.emit(
+                "knowledge_loaded",
+                files=[e.slug for e in self._project_context.loaded_entries],
+            )
+
+        # 3. Build system prompt with project context
+        system = self._build_system_prompt()
+
+        # 4. Check if message triggers any skills (per-turn only, not persisted)
+        pinned_skills = self._skill_registry.matching_triggers(user_message)
+        if pinned_skills:
+            for skill in pinned_skills[:3]:
+                system += f"\n\n## Active Skill: {skill.slug}\n{skill.body}"
+
+        # 5. Compress history only against the provider context window. The
+        # conversation budget is a usage display value, not a runtime limit.
+        _log.info("agent.run: step5 compress_history start, provider=%s", provider_key)
+        try:
+            import asyncio as _asyncio
+            comp_provider = self._get_provider(config_id)
+            tool_defs = [t.to_definition() for t in self._tools.values()]
+            reserved_context = (
+                estimate_history_tokens([Message(role="system", content=system), Message(role="user", content=user_message)])
+                + sum(estimate_history_tokens([Message(role="system", content=f"{t.name}\n{t.description}\n{t.parameters}")]) for t in tool_defs)
+                + self._config.max_tokens
+            )
+            available_budget = max(comp_provider.context_window - reserved_context, 1)
+            async with _asyncio.timeout(30):
+                history = await compress_history(history, available_budget, comp_provider)
+        except TimeoutError:
+            _log.warning("History compression timed out, keeping recent messages only")
+            await session.emit("warning", message="History compression timed out, keeping recent messages only")
+            from .compressor import RECENT_TURNS_KEEP
+            if len(history) > RECENT_TURNS_KEEP:
+                system_msgs = [m for m in history if m.role == "system"]
+                trimmed = history[-RECENT_TURNS_KEEP:]
+                while trimmed and trimmed[0].role == "tool":
+                    trimmed.pop(0)
+                history = system_msgs + trimmed
+        except Exception as e:
+            _log.warning("History compression failed, using full history: %s", e, exc_info=True)
+            await session.emit("warning", message=f"History compression failed, using full history: {e}")
+
+        # 6. Build messages
+        messages = [Message(role="system", content=system)] + history + [
+            Message(role="user", content=user_message)
+        ]
+
+        # 7. Build tool definitions
+        tool_defs = [t.to_definition() for t in self._tools.values()]
+
+        # 8. Run the appropriate loop
+        _log.info("agent.run: step8 _run_loop start, provider=%s", provider_key)
+        provider = self._get_provider(config_id)
+        await self._run_loop(messages, tool_defs, provider, session, config_id)
+        _log.info("agent.run: step8 _run_loop done")
+
+    def _build_system_prompt(self) -> str:
+        """Build the full system prompt with cached static portion + dynamic parts."""
+        static = self._get_static_prompt()
+        dynamic = self._build_dynamic_prompt()
+        return static + dynamic if dynamic else static
+
+    def _get_static_prompt(self) -> str:
+        """Return cached static portion (agent prompt + static knowledge + memory/plan/tasks)."""
+        if self._static_prompt_cache is not None:
+            return self._static_prompt_cache
+
+        parts = [self._config.system_prompt]
+
+        parts.append(
+            "\n## Workspace Convention\n"
+            "All filesystem and shell paths are relative to the project workspace root. "
+            "Key directories: `knowledge/`, `tests/generated/`, `.tmp/media/`. "
+            "Never use `projects/<slug>/` prefix or absolute paths — "
+            "the filesystem tool resolves paths relative to the workspace automatically."
+        )
+
+        parts.append(
+            "\n## Interaction Style\n"
+            "Before calling any tool, first briefly state what you are about to do and why "
+            "(one sentence is enough). After a tool returns, summarize the result and state "
+            "what you will do next before calling the next tool. "
+            "Never call tools silently — the user should always know the current step."
+        )
+
+        parts.append(
+            "\n## Incremental Execution Protocol\n"
+            "For implementation or multi-step work, call `plan_task` before making changes. "
+            "Break the goal into small, independently reviewable tasks; each task must name "
+            "its expected output and a concrete verification method. Complete one task at a "
+            "time: inspect the relevant context, make only that task's change, run its stated "
+            "verification, and report the result before starting the next task. Do not mark a "
+            "task complete when its verification failed or was skipped; record the blocker or "
+            "remaining work instead. Keep task summaries factual so they can be used after "
+            "history compression.\n\n"
+            "When creating a Git commit, first inspect the working tree and select only the "
+            "files belonging to the verified task. A commit is an externally meaningful, "
+            "hard-to-reverse action: it always requires an explicit user confirmation immediately "
+            "before the commit. Never commit unrelated changes or commit merely because a task "
+            "is finished."
+        )
+
+        if self._project_context:
+            ctx = self._project_context
+            if ctx.loaded_content:
+                parts.append("\n## Project Knowledge")
+                for slug, content in ctx.loaded_content.items():
+                    parts.append(f"\n### [[{slug}]]\n{content}")
+
+            if ctx.overflow_slugs:
+                parts.append(
+                    "\n## Additional Knowledge (use knowledge_rw read)\n"
+                    + "\n".join(f"- [[{s}]]" for s in ctx.overflow_slugs)
+                )
+
+        if self._personal_memory_context:
+            parts.append(f"\n{self._personal_memory_context}")
+
+        if self._active_plan_context:
+            parts.append(f"\n{self._active_plan_context}")
+
+        if self._pending_task_context:
+            parts.append(f"\n{self._pending_task_context}")
+
+        if self._config.workflows and self._workflow_registry:
+            wf_parts = []
+            for wf_slug in self._config.workflows:
+                defn = self._workflow_registry.get(wf_slug)
+                if defn:
+                    wf_parts.append(f"- **{wf_slug}**: {defn.description}")
+            if wf_parts:
+                parts.append("\n## Available Workflows\n" + "\n".join(wf_parts))
+                parts.append(
+                    '\nTo follow a workflow, use `filesystem read_file` on '
+                    '`workflows/<slug>.workflow.md` for detailed steps.'
+                )
+
+        self._static_prompt_cache = "\n".join(parts)
+        return self._static_prompt_cache
+
+    def _build_dynamic_prompt(self) -> str:
+        """Build the dynamic portion (task plan + dynamically loaded knowledge + deferred table)."""
+        parts: list[str] = []
+
+        # Live task plan (updated as tasks complete)
+        if self._task_plan:
+            status_icon = {"completed": "✓", "running": "→", "failed": "✗", "skipped": "-"}
+            parts.append("\n## Current Task Plan")
+            for t in self._task_plan:
+                icon = status_icon.get(t.get("status", "pending"), " ")
+                title = t.get("title", "")
+                status = t.get("status", "pending")
+                suffix = f" ({status})" if status not in ("pending", "completed") else ""
+                parts.append(f"[{icon}] {title}{suffix}")
+
+        if self._project_context:
+            ctx = self._project_context
+
+            if ctx.dynamically_loaded:
+                parts.append("\n## Dynamically Loaded Knowledge")
+                parts.append("These will be released when the associated task completes, or use `knowledge_rw unload`.\n")
+                for slug, content in ctx.dynamically_loaded.items():
+                    record = ctx.dynamic_records.get(slug)
+                    task_info = f"(task: {record.task_id})" if record and record.task_id else "(manual)"
+                    parts.append(f"\n### [[{slug}]] {task_info}\n{content}")
+
+            if ctx.deferred_entries:
+                parts.append("\n## Available Detail Knowledge")
+                parts.append('Use `knowledge_rw load slug="..."` to load into context.\n')
+                parts.append("| Slug | Summary | Parent |")
+                parts.append("|------|---------|--------|")
+                for slug, entry in ctx.deferred_entries.items():
+                    parts.append(f"| `{slug}` | {entry.summary} | {entry.parent_slug or '-'} |")
+
+        return "\n".join(parts) if parts else ""
+
+    def _invalidate_static_cache(self) -> None:
+        """Call when static knowledge changes (write to static file)."""
+        self._static_prompt_cache = None
+
+    async def _run_loop(
+        self,
+        messages: list[Message],
+        tool_defs: list[ToolDefinition],
+        provider: LLMProvider,
+        session: ConversationSession,
+        provider_key: str,
+    ) -> None:
+        """Tool-call loop with stop_reason state machine."""
+        message_id = session.new_message()
+        max_iterations = 20
+        max_pause_continuations = 3
+        pause_count = 0
+        emitted_end = False
+
+        try:
+            for iteration in range(max_iterations):
+                if session.is_aborted():
+                    await session.emit("abort_ack", message_id=message_id)
+                    emitted_end = True
+                    break
+
+                if self._prompt_dirty:
+                    messages[0] = Message(role="system", content=self._build_system_prompt())
+                    self._prompt_dirty = False
+
+                # Stream the response
+                full_text = ""
+                tool_calls_buffer: dict[int, dict] = {}
+                preparing_emitted: set[int] = set()
+                stop_reason: StopReason = StopReason.UNKNOWN
+
+                history_summary, pending_tool_ids = self._history_tool_call_summary(messages)
+                _log.info(
+                    "_run_loop iter=%d provider=%s messages=%d history=%s pending_tool_call_ids=%s: calling provider.stream",
+                    iteration,
+                    provider.model_name,
+                    len(messages),
+                    history_summary,
+                    pending_tool_ids,
+                )
+                try:
+                    async for chunk in provider.stream(
+                        messages, tool_defs, max_tokens=self._config.max_tokens
+                    ):
+                        if chunk.delta:
+                            full_text += chunk.delta
+                            await session.emit("stream_delta", delta=chunk.delta, message_id=message_id)
+
+                        if chunk.tool_call_delta:
+                            idx = chunk.tool_call_delta.get("index", 0)
+                            is_new = idx not in tool_calls_buffer
+                            if is_new:
+                                tool_calls_buffer[idx] = {"id": chunk.tool_call_delta.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}}
+                            tc = tool_calls_buffer[idx]
+                            new_id = chunk.tool_call_delta.get("id", "")
+                            if new_id:
+                                tc["id"] = new_id
+                            fn = chunk.tool_call_delta.get("function", {})
+                            if fn.get("name"):
+                                tc["function"]["name"] = fn["name"]
+                            if idx not in preparing_emitted and tc["id"] and tc["function"]["name"]:
+                                preparing_emitted.add(idx)
+                                await session.emit("tool_call_preparing", tool=tc["function"]["name"], call_id=tc["id"])
+                            current_args = tc["function"].get("arguments", "")
+                            extra_args = fn.get("arguments", "")
+                            if len(current_args) + len(extra_args) <= _MAX_TOOL_ARGS_CHARS:
+                                tc["function"]["arguments"] = current_args + extra_args
+                            elif len(current_args) < _MAX_TOOL_ARGS_CHARS:
+                                _log.warning("Tool call arguments exceeded %d chars; truncating", _MAX_TOOL_ARGS_CHARS)
+                                tc["function"]["arguments"] = current_args + extra_args[: _MAX_TOOL_ARGS_CHARS - len(current_args)]
+
+                        if chunk.stop_reason:
+                            stop_reason = chunk.stop_reason
+
+                        if chunk.usage:
+                            session.add_usage(
+                                prompt_tokens=chunk.usage.get("prompt_tokens", 0),
+                                completion_tokens=chunk.usage.get("completion_tokens", 0),
+                            )
+                            await session.emit("token_update", used=session.tokens_used, budget=session.token_budget)
+                except Exception as api_err:
+                    err_type = type(api_err).__name__
+                    err_msg = (
+                        f"LLM API error: {api_err}\n"
+                        f"  model={provider.model_name}, iteration={iteration}, "
+                        f"messages={len(messages)}, error_type={err_type}"
+                    )
+                    if pending_tool_ids:
+                        err_msg += f", pending_tool_call_ids={pending_tool_ids}"
+                    _log.error(
+                        "provider.stream() failed: provider=%s iter=%d messages=%d pending_tool_call_ids=%s error=%s",
+                        provider.model_name,
+                        iteration,
+                        len(messages),
+                        pending_tool_ids,
+                        api_err,
+                        exc_info=True,
+                    )
+                    await session.emit("error", message=err_msg)
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="api_error")
+                    emitted_end = True
+                    break
+
+                # Append assistant message to history
+                tool_calls = list(tool_calls_buffer.values()) if tool_calls_buffer else None
+                assistant_msg = Message(role="assistant", content=full_text, tool_calls=tool_calls)
+                messages.append(assistant_msg)
+
+                # ─── Stop Reason State Machine ────────────────────────────
+                if stop_reason == StopReason.REFUSAL:
+                    await session.emit("refusal", message_id=message_id, content=full_text)
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="refusal")
+                    emitted_end = True
+                    break
+
+                if stop_reason == StopReason.CONTEXT_EXCEEDED:
+                    await session.emit("context_exceeded", message_id=message_id)
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="context_exceeded")
+                    emitted_end = True
+                    break
+
+                if stop_reason == StopReason.CONTENT_FILTER:
+                    await session.emit("content_filtered", message_id=message_id)
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="content_filter")
+                    emitted_end = True
+                    break
+
+                if stop_reason == StopReason.MAX_TOKENS:
+                    if not tool_calls:
+                        await session.emit("warning", message="Response truncated (max_tokens reached)")
+                        await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="max_tokens")
+                        emitted_end = True
+                        break
+
+                if stop_reason == StopReason.PAUSE_TURN:
+                    pause_count += 1
+                    if pause_count > max_pause_continuations:
+                        await session.emit("warning", message="Too many pause_turn continuations, stopping")
+                        await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="pause_turn_exhausted")
+                        emitted_end = True
+                        break
+                    # Continue without tool processing — the model paused mid-generation
+                    if not tool_calls:
+                        continue
+
+                if stop_reason in (StopReason.END_TURN, StopReason.UNKNOWN) and not tool_calls:
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used)
+                    emitted_end = True
+                    break
+
+                if not tool_calls:
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used)
+                    emitted_end = True
+                    break
+
+                # ─── Process Tool Calls ───────────────────────────────────
+                pause_count = 0  # Reset on successful tool_use cycle
+
+                # Complete ordinary calls before entering task mode. A nested task
+                # request inherits this assistant turn, so every sibling call must
+                # already have a matching tool response in its history.
+                for tc in sorted(
+                    tool_calls,
+                    key=lambda item: item.get("function", {}).get("name", "") == "plan_task",
+                ):
+                    tool_name = tc.get("function", {}).get("name", "")
+                    tool_id = tc.get("id")
+                    if not tool_name or not tool_id:
+                        continue
+                    try:
+                        args = json.loads(tc["function"].get("arguments", "{}"))
+                    except json.JSONDecodeError as _e:
+                        # Keep the assistant tool call serializable for the next
+                        # provider request; Anthropic reparses this field.
+                        tc["function"]["arguments"] = "{}"
+                        bad_result = {"error": f"Malformed tool arguments (invalid JSON): {_e}"}
+                        await session.emit("tool_call_start", tool=tool_name, input={}, call_id=tool_id)
+                        await session.emit("tool_call_end", tool=tool_name, output=bad_result, call_id=tool_id)
+                        messages.append(Message(role="tool", content=_dumps(bad_result), tool_call_id=tool_id, name=tool_name))
+                        continue
+
+                    await session.emit("tool_call_start", tool=tool_name, input=args, call_id=tool_id)
+
+                    if tool_name == "plan_task":
+                        try:
+                            task_summary = await self._run_task_mode(
+                                args, provider, session, messages, tool_defs, provider_key, tool_id
+                            )
+                            result = {"status": "completed", "summary": task_summary}
+                        except asyncio.CancelledError:
+                            result = {"error": "Tool execution interrupted"}
+                            await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id, status="error")
+                            raise
+                        await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id)
+                        messages.append(Message(
+                            role="tool",
+                            content=_dumps(result),
+                            tool_call_id=tool_id,
+                            name=tool_name,
+                        ))
+                        continue
+
+                    tool = self._tools.get(tool_name)
+                    if tool is None:
+                        result = {"error": f"Unknown tool: {tool_name}"}
+                    else:
+                        try:
+                            result = await tool.execute(args, self._tool_ctx)
+                        except asyncio.CancelledError:
+                            result = {"error": "Tool execution interrupted"}
+                            await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id, status="error")
+                            raise
+                        except Exception as e:
+                            _log.warning("Tool %s failed (call_id=%s): %s", tool_name, tool_id, e, exc_info=True)
+                            result = {"error": str(e)[:500]}
+
+                    await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id)
+
+                    if result.get("images"):
+                        await session.emit("image_output", message_id=message_id, images=result["images"])
+
+                    if tool_name == "knowledge_rw" and self._project_context:
+                        op = args.get("operation")
+                        if op == "write":
+                            from .knowledge.loader import update_context_file
+                            slug = args.get("slug", "")
+                            content = args.get("content", "")
+                            if slug and content:
+                                update_context_file(self._project_context, slug, content)
+                                self._invalidate_static_cache()
+                                self._prompt_dirty = True
+                                await session.emit("knowledge_updated")
+                        elif op in ("load", "unload", "refresh"):
+                            self._prompt_dirty = True
+
+                    if tool_name == "memory_rw":
+                        op = args.get("operation")
+                        if op in ("save", "update", "archive"):
+                            self._invalidate_static_cache()
+                            self._prompt_dirty = True
+
+                    messages.append(Message(
+                        role="tool",
+                        content=_dumps(result),
+                        tool_call_id=tool_id,
+                        name=tool_name,
+                    ))
+            else:
+                if not emitted_end:
+                    await session.emit("warning", message="Reached maximum loop iterations")
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="max_iterations")
+                    emitted_end = True
+        finally:
+            if not emitted_end:
+                await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used)
+            await self._tool_ctx.cleanup()
+            await session.close()
+
+    def _compute_task_progress(self, current_task_id: str | None = None) -> dict[str, Any]:
+        """Derive progress info from the live task plan."""
+        if not self._task_plan:
+            return {}
+        completed = sum(1 for t in self._task_plan if t["status"] == "completed")
+        total = len(self._task_plan)
+        current_title: str | None = None
+        next_title: str | None = None
+        found_current = False
+        for t in self._task_plan:
+            if t["status"] == "running" or (current_task_id and t["id"] == current_task_id):
+                current_title = t["title"]
+                found_current = True
+            elif found_current and t["status"] == "pending" and next_title is None:
+                next_title = t["title"]
+        return {
+            "current_step": current_title,
+            "next_step": next_title,
+            "progress_completed": completed,
+            "progress_total": total,
+        }
+
+    async def _emit_task_progress(self, session: ConversationSession, task_id: str) -> None:
+        """Emit a task_progress event with current plan state."""
+        progress = self._compute_task_progress(task_id)
+        if progress:
+            await session.emit("task_progress", task_id=task_id, **progress)
+
+    async def _run_task_mode(
+        self,
+        plan_args: dict,
+        provider: LLMProvider,
+        session: ConversationSession,
+        messages: list[Message],
+        tool_defs: list[ToolDefinition],
+        provider_key: str,
+        plan_tool_id: str,
+    ) -> str:
+        """Execute a planned task list sequentially. Returns summary string."""
+        import asyncio
+        from .knowledge.loader import unload_by_task
+
+        tasks = self._normalize_task_plan(plan_args.get("tasks", []))
+        await session.emit("task_plan_created", tasks=tasks)
+
+        # Initialize live task plan for dynamic prompt
+        self._task_plan = [
+            {"id": t["id"], "title": t["title"], "status": "pending"}
+            for t in tasks
+        ]
+        self._prompt_dirty = True
+
+        task_summaries = []
+        tasks_failed = 0
+
+        for task in tasks:
+            if session.is_aborted():
+                await session.emit("abort_ack", task_id=task["id"])
+                break
+
+            task_id = task["id"]
+            self._current_task_id = task_id
+            self._tool_ctx.current_task_id = task_id
+
+            # Increment turn for each task so dynamic records have distinct turns
+            self._turn += 1
+            self._tool_ctx.current_turn = self._turn
+
+            task_provider = self._get_provider(provider_key)
+
+            # Update live plan status
+            for tp in self._task_plan:
+                if tp["id"] == task_id:
+                    tp["status"] = "running"
+                    break
+            self._prompt_dirty = True
+
+            progress = self._compute_task_progress(task_id)
+            await session.emit(
+                "task_started",
+                task_id=task_id,
+                title=task["title"],
+                model_tier=provider_key,
+                **progress,
+            )
+
+            task_messages = self._build_task_messages(messages, plan_tool_id, task["title"])
+            task_history, pending_task_tool_ids = self._history_tool_call_summary(task_messages)
+            _log.info(
+                "task execution starting: task_id=%s plan_tool_id=%s provider=%s messages=%d history=%s pending_tool_call_ids=%s",
+                task_id,
+                plan_tool_id,
+                task_provider.model_name,
+                len(task_messages),
+                task_history,
+                pending_task_tool_ids,
+            )
+
+            try:
+                async with asyncio.timeout(300):
+                    full_text = await self._run_task_loop(
+                        task_messages, tool_defs, task_provider, session
+                    )
+            except TimeoutError:
+                tasks_failed += 1
+                await session.emit("task_failed", task_id=task_id, error="Task timed out (5 min)")
+                task_summaries.append(f"[TIMEOUT] {task['title']}")
+                for tp in self._task_plan:
+                    if tp["id"] == task_id:
+                        tp["status"] = "failed"
+                        break
+            except Exception as e:
+                tasks_failed += 1
+                await session.emit("task_failed", task_id=task_id, error=str(e)[:500])
+                task_summaries.append(f"[ERROR] {task['title']}: {e}")
+                for tp in self._task_plan:
+                    if tp["id"] == task_id:
+                        tp["status"] = "failed"
+                        break
+            else:
+                await session.emit("task_completed", task_id=task_id, summary=full_text[:500])
+                task_summaries.append(f"[DONE] {task['title']}: {full_text[:200]}")
+                for tp in self._task_plan:
+                    if tp["id"] == task_id:
+                        tp["status"] = "completed"
+                        break
+            self._prompt_dirty = True
+
+            # Emit updated progress after task status change
+            await self._emit_task_progress(session, task_id)
+
+            # Release dynamic knowledge bound to this task
+            if self._project_context:
+                unloaded = unload_by_task(self._project_context, task_id)
+                if unloaded:
+                    await session.emit("knowledge_dynamic_unload", slugs=unloaded, reason="task_end")
+                    self._prompt_dirty = True
+
+        self._current_task_id = None
+        self._tool_ctx.current_task_id = None
+
+        summary = f"Completed {len(tasks) - tasks_failed}/{len(tasks)} tasks.\n" + "\n".join(task_summaries)
+        await session.emit("agentic_loop_completed", tasks_done=len(tasks) - tasks_failed, tasks_failed=tasks_failed, summary=summary[:500])
+        return summary
+
+    async def _run_task_loop(
+        self,
+        messages: list[Message],
+        tool_defs: list[ToolDefinition],
+        provider: LLMProvider,
+        session: ConversationSession,
+    ) -> str:
+        """Tool-call loop for a single task with stop_reason handling. Returns final text."""
+        max_iterations = 15
+        max_pause_continuations = 3
+        pause_count = 0
+        message_id = session.new_message()
+        full_text = ""
+        task_id = self._current_task_id
+
+        for _ in range(max_iterations):
+            if session.is_aborted():
+                break
+
+            if self._prompt_dirty:
+                messages[0] = Message(role="system", content=self._build_system_prompt())
+                self._prompt_dirty = False
+
+            full_text = ""
+            tool_calls_buffer: dict[int, dict] = {}
+            stop_reason: StopReason = StopReason.UNKNOWN
+
+            task_history, pending_tool_ids = self._history_tool_call_summary(messages)
+            _log.info(
+                "_run_task_loop task_id=%s provider=%s messages=%d history=%s pending_tool_call_ids=%s: calling provider.stream",
+                task_id,
+                provider.model_name,
+                len(messages),
+                task_history,
+                pending_tool_ids,
+            )
+            try:
+                async for chunk in provider.stream(
+                    messages, tool_defs, max_tokens=self._config.max_tokens
+                ):
+                    if chunk.delta:
+                        full_text += chunk.delta
+                        await session.emit("stream_delta", delta=chunk.delta, message_id=message_id)
+                    if chunk.tool_call_delta:
+                        idx = chunk.tool_call_delta.get("index", 0)
+                        prev_name = tool_calls_buffer.get(idx, {}).get("function", {}).get("name", "")
+                        self._accumulate_tool_delta(tool_calls_buffer, chunk.tool_call_delta)
+                        tc = tool_calls_buffer[idx]
+                        new_name = tc["function"]["name"]
+                        if new_name and not prev_name and tc["id"]:
+                            await session.emit(
+                                "tool_call_preparing",
+                                tool=new_name,
+                                call_id=tc["id"],
+                                task_id=task_id,
+                            )
+                    if chunk.stop_reason:
+                        stop_reason = chunk.stop_reason
+                    if chunk.usage:
+                        session.add_usage(
+                                prompt_tokens=chunk.usage.get("prompt_tokens", 0),
+                                completion_tokens=chunk.usage.get("completion_tokens", 0),
+                            )
+                        await session.emit("token_update", used=session.tokens_used, budget=session.token_budget)
+            except Exception as api_err:
+                _log.error(
+                    "task provider.stream() failed: task_id=%s provider=%s messages=%d pending_tool_call_ids=%s error=%s",
+                    task_id,
+                    provider.model_name,
+                    len(messages),
+                    pending_tool_ids,
+                    api_err,
+                    exc_info=True,
+                )
+                raise RuntimeError(
+                    f"LLM API error: {api_err}\n"
+                    f"  task_id={task_id}, model={provider.model_name}, "
+                    f"messages={len(messages)}, error_type={type(api_err).__name__}"
+                ) from api_err
+
+            tool_calls = list(tool_calls_buffer.values()) if tool_calls_buffer else None
+            messages.append(Message(role="assistant", content=full_text, tool_calls=tool_calls))
+
+            # ─── Stop Reason Handling ─────────────────────────────────
+            if stop_reason == StopReason.REFUSAL:
+                raise RuntimeError(f"Model refused: {full_text[:200]}")
+
+            if stop_reason == StopReason.CONTEXT_EXCEEDED:
+                raise RuntimeError("Context window exceeded during task execution")
+
+            if stop_reason == StopReason.CONTENT_FILTER:
+                raise RuntimeError("Content filtered by provider")
+
+            if stop_reason == StopReason.MAX_TOKENS and not tool_calls:
+                await session.emit("warning", message="Task response truncated (max_tokens)")
+                return full_text
+
+            if stop_reason == StopReason.PAUSE_TURN:
+                pause_count += 1
+                if pause_count > max_pause_continuations:
+                    return full_text
+                if not tool_calls:
+                    continue
+
+            if not tool_calls:
+                return full_text
+
+            # ─── Process Tool Calls ───────────────────────────────────
+            pause_count = 0
+            progress = self._compute_task_progress(task_id)
+
+            for tc in tool_calls:
+                tool_name = tc.get("function", {}).get("name", "")
+                tool_id = tc.get("id")
+                if not tool_name or not tool_id:
+                    continue
+                try:
+                    args = json.loads(tc["function"].get("arguments", "{}"))
+                except json.JSONDecodeError as _e:
+                    # Preserve a valid provider history when the next tool-loop
+                    # iteration serializes this assistant message.
+                    tc["function"]["arguments"] = "{}"
+                    bad_result = {"error": f"Malformed tool arguments (invalid JSON): {_e}"}
+                    await session.emit("tool_call_start", tool=tool_name, input={}, call_id=tool_id, task_id=task_id)
+                    await session.emit("tool_call_end", tool=tool_name, output=bad_result, call_id=tool_id, task_id=task_id)
+                    messages.append(Message(role="tool", content=_dumps(bad_result), tool_call_id=tool_id, name=tool_name))
+                    continue
+
+                await session.emit(
+                    "tool_call_start",
+                    tool=tool_name,
+                    input=args,
+                    call_id=tool_id,
+                    task_id=task_id,
+                    **progress,
+                )
+
+                tool = self._tools.get(tool_name)
+                if tool is None:
+                    result = {"error": f"Unknown tool: {tool_name}"}
+                else:
+                    try:
+                        result = await tool.execute(args, self._tool_ctx)
+                    except asyncio.CancelledError:
+                        result = {"error": "Tool execution interrupted"}
+                        await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id, task_id=task_id, status="error")
+                        raise
+                    except Exception as e:
+                        _log.warning("Tool %s failed (call_id=%s): %s", tool_name, tool_id, e, exc_info=True)
+                        result = {"error": str(e)[:500]}
+
+                await session.emit(
+                    "tool_call_end",
+                    tool=tool_name,
+                    output=result,
+                    call_id=tool_id,
+                    task_id=task_id,
+                    **progress,
+                )
+
+                if result.get("images"):
+                    await session.emit("image_output", message_id=message_id, images=result["images"])
+
+                if tool_name == "knowledge_rw" and self._project_context:
+                    op = args.get("operation")
+                    if op == "write":
+                        from .knowledge.loader import update_context_file
+                        slug = args.get("slug", "")
+                        content = args.get("content", "")
+                        if slug and content:
+                            update_context_file(self._project_context, slug, content)
+                            self._invalidate_static_cache()
+                            self._prompt_dirty = True
+                            await session.emit("knowledge_updated")
+                    elif op in ("load", "unload", "refresh"):
+                        self._prompt_dirty = True
+
+                if tool_name == "memory_rw":
+                    op = args.get("operation")
+                    if op in ("save", "update", "archive"):
+                        self._invalidate_static_cache()
+                        self._prompt_dirty = True
+
+                messages.append(Message(
+                    role="tool",
+                    content=_dumps(result),
+                    tool_call_id=tool_id,
+                    name=tool_name,
+                ))
+
+        return full_text

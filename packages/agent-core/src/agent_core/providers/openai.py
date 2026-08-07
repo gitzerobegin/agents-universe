@@ -1,0 +1,350 @@
+"""OpenAI provider (also used for Azure OpenAI)."""
+from __future__ import annotations
+
+import json
+from typing import AsyncIterator
+from urllib.parse import urlsplit
+
+import httpx
+from openai import AsyncOpenAI
+
+from .base import (
+    CompletionResult,
+    LLMProvider,
+    Message,
+    StopReason,
+    StreamChunk,
+    ToolDefinition,
+)
+
+def _context_window(model: str) -> int:
+    m = model.lower()
+    if m.startswith("gpt-5"):
+        return 1_000_000
+    if any(m.startswith(p) for p in ("o1", "o2", "o3", "o4")):
+        return 200_000
+    if "gemini-2.5" in m or "gemini-3" in m:
+        return 1_000_000
+    if "gemini" in m:
+        return 1_000_000
+    # gpt-4o, gpt-4-turbo, gpt-4o-mini, etc.
+    return 128_000
+
+
+class OpenAIProvider(LLMProvider):
+    """OpenAI via the openai SDK."""
+
+    def __init__(self, api_key: str, model: str = "gpt-4o", base_url: str | None = None, ssl_verify: bool = False) -> None:
+        kwargs: dict = {"api_key": api_key}
+        if base_url:
+            # OpenAI SDK appends /chat/completions to base_url directly,
+            # so base_url must end with /v1 for the full path to be correct.
+            b = base_url.rstrip("/")
+            kwargs["base_url"] = b if b.endswith("/v1") else f"{b}/v1"
+        kwargs["http_client"] = httpx.AsyncClient(verify=ssl_verify, timeout=60.0)
+        self._client = AsyncOpenAI(**kwargs)
+        self._model = model
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    @property
+    def context_window(self) -> int:
+        return _context_window(self._model)
+
+    @property
+    def supports_tool_calls(self) -> bool:
+        return True
+
+    @property
+    def supports_vision(self) -> bool:
+        _NO_VISION = ("gpt-3.5",)
+        return not any(self._model.startswith(p) for p in _NO_VISION)
+
+    def _to_openai_messages(self, messages: list[Message]) -> list[dict]:
+        out = []
+        for msg in messages:
+            if msg.role == "tool":
+                out.append({
+                    "role": "tool",
+                    "tool_call_id": msg.tool_call_id,
+                    "content": msg.content if isinstance(msg.content, str) else json.dumps(msg.content),
+                })
+            elif isinstance(msg.content, list):
+                content = []
+                for part in msg.content:
+                    if part.get("type") == "image":
+                        content.append({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{part['media_type']};base64,{part['data']}"
+                            },
+                        })
+                    else:
+                        content.append({"type": "text", "text": part.get("text", "")})
+                out.append({"role": msg.role, "content": content})
+            else:
+                d: dict = {"role": msg.role, "content": msg.content}
+                if msg.tool_calls:
+                    d["tool_calls"] = msg.tool_calls
+                out.append(d)
+        return out
+
+    def _to_openai_tools(self, tools: list[ToolDefinition]) -> list[dict]:
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                },
+            }
+            for t in tools
+        ]
+
+    async def complete(
+        self,
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+    ) -> CompletionResult:
+        kwargs: dict = dict(
+            model=self._model,
+            messages=self._to_openai_messages(messages),
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        if tools:
+            kwargs["tools"] = self._to_openai_tools(tools)
+
+        response = await self._client.chat.completions.create(**kwargs)
+        choice = response.choices[0]
+        msg = Message(
+            role="assistant",
+            content=choice.message.content or "",
+            tool_calls=[
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in (choice.message.tool_calls or [])
+            ] or None,
+        )
+        raw_stop = choice.finish_reason
+        return CompletionResult(
+            message=msg,
+            usage={
+                "prompt_tokens": response.usage.prompt_tokens,
+                "completion_tokens": response.usage.completion_tokens,
+            },
+            model=response.model,
+            finish_reason=raw_stop,
+            stop_reason=StopReason.from_openai(raw_stop),
+        )
+
+    async def stream(
+        self,
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+    ) -> AsyncIterator[StreamChunk]:
+        kwargs: dict = dict(
+            model=self._model,
+            messages=self._to_openai_messages(messages),
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        if tools:
+            kwargs["tools"] = self._to_openai_tools(tools)
+
+        async for chunk in await self._client.chat.completions.create(**kwargs):
+            choice = chunk.choices[0] if chunk.choices else None
+            if choice:
+                delta = choice.delta
+                text = delta.content or ""
+                finish = choice.finish_reason
+                normalized = StopReason.from_openai(finish) if finish else None
+
+                if delta.tool_calls:
+                    if text:
+                        yield StreamChunk(delta=text, tool_call_delta=None, finish_reason=None)
+                    for tc in delta.tool_calls:
+                        tc_delta = {
+                            "index": tc.index,
+                            "id": tc.id or "",
+                            "function": {
+                                "name": getattr(tc.function, "name", "") or "",
+                                "arguments": getattr(tc.function, "arguments", "") or "",
+                            },
+                        }
+                        yield StreamChunk(
+                            delta="",
+                            tool_call_delta=tc_delta,
+                            finish_reason=finish,
+                            stop_reason=normalized,
+                        )
+                else:
+                    yield StreamChunk(
+                        delta=text,
+                        tool_call_delta=None,
+                        finish_reason=finish,
+                        stop_reason=normalized,
+                    )
+            elif chunk.usage:
+                yield StreamChunk(
+                    usage={
+                        "prompt_tokens": chunk.usage.prompt_tokens,
+                        "completion_tokens": chunk.usage.completion_tokens,
+                    },
+                )
+
+    async def embed(self, text: str) -> list[float]:
+        response = await self._client.embeddings.create(
+            model="text-embedding-3-small",
+            input=text,
+        )
+        return response.data[0].embedding
+
+
+class AzureOpenAIProvider(OpenAIProvider):
+    """Azure OpenAI — uses AsyncAzureOpenAI SDK for proper deployment URL routing."""
+
+    def __init__(
+        self,
+        api_key: str,
+        endpoint: str = "",
+        model: str = "gpt-4o",
+        api_version: str = "2024-08-01-preview",
+        ssl_verify: bool = False,
+        **_kwargs,
+    ) -> None:
+        from openai import AsyncAzureOpenAI
+        base = endpoint.strip().rstrip("/")
+        parsed = urlsplit(base)
+        if not base:
+            raise ValueError("Azure OpenAI requires an endpoint")
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("Azure OpenAI endpoint must be an HTTP or HTTPS URL with a hostname")
+        self._client = AsyncAzureOpenAI(
+            api_key=api_key,
+            azure_endpoint=base,
+            azure_deployment=model,
+            api_version=api_version,
+            http_client=httpx.AsyncClient(verify=ssl_verify, timeout=60.0),
+        )
+        self._model = model
+        self._display_model = model
+
+    def _is_reasoning_model(self) -> bool:
+        m = self._model.lower()
+        return any(m.startswith(p) for p in ("o1", "o2", "o3", "o4")) or "gpt-5" in m
+
+    async def complete(
+        self,
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+    ) -> CompletionResult:
+        kwargs: dict = dict(
+            model=self._model,
+            messages=self._to_openai_messages(messages),
+            max_completion_tokens=max_tokens,
+        )
+        if not self._is_reasoning_model():
+            kwargs["temperature"] = temperature
+        if tools:
+            kwargs["tools"] = self._to_openai_tools(tools)
+
+        response = await self._client.chat.completions.create(**kwargs)
+        choice = response.choices[0]
+        msg = Message(
+            role="assistant",
+            content=choice.message.content or "",
+            tool_calls=[
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in (choice.message.tool_calls or [])
+            ] or None,
+        )
+        raw_stop = choice.finish_reason
+        return CompletionResult(
+            message=msg,
+            usage={
+                "prompt_tokens": response.usage.prompt_tokens,
+                "completion_tokens": response.usage.completion_tokens,
+            },
+            model=response.model,
+            finish_reason=raw_stop,
+            stop_reason=StopReason.from_openai(raw_stop),
+        )
+
+    async def stream(
+        self,
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        max_tokens: int = 4096,
+        temperature: float = 0.0,
+    ) -> AsyncIterator[StreamChunk]:
+        kwargs: dict = dict(
+            model=self._model,
+            messages=self._to_openai_messages(messages),
+            max_completion_tokens=max_tokens,
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+        if not self._is_reasoning_model():
+            kwargs["temperature"] = temperature
+        if tools:
+            kwargs["tools"] = self._to_openai_tools(tools)
+
+        async for chunk in await self._client.chat.completions.create(**kwargs):
+            choice = chunk.choices[0] if chunk.choices else None
+            if choice:
+                delta = choice.delta
+                text = delta.content or ""
+                finish = choice.finish_reason
+                normalized = StopReason.from_openai(finish) if finish else None
+
+                if delta.tool_calls:
+                    if text:
+                        yield StreamChunk(delta=text, tool_call_delta=None, finish_reason=None)
+                    for tc in delta.tool_calls:
+                        tc_delta = {
+                            "index": tc.index,
+                            "id": tc.id or "",
+                            "function": {
+                                "name": getattr(tc.function, "name", "") or "",
+                                "arguments": getattr(tc.function, "arguments", "") or "",
+                            },
+                        }
+                        yield StreamChunk(
+                            delta="",
+                            tool_call_delta=tc_delta,
+                            finish_reason=finish,
+                            stop_reason=normalized,
+                        )
+                else:
+                    yield StreamChunk(
+                        delta=text,
+                        tool_call_delta=None,
+                        finish_reason=finish,
+                        stop_reason=normalized,
+                    )
+            elif chunk.usage:
+                yield StreamChunk(
+                    usage={
+                        "prompt_tokens": chunk.usage.prompt_tokens,
+                        "completion_tokens": chunk.usage.completion_tokens,
+                    },
+                )

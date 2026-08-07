@@ -1,0 +1,50 @@
+# Secrets
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+.claude/worktrees/
+push-image.sh
+build-push.ps1
+build-push.local.ps1
+push-image.log
+
+# Sub-project workspaces (user data, not application code)
+dev-projects/
+
+# Pre-downloaded wheels, debs, and browsers (generated, not committed)
+packages/api/wheels/
+packages/api/debs/
+packages/api/playwright-browsers/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+.pytest_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Node
+node_modules/
+packages/web/dist/
+packages/web/.vite/
+
+# DB
+*.db
+*.sqlite
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/settings.json
+
+# Alembic compiled
+packages/api/alembic/__pycache__/

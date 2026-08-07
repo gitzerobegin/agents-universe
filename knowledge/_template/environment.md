@@ -1,0 +1,72 @@
+---
+category: environment
+slug: environment/environment
+tags: [environment, integration, deployment]
+title: Project Environment
+---
+
+# Project Environment
+
+Runtime configuration for the project. Tools and skills resolve values from the
+`env` block below at execution time. No separate `config.json` needed.
+
+```env
+# ── Agent ────────────────────────────────────────────────────────────────
+AGENT_DEFAULT_LANGUAGE=en
+
+# ── Integration Keys ─────────────────────────────────────────────────────
+JIRA_PROJECT_KEY=
+CONFLUENCE_SPACE_KEY=
+CONFLUENCE_ROOT_PAGE_ID=
+GIT_REPOSITORY=
+
+# ── System Names ─────────────────────────────────────────────────────────
+JIRA_NAME=
+CONFLUENCE_NAME=
+GIT_NAME=
+
+# ── Deployment URLs ──────────────────────────────────────────────────────
+APP_URL_DEV=
+APP_URL_INT=
+APP_URL_UAT=
+APP_URL_PRD=
+
+# ── Kong Gateway ─────────────────────────────────────────────────────────
+# Base URLs appended with relative API paths by the kong tool.
+# Token selection: env=dev → kong:dev, env=uat → kong:uat, env=int → kong:int
+KONG_BASE_URL_DEV=
+KONG_BASE_URL_UAT=
+KONG_BASE_URL_INT=
+
+# ── Git Integration ──────────────────────────────────────────────────────
+GIT_PROVIDER=
+GIT_BASE_URL=
+GIT_API_BASE_PATH=
+GIT_COMMIT_SEARCH_MODE=branch
+
+# ── Atlassian / Jira ─────────────────────────────────────────────────────
+JIRA_TEST_ISSUE_TYPE=Test
+JIRA_TEST_LINK_TYPE=is tested by
+
+# ── Third-Party Integrations ─────────────────────────────────────────────
+# Non-secret integration config (base URLs, system names) should be saved as
+# project-scoped personal memory via memory_rw(memory_type="project_setting").
+# See integrations/custom-api.md for the full integration catalog.
+```
+
+## Project Secrets
+
+API tokens and secrets are NOT stored in this file. They are managed as
+encrypted project secrets via the Memory tab → 项目密钥 panel, or provided
+interactively when a tool first needs them.
+
+Secret token resolution order:
+1. `project_secrets` table (project-scoped, shared across project members)
+2. `user_tokens` table (legacy per-user fallback)
+3. Interactive secure prompt (if tool supports it)
+
+## Related Knowledge
+
+- [[domain/context]]
+- [[technical/technical-stack]]
+- [[technical/kong-map]]

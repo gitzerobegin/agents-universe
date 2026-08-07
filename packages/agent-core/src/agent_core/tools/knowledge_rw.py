@@ -1,0 +1,473 @@
+"""Knowledge read/write tool — manages Markdown knowledge files in the project.
+
+Supports hierarchical knowledge with dynamic loading/unloading:
+- read: one-time file access (content in tool result only)
+- write: persist changes to disk
+- load: bring a detail file into persistent dynamic context
+- unload: release a dynamically loaded file
+- refresh: re-read a file already in context (static or dynamic)
+- status: show context state (static, dynamic, deferred, overflow)
+- list: list files with status badges
+- search_by_slug: partial slug matching
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+import frontmatter
+
+from .base import Tool, ToolContext
+
+_log = logging.getLogger("agent_core.knowledge_rw")
+
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_/-]*$")
+
+
+def _safe_resolve(slug: str, knowledge_dir: Path) -> Path | None:
+    """Resolve slug to a path within knowledge_dir. Returns None if traversal detected."""
+    if not slug or ".." in slug.split("/"):
+        return None
+    target = (knowledge_dir / f"{slug}.md").resolve()
+    if not target.is_relative_to(knowledge_dir.resolve()):
+        return None
+    return target
+
+
+class KnowledgeRWTool(Tool):
+    name = "knowledge_rw"
+    description = (
+        "Read, write, load, unload, refresh, or list Markdown knowledge files. "
+        "Use 'load' to bring detail files into persistent context (visible across turns). "
+        "Use 'read' for one-time access. Use 'unload' to release dynamic context. "
+        "Use 'refresh' to reload a file that was updated. "
+        "Use 'children' to list immediate children of a knowledge file. "
+        "Slug format: '{category}/{filename-without-extension}'."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "operation": {
+                "type": "string",
+                "enum": ["read", "write", "load", "unload", "refresh", "status", "list", "search_by_slug", "children"],
+            },
+            "slug": {
+                "type": "string",
+                "description": "Knowledge slug, e.g. 'domain/context' or 'technical/api/get-users'",
+            },
+            "content": {
+                "type": "string",
+                "description": "Full Markdown content including frontmatter (for write only)",
+            },
+            "change_summary": {
+                "type": "string",
+                "description": "Brief description of what changed (for write only)",
+            },
+            "category": {
+                "type": "string",
+                "description": "Filter by category for list operation",
+            },
+            "root_only": {
+                "type": "boolean",
+                "description": "Only list root-level files (no parent) for list operation",
+            },
+        },
+        "required": ["operation"],
+    }
+
+    async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        operation = params["operation"]
+        knowledge_dir = Path(context.knowledge_dir())
+
+        if operation == "list":
+            return await self._op_list(params, knowledge_dir, context)
+
+        elif operation == "search_by_slug":
+            return await self._op_search(params, knowledge_dir)
+
+        elif operation == "read":
+            return await self._op_read(params, knowledge_dir)
+
+        elif operation == "write":
+            return await self._op_write(params, knowledge_dir, context)
+
+        elif operation == "load":
+            return await self._op_load(params, knowledge_dir, context)
+
+        elif operation == "unload":
+            return self._op_unload(params, context)
+
+        elif operation == "refresh":
+            return await self._op_refresh(params, knowledge_dir, context)
+
+        elif operation == "status":
+            return self._op_status(context)
+
+        elif operation == "children":
+            return self._op_children(params, context)
+
+        return {"error": f"Unknown operation: {operation}"}
+
+    # ------------------------------------------------------------------
+    # Operations
+    # ------------------------------------------------------------------
+
+    async def _op_list(self, params: dict, knowledge_dir: Path, context: ToolContext) -> dict:
+        category = params.get("category")
+        root_only = params.get("root_only", False)
+        search_root = knowledge_dir / category if category else knowledge_dir
+
+        def _scan():
+            files = []
+            if not search_root.exists():
+                return files
+            for md_file in sorted(search_root.rglob("*.md")):
+                if md_file.name.startswith("_"):
+                    continue
+                rel = md_file.relative_to(knowledge_dir)
+                slug = str(rel.with_suffix("")).replace("\\", "/")
+                try:
+                    post = frontmatter.load(str(md_file))
+                    title = post.metadata.get("title", md_file.stem)
+                    summary = post.metadata.get("summary", "")
+                    level = post.metadata.get("knowledge_level", "auto")
+                    parent = post.metadata.get("parent", None)
+                    children = post.metadata.get("children", [])
+                except Exception:
+                    title = md_file.stem
+                    summary = ""
+                    level = "auto"
+                    parent = None
+                    children = []
+                files.append({
+                    "slug": slug,
+                    "title": title,
+                    "knowledge_level": level,
+                    "summary": summary,
+                    "parent_slug": parent,
+                    "children_count": len(children) if isinstance(children, list) else 0,
+                })
+            return files
+
+        files = await asyncio.to_thread(_scan)
+        if root_only:
+            files = [f for f in files if not f["parent_slug"]]
+        for f in files:
+            f["status"] = self._get_slug_status(f["slug"], context)
+        return {"files": files, "count": len(files)}
+
+    async def _op_search(self, params: dict, knowledge_dir: Path) -> dict:
+        slug = params.get("slug", "")
+
+        def _scan():
+            results = []
+            if not knowledge_dir.exists():
+                return results
+            for md_file in knowledge_dir.rglob("*.md"):
+                rel_slug = str(md_file.relative_to(knowledge_dir).with_suffix("")).replace("\\", "/")
+                if slug.lower() in rel_slug.lower():
+                    results.append(rel_slug)
+            return results
+
+        results = await asyncio.to_thread(_scan)
+        return {"matches": results}
+
+    async def _op_read(self, params: dict, knowledge_dir: Path) -> dict:
+        slug = params.get("slug")
+        if not slug:
+            return {"error": "slug is required for read operation"}
+        file_path = _safe_resolve(slug, knowledge_dir)
+        if file_path is None:
+            return {"error": f"Invalid slug: path traversal detected in {slug!r}"}
+        import logging
+        _log = logging.getLogger("agent_core.knowledge_rw")
+        # Log the slug only — avoid leaking host filesystem structure into logs
+        _log.info("knowledge_rw read: slug=%s", slug)
+        if not await asyncio.to_thread(file_path.exists):
+            kdir_exists = await asyncio.to_thread(knowledge_dir.exists)
+            suggestions = []
+            if kdir_exists:
+                for md in knowledge_dir.rglob("*.md"):
+                    rel = str(md.relative_to(knowledge_dir).with_suffix("")).replace("\\", "/")
+                    if rel == slug or rel.endswith(f"/{slug}"):
+                        suggestions.append(rel)
+            err: dict = {
+                "error": f"Knowledge file not found: {slug}",
+                "checked_path": str(file_path),
+                "knowledge_dir_exists": kdir_exists,
+            }
+            if not kdir_exists:
+                err["hint"] = (
+                    f"Knowledge directory does not exist: {knowledge_dir}. "
+                    f"Check that PROJECTS_ROOT is configured correctly and the "
+                    f"project workspace was initialized on disk."
+                )
+            if suggestions:
+                err["did_you_mean"] = suggestions
+            return err
+        content = await asyncio.to_thread(file_path.read_text, "utf-8")
+        post = frontmatter.loads(content)
+        return {
+            "slug": slug,
+            "content": content,
+            "metadata": dict(post.metadata),
+            "word_count": len(post.content.split()),
+        }
+
+    async def _op_write(self, params: dict, knowledge_dir: Path, context: ToolContext) -> dict:
+        slug = params.get("slug")
+        content = params.get("content", "")
+        change_summary = params.get("change_summary", "Updated")
+
+        if not slug:
+            return {"error": "slug is required for write operation"}
+        if not _SLUG_RE.match(slug):
+            return {"error": f"Invalid slug format: {slug!r}. Use lowercase kebab-case with slashes."}
+
+        file_path = knowledge_dir / f"{slug}.md"
+
+        def _do_write() -> dict:
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            content_hash = hashlib.sha256(content.encode()).hexdigest()
+            if file_path.exists():
+                existing_hash = hashlib.sha256(file_path.read_text(encoding="utf-8").encode()).hexdigest()
+                if existing_hash == content_hash:
+                    return {"success": True, "slug": slug, "changed": False, "reason": "content identical",
+                            "content_hash": content_hash}
+            file_path.write_text(content, encoding="utf-8")
+            return {
+                "success": True,
+                "slug": slug,
+                "path": str(file_path),
+                "word_count": len(content.split()),
+                "content_hash": content_hash,
+                "change_summary": change_summary,
+                "changed": True,
+            }
+
+        result = await asyncio.to_thread(_do_write)
+        if result.get("changed"):
+            if context.knowledge_cache is not None:
+                context.knowledge_cache.invalidate_slug(context.project_id, slug)
+            # Update knowledge_metadata DB so completeness scores reflect the new content.
+            if context.db_session is not None:
+                try:
+                    from agent_core.knowledge.index import reindex_one
+                    await reindex_one(
+                        fs_path=str(file_path),
+                        project_id=context.project_id,
+                        db_session=context.db_session,
+                    )
+                except Exception:
+                    _log.warning("Knowledge reindex failed for slug=%s project=%s", slug, context.project_id, exc_info=True)
+            # Notify the frontend so the knowledge progress bar updates in real time.
+            if context.session is not None:
+                try:
+                    await context.session.emit("knowledge_updated", slug=slug)
+                except Exception:
+                    _log.debug("knowledge_updated emit failed for slug=%s", slug, exc_info=True)
+
+            # Warn if a primary API file is too large without detail children
+            result = self._check_split_warning(slug, content, knowledge_dir, result)
+
+        return result
+
+    async def _op_load(self, params: dict, knowledge_dir: Path, context: ToolContext) -> dict:
+        from agent_core.knowledge.loader import load_dynamic_entry
+
+        slug = params.get("slug")
+        if not slug:
+            return {"error": "slug is required for load operation"}
+
+        file_path = _safe_resolve(slug, knowledge_dir)
+        if file_path is None:
+            return {"error": f"Invalid slug: path traversal detected in {slug!r}"}
+
+        ctx = context.project_context
+        if ctx is None:
+            return {"error": "No project context available"}
+
+        # Already in static context
+        if slug in ctx.loaded_content:
+            return {"status": "already_loaded", "slug": slug, "source": "static"}
+
+        # Already dynamically loaded
+        if slug in ctx.dynamically_loaded:
+            return {"status": "already_loaded", "slug": slug, "source": "dynamic"}
+        if not await asyncio.to_thread(file_path.exists):
+            kdir_exists = await asyncio.to_thread(knowledge_dir.exists)
+            err: dict = {
+                "error": f"Knowledge file not found: {slug}",
+                "checked_path": str(file_path),
+                "knowledge_dir_exists": kdir_exists,
+            }
+            if not kdir_exists:
+                err["hint"] = (
+                    f"Knowledge directory does not exist: {knowledge_dir}. "
+                    f"Check PROJECTS_ROOT configuration."
+                )
+            return err
+
+        content = await asyncio.to_thread(file_path.read_text, "utf-8")
+
+        # Load into dynamic context
+        load_dynamic_entry(
+            ctx, slug, content,
+            context.current_turn,
+            task_id=context.current_task_id,
+        )
+
+        return {
+            "status": "loaded",
+            "slug": slug,
+            "bound_to_task": context.current_task_id,
+        }
+
+    def _op_unload(self, params: dict, context: ToolContext) -> dict:
+        from agent_core.knowledge.loader import unload_dynamic_entry
+
+        slug = params.get("slug")
+        if not slug:
+            return {"error": "slug is required for unload operation"}
+
+        ctx = context.project_context
+        if ctx is None:
+            return {"error": "No project context available"}
+
+        removed = unload_dynamic_entry(ctx, slug)
+        if not removed:
+            return {"status": "not_loaded", "slug": slug}
+        return {"status": "unloaded", "slug": slug}
+
+    async def _op_refresh(self, params: dict, knowledge_dir: Path, context: ToolContext) -> dict:
+        """Re-read a file already in context (static or dynamic) to pick up changes."""
+        from agent_core.knowledge.loader import refresh_dynamic_entry, update_context_file
+
+        slug = params.get("slug")
+        if not slug:
+            return {"error": "slug is required for refresh operation"}
+
+        file_path = _safe_resolve(slug, knowledge_dir)
+        if file_path is None:
+            return {"error": f"Invalid slug: path traversal detected in {slug!r}"}
+
+        ctx = context.project_context
+        if ctx is None:
+            return {"error": "No project context available"}
+        if not await asyncio.to_thread(file_path.exists):
+            kdir_exists = await asyncio.to_thread(knowledge_dir.exists)
+            err: dict = {
+                "error": f"Knowledge file not found: {slug}",
+                "checked_path": str(file_path),
+                "knowledge_dir_exists": kdir_exists,
+            }
+            if not kdir_exists:
+                err["hint"] = (
+                    f"Knowledge directory does not exist: {knowledge_dir}. "
+                    f"Check PROJECTS_ROOT configuration."
+                )
+            return err
+
+        new_content = await asyncio.to_thread(file_path.read_text, "utf-8")
+
+        if slug in ctx.dynamically_loaded:
+            refresh_dynamic_entry(ctx, slug, new_content)
+            return {"status": "refreshed", "slug": slug, "source": "dynamic"}
+        elif slug in ctx.loaded_content:
+            update_context_file(ctx, slug, new_content)
+            return {"status": "refreshed", "slug": slug, "source": "static"}
+        else:
+            return {"status": "not_loaded", "slug": slug, "hint": "Use 'load' to bring this file into context first."}
+
+    def _op_status(self, context: ToolContext) -> dict:
+        ctx = context.project_context
+        if ctx is None:
+            return {"error": "No project context available"}
+
+        return {
+            "static_loaded": len(ctx.loaded_content),
+            "dynamically_loaded": [
+                {"slug": s, "bound_to_task": r.task_id}
+                for s, r in ctx.dynamic_records.items()
+                if s in ctx.dynamically_loaded
+            ],
+            "dynamic_count": len(ctx.dynamically_loaded),
+            "deferred_available": [
+                {"slug": e.slug, "summary": e.summary, "parent": e.parent_slug, "depth": e.depth}
+                for e in ctx.deferred_entries.values()
+            ],
+            "overflow": ctx.overflow_slugs,
+        }
+
+    def _op_children(self, params: dict, context: ToolContext) -> dict:
+        slug = params.get("slug")
+        if not slug:
+            return {"error": "slug is required for children operation"}
+
+        ctx = context.project_context
+        if ctx is None:
+            return {"error": "No project context available"}
+
+        children = []
+        all_entries = list(ctx.deferred_entries.values()) + ctx.loaded_entries
+        for entry in all_entries:
+            if entry.parent_slug == slug:
+                children.append({
+                    "slug": entry.slug,
+                    "title": entry.title,
+                    "summary": entry.summary,
+                    "depth": entry.depth,
+                    "has_children": bool(entry.children_slugs),
+                })
+        return {"parent_slug": slug, "children": children, "count": len(children)}
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    _SPLIT_REQUIRED_SLUGS = ("technical/api-map", "technical/kong-map")
+    _SPLIT_WORD_THRESHOLD = 2000
+    _SPLIT_CHILD_DIRS = {
+        "technical/api-map": "technical/api",
+        "technical/kong-map": "technical/kong",
+    }
+
+    def _check_split_warning(self, slug: str, content: str, knowledge_dir: Path, result: dict) -> dict:
+        """Append a warning if a primary API file exceeds word threshold without detail children."""
+        if slug not in self._SPLIT_REQUIRED_SLUGS:
+            return result
+        word_count = len(content.split())
+        if word_count < self._SPLIT_WORD_THRESHOLD:
+            return result
+
+        child_dir = knowledge_dir / self._SPLIT_CHILD_DIRS[slug]
+        has_children = child_dir.exists() and any(child_dir.glob("*.md"))
+        if has_children:
+            return result
+
+        result["warning"] = (
+            f"MANDATORY SPLIT REQUIRED: '{slug}' has {word_count} words but NO detail child files exist. "
+            f"You MUST create per-service detail files under '{self._SPLIT_CHILD_DIRS[slug]}/' with "
+            f"knowledge_level: detail and parent: \"{slug}\". "
+            f"The task is NOT complete until detail files are created. "
+            f"See knowledge-manager skill 'API Documentation: Mandatory Two-Level Structure' for format."
+        )
+        return result
+
+    def _get_slug_status(self, slug: str, context: ToolContext) -> str:
+        ctx = context.project_context
+        if ctx is None:
+            return "unknown"
+        if slug in ctx.loaded_content:
+            return "loaded"
+        if slug in ctx.dynamically_loaded:
+            return "dynamic"
+        if slug in ctx.deferred_entries:
+            return "deferred"
+        if slug in ctx.overflow_slugs:
+            return "overflow"
+        return "unindexed"

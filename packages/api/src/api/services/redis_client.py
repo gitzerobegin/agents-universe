@@ -1,0 +1,93 @@
+"""Async Redis client — session management and active-user tracking."""
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from typing import Any, AsyncGenerator
+
+import redis.asyncio as aioredis
+from redis.asyncio import Redis
+
+from api.config import get_settings
+
+_pool: Redis | None = None
+
+
+async def init_redis() -> None:
+    global _pool
+    settings = get_settings()
+    _pool = aioredis.from_url(settings.effective_redis_url, decode_responses=True)
+
+
+async def close_redis() -> None:
+    global _pool
+    if _pool:
+        await _pool.aclose()
+        _pool = None
+
+
+def _get_pool() -> Redis:
+    if _pool is None:
+        raise RuntimeError("Redis not initialized — call init_redis() in app lifespan")
+    return _pool
+
+
+async def get_redis() -> AsyncGenerator[Redis, None]:
+    """FastAPI dependency — yields the shared Redis connection pool."""
+    yield _get_pool()
+
+
+# ── Session ───────────────────────────────────────────────────────────────────
+
+async def save_session(redis: Redis, session_id: str, data: dict[str, Any], ttl: int) -> None:
+    await redis.setex(f"session:{session_id}", ttl, json.dumps(data))
+
+
+async def get_session(redis: Redis, session_id: str) -> dict[str, Any] | None:
+    raw = await redis.get(f"session:{session_id}")
+    return json.loads(raw) if raw else None
+
+
+async def delete_session(redis: Redis, session_id: str) -> None:
+    await redis.delete(f"session:{session_id}")
+
+
+# ── OAuth state (CSRF nonce) ───────────────────────────────────────────────────
+
+async def save_oauth_state(redis: Redis, state: str, ttl: int = 300) -> None:
+    await redis.setex(f"oauth_state:{state}", ttl, "1")
+
+
+async def validate_and_consume_state(redis: Redis, state: str) -> bool:
+    """Returns True and deletes the nonce if it exists; False if it doesn't.
+
+    Uses GETDEL for atomicity (Redis 6.2+). Falls back to a Lua script on
+    older Redis to avoid a TOCTOU race where two concurrent callbacks could
+    both see the key before either deletes it.
+    """
+    key = f"oauth_state:{state}"
+    try:
+        result = await redis.getdel(key)
+    except Exception:
+        _LUA = (
+            "local v = redis.call('GET', KEYS[1]); "
+            "if v then redis.call('DEL', KEYS[1]) end; "
+            "return v"
+        )
+        result = await redis.eval(_LUA, 1, key)
+    return bool(result)
+
+
+# ── Active users ──────────────────────────────────────────────────────────────
+
+async def track_active_user(redis: Redis, user_id: str, window: int) -> None:
+    """Record activity for user_id and evict members older than 2×window."""
+    now = int(time.time())
+    await redis.zadd("active_users", {user_id: now})
+    await redis.zremrangebyscore("active_users", "-inf", now - window * 2)
+
+
+async def get_active_users_count(redis: Redis, window: int) -> int:
+    now = int(time.time())
+    return await redis.zcount("active_users", now - window, "+inf")

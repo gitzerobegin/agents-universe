@@ -1,0 +1,332 @@
+"""Integration endpoints — proxy access to Jira, Confluence, Git, Kong.
+
+These endpoints allow the agent tools and frontend to call external services.
+Tokens are read from the user's encrypted records in user_tokens table.
+Base URLs come from system config (env vars).
+"""
+from __future__ import annotations
+
+import json
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from api.config import get_settings
+from api.database import get_db
+from api.dependencies.auth import UserInfo, get_current_user
+from api.models.user import UserToken
+from api.services.token_vault import decrypt
+
+router = APIRouter(prefix="/api/integrations")
+
+_log = logging.getLogger("agent_world.integrations")
+
+
+def _external_error(service: str, e: Exception) -> HTTPException:
+    """Log the real exception server-side; return a generic 502 to the client.
+
+    Raw exception strings from external services may contain internal URLs,
+    hostnames, or auth hints — never send them to the client.
+    """
+    _log.error("External service call failed (%s)", service, exc_info=e)
+    return HTTPException(status_code=502, detail=f"External service unavailable: {service}")
+
+
+async def _get_user_token(db: AsyncSession, user_id: str, service_key: str) -> str:
+    """Decrypt and return a user's token for a given service key."""
+    result = await db.execute(
+        select(UserToken).where(
+            UserToken.user_id == user_id,
+            UserToken.service_key == service_key,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=400, detail=f"Token not configured: {service_key}")
+    return decrypt(row.encrypted_value, user_id)
+
+
+# ── Jira ─────────────────────────────────────────────────────────────────
+
+class JiraCommentBody(BaseModel):
+    body: str
+
+
+def _jira_client(email: str, token: str):
+    from api.services.jira_client import JiraClient
+    return JiraClient(email=email, api_token=token)
+
+
+@router.get("/jira/issue/{issue_key}")
+async def get_jira_issue(
+    issue_key: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    token = await _get_user_token(db, current_user.user_id, "jira")
+    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    try:
+        client = _jira_client(email, token)
+        return await client.get_issue(issue_key)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("jira", e)
+
+
+@router.get("/jira/issue/{issue_key}/comments")
+async def get_jira_comments(
+    issue_key: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    token = await _get_user_token(db, current_user.user_id, "jira")
+    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    try:
+        client = _jira_client(email, token)
+        return await client.get_issue_comments(issue_key)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("jira", e)
+
+
+@router.get("/jira/issue/{issue_key}/transitions")
+async def get_jira_transitions(
+    issue_key: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    token = await _get_user_token(db, current_user.user_id, "jira")
+    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    try:
+        client = _jira_client(email, token)
+        return await client.get_issue_transitions(issue_key)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("jira", e)
+
+
+@router.post("/jira/issue/{issue_key}/comment")
+async def add_jira_comment(
+    issue_key: str,
+    body: JiraCommentBody,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    token = await _get_user_token(db, current_user.user_id, "jira")
+    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    try:
+        client = _jira_client(email, token)
+        return await client.add_comment(issue_key, body.body)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("jira", e)
+
+
+@router.get("/jira/search")
+async def search_jira(
+    jql: str = Query(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    token = await _get_user_token(db, current_user.user_id, "jira")
+    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    try:
+        client = _jira_client(email, token)
+        return await client.search_issues(jql)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("jira", e)
+
+
+# ── Confluence ───────────────────────────────────────────────────────────
+
+@router.get("/confluence/page/{page_id}")
+async def get_confluence_page(
+    page_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    from api.services.confluence_client import ConfluenceClient
+    token = await _get_user_token(db, current_user.user_id, "confluence")
+    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    try:
+        client = ConfluenceClient(email=email, api_token=token)
+        page = await client.get_page(page_id)
+        body_html = page.get("body", {}).get("storage", {}).get("value", "")
+        return {
+            "id": page.get("id"),
+            "title": page.get("title"),
+            "body_html": body_html,
+            "body_text": ConfluenceClient.html_to_text(body_html),
+            "version": page.get("version", {}).get("number"),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("confluence", e)
+
+
+@router.get("/confluence/tree/{root_page_id}")
+async def get_confluence_tree(
+    root_page_id: str,
+    max_pages: int = Query(100, le=500),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    from api.services.confluence_client import ConfluenceClient
+    token = await _get_user_token(db, current_user.user_id, "confluence")
+    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    try:
+        client = ConfluenceClient(email=email, api_token=token)
+        return await client.get_page_tree(root_page_id, max_pages=max_pages)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("confluence", e)
+
+
+# ── Git (GitHub Enterprise) ──────────────────────────────────────────────
+
+@router.get("/git/user")
+async def get_git_user(
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    from api.services.git_client import GitClient
+    token = await _get_user_token(db, current_user.user_id, "git")
+    try:
+        client = GitClient(token=token)
+        return await client.get_user()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("git", e)
+
+
+@router.get("/git/repos/{owner}/{repo}/pulls")
+async def list_git_prs(
+    owner: str,
+    repo: str,
+    state: str = Query("open"),
+    author: str | None = Query(None),
+    reviewer: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    from api.services.git_client import GitClient
+    token = await _get_user_token(db, current_user.user_id, "git")
+    try:
+        client = GitClient(token=token)
+        return await client.list_prs(owner, repo, state=state, author=author, reviewer=reviewer)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("git", e)
+
+
+@router.get("/git/repos/{owner}/{repo}/pulls/{number}")
+async def get_git_pr(
+    owner: str,
+    repo: str,
+    number: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    from api.services.git_client import GitClient
+    token = await _get_user_token(db, current_user.user_id, "git")
+    try:
+        client = GitClient(token=token)
+        pr = await client.get_pr(owner, repo, number)
+        files = await client.get_pr_files(owner, repo, number)
+        commits = await client.get_pr_commits(owner, repo, number)
+        return {"pr": pr, "files": files, "commits": commits}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("git", e)
+
+
+@router.get("/git/repos/{owner}/{repo}/commits/{sha}/checks")
+async def get_commit_checks(
+    owner: str,
+    repo: str,
+    sha: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    from api.services.git_client import GitClient
+    token = await _get_user_token(db, current_user.user_id, "git")
+    try:
+        client = GitClient(token=token)
+        status = await client.get_commit_status(owner, repo, sha)
+        check_runs = await client.get_check_runs(owner, repo, sha)
+        return {"combined_status": status, "check_runs": check_runs}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _external_error("git", e)
+
+
+# ── Kong ─────────────────────────────────────────────────────────────────
+
+class KongRequestBody(BaseModel):
+    method: str = "GET"
+    path: str
+    base_url: str | None = None
+    body: dict | None = None
+    env: str = "dev"
+
+
+@router.post("/kong/request")
+async def kong_request(
+    req: KongRequestBody,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    import httpx
+
+    service_key = f"kong:{req.env}" if req.env in ("dev", "uat", "int") else "kong:dev"
+    token = await _get_user_token(db, current_user.user_id, service_key)
+
+    settings = get_settings()
+    base = req.base_url or settings.app_base_url
+    url = f"{base.rstrip('/')}{req.path}"
+    headers = {"x-api-key": token, "Accept": "application/json"}
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            if req.method.upper() == "GET":
+                resp = await client.get(url, headers=headers)
+            elif req.method.upper() == "POST":
+                resp = await client.post(url, headers=headers, json=req.body)
+            elif req.method.upper() == "PUT":
+                resp = await client.put(url, headers=headers, json=req.body)
+            elif req.method.upper() == "DELETE":
+                resp = await client.delete(url, headers=headers)
+            else:
+                raise HTTPException(status_code=400, detail=f"Unsupported method: {req.method}")
+
+        if resp.headers.get("content-type", "").startswith("application/json"):
+            try:
+                body = resp.json()
+            except (ValueError, json.JSONDecodeError):
+                body = resp.text
+        else:
+            body = resp.text
+        return {"status": resp.status_code, "body": body}
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError as e:
+        return {"status": e.response.status_code, "body": e.response.text}
+    except Exception as e:
+        raise _external_error("kong", e)
+
+

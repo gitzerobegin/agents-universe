@@ -1,0 +1,260 @@
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+export interface User {
+  userId: string
+  displayName: string
+}
+
+// ── Project ───────────────────────────────────────────────────────────────────
+
+export interface Project {
+  project_id: string
+  slug: string
+  display_name: string
+  parent_id: string | null
+  fs_path: string | null
+  onboarding_recommended?: boolean
+  can_delete: boolean
+}
+
+// ── Agent ─────────────────────────────────────────────────────────────────────
+
+export interface EquippedItem {
+  slug: string
+  description: string
+}
+
+export interface ModelConfig {
+  config_id: string
+  provider: string
+  model_id: string
+  key_hint: string | null
+  base_url: string | null
+  is_system: boolean
+}
+
+export interface AgentInfo {
+  agent_id: string
+  slug: string
+  label: string
+  description: string
+  category: string
+  skills: EquippedItem[]
+  workflows: EquippedItem[]
+}
+
+// ── Conversation ──────────────────────────────────────────────────────────────
+
+export interface Annotation {
+  type: 'box' | 'circle' | 'label' | 'arrow'
+  x: number
+  y: number
+  w?: number
+  h?: number
+  label?: string
+  color?: string
+}
+
+export interface ImageRecord {
+  id: string
+  url: string
+  alt: string
+  width?: number
+  height?: number
+  annotations?: Annotation[]
+}
+
+export interface ToolCallRecord {
+  callId: string
+  tool: string
+  input: Record<string, unknown>
+  output?: Record<string, unknown>
+  status: 'preparing' | 'running' | 'done' | 'error' | 'interrupted'
+  taskId?: string
+  currentStep?: string
+  nextStep?: string
+}
+
+export interface Message {
+  id: string
+  role: 'user' | 'assistant' | 'tool'
+  content: string
+  toolCalls?: ToolCallRecord[]
+  images?: ImageRecord[]
+  knowledgeLoaded?: string[]
+  modelTier?: string
+  modelName?: string
+  isError?: boolean
+  timestamp: number
+}
+
+export interface SelectionPrompt {
+  promptId: string
+  fieldKey: string
+  question: string
+  options: Array<{ label: string; value: string; description?: string }>
+  allowOther?: boolean
+  kind?: 'selection' | 'text'
+  title?: string
+  message?: string
+  secret?: boolean
+  taskId?: string
+  serviceKey?: string
+  environment?: string
+  saveToProjectSecrets?: boolean
+}
+
+export interface AgentTask {
+  id: string
+  title: string
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped'
+  modelTier?: string
+  summary?: string
+  error?: string
+  currentStep?: string
+  nextStep?: string
+  progressCompleted?: number
+  progressTotal?: number
+}
+
+export interface ContextUsage {
+  staticFiles: number
+  dynamicFiles: number
+  deferredFiles: number
+  overflowFiles: number
+  conversationHistoryTokens: number
+  pendingTaskTokens: number
+  totalBudget: number
+}
+
+export interface DbMessage {
+  message_id: string
+  role: string
+  content: string
+  tool_calls: Array<{
+    call_id: string
+    tool: string
+    input: Record<string, unknown>
+    output?: Record<string, unknown>
+    status: string
+    task_id?: string | null
+  }>
+  images?: ImageRecord[] | null
+  created_at: string
+}
+
+export interface DbTask {
+  task_id: string
+  title: string
+  status: string
+  estimated_complexity?: string
+  result_summary?: string
+  error_message?: string
+  current_step?: string | null
+  next_step?: string | null
+  progress_completed?: number | null
+  progress_total?: number | null
+}
+
+// ── Knowledge ─────────────────────────────────────────────────────────────────
+
+export interface KnowledgeItem {
+  knowledge_id: string
+  slug: string
+  title: string
+  category: string
+  completeness_score: number
+  tags: string[]
+  word_count: number
+  knowledge_level: 'index' | 'root' | 'detail' | 'auto'
+  parent_slug: string | null
+  children_slugs: string[]
+  summary: string
+  depth: number
+}
+
+export interface KnowledgeChildItem {
+  slug: string
+  title: string
+  summary: string
+  has_children: boolean
+  depth: number
+}
+
+export interface KnowledgeAncestor {
+  slug: string
+  title: string
+}
+
+export interface DynamicLoadedItem {
+  slug: string
+  boundToTask: string | null
+}
+
+export type CategoryCompleteness = Record<string, number>
+
+// ── Memory ────────────────────────────────────────────────────────────────────
+
+export interface SessionNote {
+  note: string
+  timestamp: number
+}
+
+export interface PersonalMemory {
+  memory_id: string
+  content: string
+  tags: string[]
+  created_by: string
+  created_at: string | null
+  updated_at: string | null
+  project_id: string | null
+}
+
+export interface EpisodicMemory {
+  episode_id: string
+  conversation_id: string
+  summary: string
+  key_findings: string[]
+  open_questions: string[]
+  generated_by: string | null
+  created_at: string | null
+}
+
+// ── WebSocket ─────────────────────────────────────────────────────────────────
+
+export type WsStatus = 'connecting' | 'connected' | 'disconnected' | 'failed'
+
+export interface WsMessage {
+  type: string
+  [key: string]: unknown
+}
+
+// ── Conversation list ─────────────────────────────────────────────────────────
+
+export interface ConversationItem {
+  conversation_id: string
+  title: string | null
+  agent_id: string | null
+  agent_slug: string | null
+  token_budget: number
+  tokens_used: number
+  message_count: number
+  active_task_count: number
+  total_task_count: number
+  created_at: string
+  updated_at?: string | null
+  has_running_tasks?: boolean
+}
+
+// ── Project Secrets ──────────────────────────────────────────────────────────
+
+export interface ProjectSecret {
+  secret_id: string
+  service_key: string
+  environment: string | null
+  secret_name: string
+  display_name: string | null
+  key_hint: string | null
+  created_by: string
+  updated_at: string | null
+}

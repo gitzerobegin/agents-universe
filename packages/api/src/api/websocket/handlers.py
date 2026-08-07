@@ -1,0 +1,1284 @@
+"""WebSocket handlers for conversation streaming."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid as _uuid_mod
+from datetime import date, datetime
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+
+def _json_default(obj: object) -> object:
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+from ..logging_setup import correlation_ctx_var, request_id_var
+from .manager import manager
+
+_log = logging.getLogger("agent_world.ws")
+
+router = APIRouter()
+
+
+@router.websocket("/ws/conversations/{conversation_id}")
+async def conversation_ws(conversation_id: str, ws: WebSocket):
+    """WebSocket endpoint for a conversation.
+
+    Authenticates via the httpOnly 'x-auth-token' cookie (sent automatically
+    by the browser on same-origin requests).
+
+    Message types FROM client:
+      {"type": "message", "content": "...", "agent_id": "..."}
+      {"type": "abort"}
+      {"type": "ping"}
+      {"type": "user_selection_response", "prompt_id": "...", "value": "..."}
+
+    Message types TO client:
+      stream_delta, tool_call_start, tool_call_end, knowledge_loaded,
+      token_update, image_output, stream_end, error,
+      complexity_assessed, context_usage, task_plan_created, task_started,
+      task_progress, task_completed, task_failed, task_plan_revised,
+      agentic_loop_completed, abort_ack
+    """
+    from api.config import get_settings
+    from api.services.redis_client import _get_pool, get_session, save_session
+
+    settings = get_settings()
+
+    if settings.auth_bypass_enabled:
+        user_id = settings.auth_bypass_user_id
+    else:
+        session_id = ws.cookies.get(settings.auth_cookie_name)
+        if not session_id:
+            await ws.close(code=4001)
+            return
+        try:
+            redis = _get_pool()
+            session_data = await get_session(redis, session_id)
+        except Exception:
+            _log.warning("WebSocket session auth failed for conversation %s", conversation_id, exc_info=True)
+            await ws.close(code=4001)
+            return
+        if not session_data or "user_id" not in session_data:
+            await ws.close(code=4001)
+            return
+        user_id = session_data["user_id"]
+
+    # Authorize the conversation before registering the socket.  In particular,
+    # do not let an unauthorized client replace the connection/abort event for
+    # a conversation key it does not own.
+    from api.database import AsyncSessionLocal
+    from api.models.conversation import Conversation
+    from api.models.project import Project
+    from sqlalchemy import select
+
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(Conversation.conversation_id)
+            .join(Project, Project.project_id == Conversation.project_id)
+            .where(
+                Conversation.conversation_id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.status == "active",
+                Project.is_active == True,  # noqa: E712
+            )
+        )
+        authorized = result.scalar_one_or_none() is not None
+
+    if not authorized:
+        # Accept only long enough to return a protocol-level error; manager.connect
+        # must never run on this path, so abort/selection messages cannot affect the
+        # owner's active connection.
+        await ws.accept()
+        await ws.send_json({"type": "error", "message": "Conversation not found"})
+        await ws.close(code=4403)
+        return
+
+    await manager.connect(conversation_id, ws)
+    active_task: asyncio.Task | None = None
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except (json.JSONDecodeError, ValueError):
+                await ws.send_json({"type": "error", "message": "Invalid JSON"})
+                continue
+
+            if msg.get("type") == "ping":
+                await ws.send_json({"type": "pong"})
+                continue
+
+            if msg.get("type") == "abort":
+                manager.signal_abort(conversation_id)
+                continue
+
+            if msg.get("type") == "user_selection_response":
+                prompt_id = msg.get("prompt_id") or msg.get("request_id", "")
+                is_secret = msg.get("secret", False)
+                save_to_project = msg.get("save_to_project_secrets", False)
+
+                # Always persist secrets even if the agent session has ended
+                # (e.g. task timed out while waiting for user input).
+                if is_secret and save_to_project:
+                    saved = await _save_secret_from_response(
+                        conversation_id, user_id, msg
+                    )
+                    _log.info("user_selection_response: saved secret=%s prompt_id=%s", saved, prompt_id)
+                    if saved:
+                        await ws.send_json({"type": "secrets_updated"})
+                    sess = manager.get_session(conversation_id)
+                    if sess:
+                        sess.resolve_user_selection_secret(prompt_id, saved=saved)
+                    else:
+                        # Agent already finished; secret is saved for next invocation
+                        await ws.send_json({"type": "info", "message": "密钥已保存。下次调用时将自动使用。"})
+                else:
+                    sess = manager.get_session(conversation_id)
+                    if sess:
+                        resolved = sess.resolve_user_selection(
+                            prompt_id, msg.get("value", "")
+                        )
+                        if not resolved:
+                            _log.warning("user_selection_response: no pending prompt for prompt_id=%s", prompt_id)
+                            await ws.send_json({"type": "error", "message": "No pending prompt for that prompt_id"})
+                    else:
+                        _log.warning("user_selection_response: no session for %s", conversation_id)
+                        await ws.send_json({"type": "error", "message": "No active agent session — the agent may have timed out. Please resend your message."})
+                continue
+
+            if msg.get("type") == "message":
+                # Reject new message if agent is still running
+                if active_task and not active_task.done():
+                    await ws.send_json({"type": "error", "message": "Agent is still processing. Send abort first."})
+                    continue
+                # Reset abort event before processing new message
+                manager.reset_abort(conversation_id)
+                # Renew session TTL on each user message (skip in auth bypass mode)
+                if not settings.auth_bypass_enabled:
+                    await save_session(redis, session_id, session_data, settings.session_ttl)
+                active_task = asyncio.create_task(
+                    _handle_message(conversation_id, ws, msg, user_id)
+                )
+                active_task.add_done_callback(lambda t: _on_task_done(t, ws))
+
+    except WebSocketDisconnect:
+        if active_task and not active_task.done():
+            active_task.cancel()
+        asyncio.create_task(_maybe_generate_episode(conversation_id, user_id))
+        await manager.disconnect(conversation_id, ws)
+    except Exception as e:
+        _log.error("WebSocket handler error for %s: %s", conversation_id, e, exc_info=True)
+        try:
+            await ws.send_json({"type": "error", "message": "An internal error occurred. Please try again."})
+        except Exception:
+            _log.debug("Failed to send error to client for %s (likely disconnected)", conversation_id)
+        if active_task and not active_task.done():
+            active_task.cancel()
+        await manager.disconnect(conversation_id, ws)
+
+
+def _on_task_done(task: asyncio.Task, ws: WebSocket) -> None:
+    """Log unhandled exceptions from background agent tasks."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc:
+        import logging
+        logging.getLogger("agent_world.ws").error(
+            "Agent task failed (unhandled): %s", exc, exc_info=exc
+        )
+
+
+async def _handle_message(
+    conversation_id: str, ws: WebSocket, msg: dict, user_id: str
+) -> None:
+    """Run agent for the incoming user message and stream events back."""
+    from api.config import get_settings
+    from api.database import AsyncSessionLocal
+    from agent_core.agent import Agent, AgentConfig
+    from agent_core.compressor import compress_history, estimate_history_tokens
+    from agent_core.knowledge.loader import load_project_context
+    from agent_core.providers.base import Message
+    from agent_core.session import ConversationSession
+    from agent_core.tools.base import ToolContext
+    from pathlib import Path
+    from sqlalchemy import select
+    from api.models.conversation import Conversation, Message as DbMessage, AgentTask
+    from api.models.project import Project
+    from api.services.token_vault import decrypt
+
+    settings = get_settings()
+
+    req_token = request_id_var.set(str(_uuid_mod.uuid4())[:8])
+    ctx_token = correlation_ctx_var.set({
+        "conversation_id": conversation_id,
+        "user_id": user_id,
+    })
+
+    try:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                select(Conversation)
+                .join(Project, Project.project_id == Conversation.project_id)
+                .where(
+                    Conversation.conversation_id == conversation_id,
+                    Conversation.user_id == user_id,
+                    Conversation.status == "active",
+                    Project.is_active == True,  # noqa: E712
+                )
+            )
+            conv = result.scalar_one_or_none()
+            if not conv:
+                await ws.send_json({"type": "error", "message": "Conversation not found"})
+                return
+
+            project_id = str(conv.project_id)
+            correlation_ctx_var.set({
+                "conversation_id": conversation_id,
+                "project_id": project_id,
+                "user_id": user_id,
+            })
+
+            # Load model configs for this user.
+            from api.models.user import UserModelConfig
+            _settings = get_settings()
+            _ssl_verify = _settings.llm_ssl_verify
+
+            credentials: dict[str, dict] = {}
+            tier_models: dict[str, dict] = {}
+            azure_configs_missing_endpoint: set[str] = set()
+
+            def _build_cred(provider: str, plain: str, base_url: str | None = None, model_id: str | None = None) -> dict:
+                cred: dict = {"api_key": plain, "ssl_verify": _ssl_verify}
+                if provider == "azure_openai":
+                    cred["endpoint"] = (base_url or "").strip()
+                elif base_url:
+                    cred["base_url"] = base_url.strip()
+                if model_id:
+                    cred["model"] = model_id
+                return cred
+
+            # Primary source: user_model_configs table
+            configs_result = await db.execute(
+                select(UserModelConfig)
+                .where(UserModelConfig.user_id == user_id)
+                .order_by(UserModelConfig.sort_order)
+            )
+            for mc in configs_result.scalars().all():
+                if mc.encrypted_key:
+                    try:
+                        plain = decrypt(mc.encrypted_key, mc.user_id)
+                        if mc.provider == "azure_openai" and not (mc.base_url or "").strip():
+                            azure_configs_missing_endpoint.add(mc.config_id)
+                            continue
+                        credentials[mc.config_id] = _build_cred(mc.provider, plain, base_url=mc.base_url, model_id=mc.model_id)
+                        tier_models[mc.config_id] = {"provider": mc.provider, "model": mc.model_id}
+                    except Exception:
+                        _log.warning("Failed to decrypt model config %s for user %s", mc.config_id, user_id, exc_info=True)
+
+            # Legacy fallback: user_api_keys + user_tier_models (for pre-migration users)
+            if not tier_models:
+                from api.models.user import UserApiKey, UserToken, UserTierModel
+                _LLM_PROVIDERS = {"anthropic", "openai", "azure_openai", "google_gemini"}
+                keys_result = await db.execute(
+                    select(UserApiKey).where(UserApiKey.user_id == user_id)
+                )
+                for uk in keys_result.scalars().all():
+                    try:
+                        if uk.provider == "azure_openai" and not (uk.base_url or "").strip():
+                            continue
+                        plain = decrypt(uk.encrypted_value, uk.user_id)
+                        # Preserve legacy user-owned endpoints until the user migrates
+                        # this credential to UserModelConfig; never fall back to a
+                        # shared system endpoint.
+                        credentials[uk.provider] = _build_cred(
+                            uk.provider, plain, base_url=uk.base_url
+                        )
+                    except Exception:
+                        _log.warning("Failed to decrypt legacy API key for provider %s, user %s", uk.provider, user_id, exc_info=True)
+                if len(credentials) < len(_LLM_PROVIDERS):
+                    legacy_result = await db.execute(
+                        select(UserToken).where(UserToken.user_id == user_id)
+                    )
+                    for tok in legacy_result.scalars().all():
+                        provider = tok.service_key.split(":", 1)[0]
+                        if provider in _LLM_PROVIDERS and provider not in credentials:
+                            try:
+                                if provider == "azure_openai" and not (tok.base_url or "").strip():
+                                    continue
+                                plain = decrypt(tok.encrypted_value, tok.user_id)
+                                # Preserve legacy user-owned endpoints until the user migrates
+                                # this credential to UserModelConfig; never fall back to a
+                                # shared system endpoint.
+                                credentials[provider] = _build_cred(
+                                    provider, plain, base_url=tok.base_url, model_id=tok.model_id
+                                )
+                            except Exception:
+                                _log.warning("Failed to decrypt legacy token for provider %s, user %s", provider, user_id, exc_info=True)
+                tiers_result = await db.execute(
+                    select(UserTierModel).where(UserTierModel.user_id == user_id)
+                )
+                for tm in tiers_result.scalars().all():
+                    if tm.tier in credentials:
+                        tier_models[tm.tier] = {"provider": tm.provider, "model": tm.model_id}
+
+            # System default fallback
+            _sys_default_id = "system-default"
+            if _settings.system_default_model_id and _settings.system_default_api_key:
+                tier_models[_sys_default_id] = {"provider": "openai", "model": _settings.system_default_model_id}
+                credentials[_sys_default_id] = _build_cred(
+                    "openai", _settings.system_default_api_key,
+                    base_url=_settings.system_default_base_url or None,
+                    model_id=_settings.system_default_model_id,
+                )
+
+            if not tier_models:
+                await ws.send_json({
+                    "type": "error",
+                    "message": "No model configured. Go to Settings → AI Models to add a provider and model.",
+                })
+                return
+
+            # Defaults may fall back, but an explicit selection must never run
+            # under a different model than the one shown in the UI.
+            config_id_override = msg.get("config_id") or msg.get("provider")
+            if config_id_override:
+                if config_id_override in azure_configs_missing_endpoint:
+                    await ws.send_json({
+                        "type": "error",
+                        "code": "azure_endpoint_required",
+                        "message": "The selected Azure OpenAI model requires an endpoint. Configure its Base URL in Settings → AI Models.",
+                    })
+                    return
+                if config_id_override not in tier_models or config_id_override not in credentials:
+                    await ws.send_json({
+                        "type": "error",
+                        "code": "model_config_unavailable",
+                        "message": "The selected model has no usable API key. Configure its API key in Settings → AI Models.",
+                    })
+                    return
+                target_config = config_id_override
+            else:
+                target_config = next((key for key in tier_models if key in credentials), None)
+
+            if not target_config:
+                await ws.send_json({
+                    "type": "error",
+                    "message": "No API key configured. Go to Settings → AI Models and configure an API key first.",
+                })
+                return
+            provider_override = target_config
+
+            # Find project fs_path
+            from api.paths import resolve_project_fs_path
+            try:
+                fs_path = await resolve_project_fs_path(project_id, db)
+            except ValueError as e:
+                await ws.send_json({"type": "error", "message": str(e)})
+                return
+
+            # Load agent config
+            from api.paths import AGENTS_DIR
+            agent_id = msg.get("agent_id")
+            agent_config_path = None
+            if agent_id:
+                custom_path = AGENTS_DIR / f"{agent_id}.agent.md"
+                if not custom_path.exists():
+                    await ws.send_json({
+                        "type": "error",
+                        "code": "agent_config_not_found",
+                        "message": "The selected agent configuration is not available.",
+                    })
+                    return
+                agent_config_path = str(custom_path)
+            else:
+                # Only an omitted agent may use the default definition.
+                available = sorted(AGENTS_DIR.glob("*.agent.md"))
+                if available:
+                    agent_config_path = str(available[0])
+
+            if not agent_config_path:
+                await ws.send_json({
+                    "type": "error",
+                    "code": "agent_config_not_found",
+                    "message": "No agent configuration is available for the requested agent.",
+                })
+                return
+            if not Path(agent_config_path).exists():
+                await ws.send_json({
+                    "type": "error",
+                    "code": "agent_config_not_found",
+                    "message": "Agent configuration file not found.",
+                })
+                return
+
+            agent_config = AgentConfig.from_file(agent_config_path)
+
+            # Use process-level skill registry (loaded once at startup)
+            skill_registry = ws.app.state.skill_registry
+
+            # Use process-level knowledge cache
+            knowledge_cache = ws.app.state.knowledge_cache
+
+            # Build tool context
+            from api.paths import PACKAGE_ROOT
+            from api.config import get_settings as _get_settings
+            _s = _get_settings()
+            tool_context = ToolContext(
+                project_id=project_id,
+                project_fs_path=fs_path,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                db_session=None,
+                knowledge_cache=knowledge_cache,
+                framework_root=str(PACKAGE_ROOT),
+                secret_key=_s.secret_key,
+                session_memories=manager.get_session_memories(conversation_id),
+            )
+            tool_context.ssl_verify = _ssl_verify
+            tool_context.browser_ssl_verify = _settings.browser_ssl_verify
+            tool_context.integration_settings = {
+                "ATLASSIAN_BASE_URL":   _s.atlassian_base_url,
+                "ATLASSIAN_AUTH_TYPE":  _s.atlassian_auth_type,
+                "JIRA_BASE_PATH":       _s.atlassian_jira_base_path,
+                "CONFLUENCE_BASE_PATH": _s.atlassian_confluence_base_path,
+                "GIT_BASE_URL":         _s.git_base_url,
+                "GIT_API_BASE_PATH":    _s.git_api_base_path,
+                "HTTPS_PROXY":          _s.https_proxy,
+                "NO_PROXY":             ",".join(filter(None, [_s.no_proxy, _s.app_no_proxy])),
+            }
+
+            # Load project knowledge (after agent is known — agent frontmatter may filter)
+            project_context = await load_project_context(
+                project_id=project_id,
+                db_session=db,
+                cache=knowledge_cache,
+                knowledge_filter=agent_config.knowledge or None,
+                knowledge_dir=Path(fs_path) / "knowledge",
+            )
+
+            # Load conversation history from DB
+            history = await _load_history(db, conversation_id)
+
+            # Load personal memories for this user (scoped to current project)
+            personal_memory_ctx = await _load_personal_memories(db, user_id, project_id)
+
+            # Load active task plan for this conversation
+            active_plan_ctx = await _load_active_task_plan(db, conversation_id)
+
+            # Scan pending task temp files and append as context
+            pending_files_content = await _scan_pending_task_files(
+                db, conversation_id, project_id, fs_path
+            )
+
+            # Emit context usage
+            history_tokens = estimate_history_tokens(history)
+            pending_tokens = int(len(pending_files_content.split()) * 1.3) if pending_files_content else 0
+            await ws.send_json({
+                "type": "context_usage",
+                "static_files": len(project_context.loaded_content),
+                "dynamic_files": len(project_context.dynamically_loaded),
+                "deferred_files": len(project_context.deferred_entries),
+                "overflow_files": len(project_context.overflow_slugs),
+                "conversation_history_tokens": history_tokens,
+                "pending_task_tokens": pending_tokens,
+                "total_budget": agent_config.token_budget,
+            })
+
+            content = msg.get("content", "")
+
+            # Persist user message immediately so it survives agent crashes
+            from sqlalchemy import func
+            # Lock conversation row to serialize concurrent sequence number assignment
+            await db.execute(
+                select(Conversation.conversation_id)
+                .where(Conversation.conversation_id == conversation_id)
+                .with_for_update()
+            )
+            max_seq_result = await db.execute(
+                select(func.coalesce(func.max(DbMessage.sequence_num), 0))
+                .where(DbMessage.conversation_id == conversation_id)
+            )
+            next_seq = max_seq_result.scalar() + 1
+            user_msg_record = DbMessage(
+                conversation_id=conversation_id,
+                role="user",
+                content=content,
+                sequence_num=next_seq,
+            )
+            db.add(user_msg_record)
+            # Auto-set conversation title from the first sentence of the first user message
+            if not conv.title and content:
+                import re as _re
+                from sqlalchemy import update as _update
+                first_line = content.split('\n', 1)[0].strip()
+                sentence_match = _re.split(r'[。.!！?？\n]', first_line, maxsplit=1)
+                title_text = (sentence_match[0].strip() if sentence_match else first_line)[:60] or content[:60]
+                await db.execute(
+                    _update(Conversation)
+                    .where(Conversation.conversation_id == conversation_id)
+                    .values(title=title_text)
+                )
+            await db.commit()
+
+            # Build session
+            session = ConversationSession(
+                conversation_id=conversation_id,
+                project_id=project_id,
+                user_id=user_id,
+                token_budget=conv.token_budget,
+                tokens_used=conv.tokens_used,
+            )
+
+            # Register session so conversation_ws can route user_selection_response messages
+            manager.register_session(conversation_id, session)
+            # Inject session into tool context so tools can call request_user_selection
+            tool_context.session = session
+
+            agent = Agent(
+                config=agent_config,
+                credentials=credentials,
+                tier_models=tier_models,
+                skill_registry=skill_registry,
+                tool_context=tool_context,
+                project_context=project_context,
+                db_session=db,
+                pending_task_context=pending_files_content,
+                personal_memory_context=personal_memory_ctx,
+                active_plan_context=active_plan_ctx,
+                workflow_registry=ws.app.state.workflow_registry,
+            )
+
+            # Tools run concurrently with event persistence, so they need their
+            # own SQLAlchemy session rather than sharing the handler session.
+            tool_db = AsyncSessionLocal()
+            tool_context.db_session = tool_db
+            agent._db = tool_db
+
+            # provider_override already captured above (for API key check)
+
+            async def run_agent():
+                try:
+                    await agent.run(
+                        user_message=content,
+                        history=history,
+                        session=session,
+                        provider_override=provider_override,
+                    )
+                finally:
+                    await session.close()
+
+            event_db = AsyncSessionLocal()
+
+            async def forward_events():
+                _text_buf: str = ""
+                _tool_calls_buf: list[dict] = []
+                _images_buf: list[dict] = []
+
+                async for event in session.events():
+                    try:
+                        await ws.send_text(json.dumps({"type": event.type, **event.data}, default=_json_default))
+                    except WebSocketDisconnect:
+                        _log.debug(
+                            "WebSocket closed while forwarding event %s for %s",
+                            event.type, conversation_id,
+                        )
+                        session.abort()
+                        break
+                    except RuntimeError as forward_exc:
+                        # Starlette may surface a peer close during send as a
+                        # RuntimeError rather than WebSocketDisconnect.
+                        if "websocket" in str(forward_exc).lower() and "clos" in str(forward_exc).lower():
+                            _log.debug(
+                                "WebSocket closed while forwarding event %s for %s (%s)",
+                                event.type, conversation_id, type(forward_exc).__name__,
+                            )
+                        else:
+                            _log.exception(
+                                "Failed to forward event %s for %s (%s)",
+                                event.type, conversation_id, type(forward_exc).__name__,
+                            )
+                        session.abort()
+                        break
+                    except (ConnectionError, BrokenPipeError, ConnectionResetError) as forward_exc:
+                        _log.debug(
+                            "WebSocket closed while forwarding event %s for %s (%s)",
+                            event.type, conversation_id, type(forward_exc).__name__,
+                        )
+                        session.abort()
+                        break
+                    except Exception as forward_exc:
+                        _log.exception(
+                            "Failed to forward event %s for %s (%s)",
+                            event.type, conversation_id, type(forward_exc).__name__,
+                        )
+                        session.abort()
+                        break
+
+                    # Persist events to DB alongside forwarding
+                    try:
+                        if event.type == "stream_delta":
+                            _text_buf += event.data.get("delta", "")
+                        elif event.type == "tool_call_start":
+                            _tool_calls_buf.append({
+                                "call_id": event.data.get("call_id"),
+                                "tool": event.data.get("tool"),
+                                "input": event.data.get("input", {}),
+                                "status": "running",
+                                "task_id": event.data.get("task_id"),
+                                "current_step": event.data.get("current_step"),
+                                "next_step": event.data.get("next_step"),
+                            })
+                        elif event.type == "tool_call_end":
+                            call_id = event.data.get("call_id")
+                            output = event.data.get("output", {})
+                            tc_status = event.data.get("status") or ("error" if isinstance(output, dict) and "error" in output else "done")
+                            matched = False
+                            for tc in _tool_calls_buf:
+                                if tc["call_id"] == call_id:
+                                    tc["output"] = output
+                                    tc["status"] = tc_status
+                                    matched = True
+                            if not matched:
+                                _log.warning(
+                                    "Received tool_call_end without matching start: conversation=%s call_id=%s tool=%s buffered_calls=%d",
+                                    conversation_id,
+                                    call_id,
+                                    event.data.get("tool"),
+                                    len(_tool_calls_buf),
+                                )
+                        elif event.type == "image_output":
+                            _images_buf.extend(event.data.get("images", []))
+                        elif event.type == "error":
+                            err_msg = event.data.get("message", "error")
+                            for tc in _tool_calls_buf:
+                                if tc["status"] == "running":
+                                    tc["output"] = {"error": err_msg}
+                                    tc["status"] = "error"
+                        elif event.type == "stream_end":
+                            msg_id = event.data.get("message_id")
+                            if (msg_id and (_text_buf or _tool_calls_buf or _images_buf)):
+                                _log.info(
+                                    "Persisting assistant stream: conversation=%s message_id=%s text_chars=%d tool_calls=%d plan_task_calls=%d images=%d",
+                                    conversation_id,
+                                    msg_id,
+                                    len(_text_buf),
+                                    len(_tool_calls_buf),
+                                    sum(tc.get("tool") == "plan_task" for tc in _tool_calls_buf),
+                                    len(_images_buf),
+                                )
+                                await _persist_assistant_message(
+                                    event_db, conversation_id, _text_buf, _tool_calls_buf, msg_id,
+                                    images=_images_buf if _images_buf else None,
+                                )
+                            _text_buf = ""
+                            _tool_calls_buf = []
+                            _images_buf = []
+                        elif event.type == "task_plan_created":
+                            await _persist_tasks(
+                                event_db, conversation_id, event.data.get("tasks", [])
+                            )
+                            await _persist_task_event(
+                                event_db, conversation_id, event.type, None, event.data
+                            )
+                        elif event.type == "task_started":
+                            await _update_task_status(
+                                event_db, event.data.get("task_id", ""), "running",
+                                current_step=event.data.get("current_step"),
+                                next_step=event.data.get("next_step"),
+                                progress_completed=event.data.get("progress_completed"),
+                                progress_total=event.data.get("progress_total"),
+                            )
+                            await _persist_task_event(
+                                event_db, conversation_id, event.type,
+                                event.data.get("task_id"), event.data,
+                            )
+                        elif event.type == "task_progress":
+                            await _update_task_progress(
+                                event_db, event.data.get("task_id", ""), event.data
+                            )
+                            await _persist_task_event(
+                                event_db, conversation_id, event.type,
+                                event.data.get("task_id"), event.data,
+                            )
+                        elif event.type == "task_completed":
+                            await _update_task_status(
+                                event_db, event.data.get("task_id", ""), "completed",
+                                result_summary=event.data.get("summary", "")
+                            )
+                            await _persist_task_event(
+                                event_db, conversation_id, event.type,
+                                event.data.get("task_id"), event.data,
+                            )
+                        elif event.type == "task_failed":
+                            await _update_task_status(
+                                event_db, event.data.get("task_id", ""), "failed",
+                                error_message=event.data.get("error", "")
+                            )
+                            await _persist_task_event(
+                                event_db, conversation_id, event.type,
+                                event.data.get("task_id"), event.data,
+                            )
+                    except Exception:
+                        await event_db.rollback()
+                        import logging
+                        logging.getLogger("agent_world.ws").warning(
+                            "Failed to persist event %s to DB: conversation=%s message_id=%s call_id=%s tool=%s buffered_calls=%d",
+                            event.type,
+                            conversation_id,
+                            event.data.get("message_id"),
+                            event.data.get("call_id"),
+                            event.data.get("tool"),
+                            len(_tool_calls_buf),
+                            exc_info=True,
+                        )
+
+            agent_task = asyncio.create_task(run_agent())
+            forward_task = asyncio.create_task(forward_events())
+
+            # Wire abort: set flag AND cancel agent_task so the current await
+            # (LLM stream or tool HTTP call) is interrupted immediately.
+            # Must be created after agent_task so the closure captures it.
+            abort_task: asyncio.Task | None = None
+            abort_event = manager.get_abort_event(conversation_id)
+            if abort_event:
+                async def _watch_abort(_at: asyncio.Task = agent_task) -> None:
+                    try:
+                        await abort_event.wait()
+                        session.abort()
+                        _at.cancel()
+                    except Exception:
+                        _log.debug("Abort watcher exception for %s", conversation_id, exc_info=True)
+                abort_task = asyncio.create_task(_watch_abort())
+
+            # Wait for agent to finish; CancelledError means user hit Stop.
+            _aborted = False
+            try:
+                await agent_task
+            except asyncio.CancelledError:
+                _aborted = True
+            except Exception as agent_exc:
+                _log.error(
+                    "Agent task failed: conversation=%s correlation_id=%s error_type=%s error=%s",
+                    conversation_id,
+                    correlation_ctx_var.get(),
+                    type(agent_exc).__name__,
+                    agent_exc,
+                    exc_info=True,
+                )
+                error_message = "Agent execution failed. Check server logs for details."
+                err_msg_id = str(_uuid_mod.uuid4())
+                try:
+                    await ws.send_json({"type": "error", "message": error_message, "stream_message_id": err_msg_id})
+                    await ws.send_json({"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
+                except Exception:
+                    _log.debug("Failed to send agent error to client for %s", conversation_id)
+
+            # Agent is done and session.close() was called — forward_task will
+            # see the None sentinel and exit naturally. Give it a short timeout.
+            try:
+                await asyncio.wait_for(forward_task, timeout=5.0)
+            except asyncio.TimeoutError:
+                forward_task.cancel()
+            except Exception:
+                _log.debug("forward_task cleanup exception for %s", conversation_id, exc_info=True)
+
+            await event_db.close()
+            await tool_db.close()
+
+            # After forward drains, tell the client the abort completed.
+            if _aborted:
+                try:
+                    await ws.send_json({"type": "abort_ack"})
+                    await ws.send_json({"type": "stream_end", "message_id": None, "total_tokens": session.tokens_used})
+                except Exception:
+                    _log.debug("Failed to send abort_ack to client for %s", conversation_id)
+
+            # Clean up abort watcher
+            if abort_task and not abort_task.done():
+                try:
+                    abort_task.cancel()
+                except Exception:
+                    _log.debug("Failed to cancel abort_task for %s", conversation_id, exc_info=True)
+
+            manager.deregister_session(conversation_id)
+
+            from sqlalchemy import update
+            tokens_delta = session.tokens_used - conv.tokens_used
+            await db.execute(
+                update(Conversation)
+                .where(Conversation.conversation_id == conversation_id)
+                .values(tokens_used=Conversation.tokens_used + tokens_delta)
+            )
+            await db.commit()
+
+    except Exception as e:
+        _log.error("_handle_message outer exception for %s (%s)", conversation_id, type(e).__name__, exc_info=True)
+        error_message = "Agent execution failed. Check server logs for details."
+        err_msg_id = str(_uuid_mod.uuid4())
+        try:
+            await ws.send_json({"type": "error", "message": error_message, "stream_message_id": err_msg_id})
+            await ws.send_json({"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
+        except Exception:
+            _log.debug("Failed to send outer error to client for %s", conversation_id)
+    finally:
+        request_id_var.reset(req_token)
+        correlation_ctx_var.reset(ctx_token)
+
+
+async def _load_history(db, conversation_id: str, max_messages: int = 200) -> list:
+    """Load conversation messages from DB as provider Message objects.
+
+    Loads the most recent max_messages to avoid unbounded memory usage on
+    long conversations. The agent's history compressor handles summarization.
+    Reconstructs tool_calls and tool_call_id for correct LLM round-trips.
+    """
+    import json as _json
+    from sqlalchemy import select
+    from agent_core.providers.base import Message
+    from api.models.conversation import Message as DbMessage
+
+    # Single query: fetch last N messages ordered descending, then reverse
+    query = (
+        select(DbMessage)
+        .where(DbMessage.conversation_id == conversation_id)
+        .order_by(DbMessage.sequence_num.desc())
+        .limit(max_messages)
+    )
+    result = await db.execute(query)
+    raw_messages = list(reversed(result.scalars().all()))
+
+    # Drop oldest messages if cumulative content exceeds 50 MB to prevent OOM
+    MAX_HISTORY_BYTES = 50 * 1024 * 1024
+    total_bytes = 0
+    db_messages = []
+    for m in raw_messages:
+        msg_bytes = len((m.content or "").encode("utf-8"))
+        if total_bytes + msg_bytes > MAX_HISTORY_BYTES:
+            break
+        total_bytes += msg_bytes
+        db_messages.append(m)
+
+    dropped_count = len(raw_messages) - len(db_messages)
+
+    history = []
+    if dropped_count > 0:
+        # Inject a synthetic exchange so the agent knows context was trimmed
+        history.append(Message(
+            role="user",
+            content=f"[{dropped_count} earlier messages were removed from context due to size limits. The conversation below is a partial history.]",
+        ))
+        history.append(Message(role="assistant", content="Understood, I'll continue from the available context."))
+    for m in db_messages:
+        tool_calls = None
+        tool_outputs: list[tuple[str, str, str]] = []  # (call_id, tool_name, output_json)
+        if m.tool_calls:
+            try:
+                raw_tcs = _json.loads(m.tool_calls)
+                tool_calls = []
+                for tc in raw_tcs:
+                    if "type" in tc and "function" in tc:
+                        call_id = tc.get("id", "")
+                        tool_calls.append(tc)
+                        tool_outputs.append((call_id, tc["function"].get("name", ""), "{}"))
+                    else:
+                        call_id = tc.get("call_id") or tc.get("id") or ""
+                        tool_name = tc.get("tool") or tc.get("name") or ""
+                        output = tc.get("output", {})
+                        tool_calls.append({
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": tool_name,
+                                "arguments": _json.dumps(tc.get("input", {})) if isinstance(tc.get("input"), dict) else (tc.get("arguments") or "{}"),
+                            },
+                        })
+                        tool_outputs.append((call_id, tool_name, _json.dumps(output) if isinstance(output, dict) else str(output or "{}")))
+                tool_calls = tool_calls or None
+            except (ValueError, TypeError):
+                pass
+
+        # Tool result messages need tool_call_id and name
+        tool_call_id = None
+        name = None
+        if m.role == "tool" and m.knowledge_refs:
+            try:
+                refs = _json.loads(m.knowledge_refs)
+                tool_call_id = refs.get("tool_call_id")
+                name = refs.get("tool_name")
+            except (ValueError, TypeError):
+                pass
+
+        history.append(Message(
+            role=m.role,
+            content=m.content or "",
+            tool_calls=tool_calls,
+            tool_call_id=tool_call_id,
+            name=name,
+        ))
+
+        # Synthesize tool response messages for each tool_call.
+        # OpenAI requires a tool message for every tool_call_id in an assistant message.
+        # Tool results are stored inline in the assistant's tool_calls JSON, not as separate DB rows.
+        if tool_calls and m.role == "assistant":
+            for tc_id, tc_name, tc_output in tool_outputs:
+                if not tc_id:
+                    continue
+                history.append(Message(
+                    role="tool",
+                    content=tc_output,
+                    tool_call_id=tc_id,
+                    name=tc_name,
+                ))
+
+    return history
+
+
+async def _load_personal_memories(db, user_id: str, project_id: str | None = None) -> str:
+    """Load personal memories for this user (scoped by project) and return as context text."""
+    try:
+        import json as _json
+        from sqlalchemy import select
+        from api.models.memory import PersonalMemory
+        query = select(PersonalMemory).where(
+            PersonalMemory.user_id == user_id,
+            PersonalMemory.is_archived == False,  # noqa: E712
+        )
+        if project_id:
+            query = query.where(
+                (PersonalMemory.project_id == project_id) | (PersonalMemory.project_id == None)  # noqa: E711
+            )
+        query = query.order_by(PersonalMemory.created_at.desc()).limit(50)
+        result = await db.execute(query)
+        memories = result.scalars().all()
+        if not memories:
+            return ""
+        lines = []
+        for m in memories:
+            if not m.content:
+                continue
+            scope_label = "project" if m.project_id else "global"
+            tag_list: list[str] = []
+            try:
+                tag_list = _json.loads(m.tags) if m.tags else []
+            except (ValueError, TypeError):
+                pass
+            tag_str = "][".join(tag_list[:3]) if tag_list else ""
+            prefix = f"[{scope_label}]"
+            if tag_str:
+                prefix += f"[{tag_str}]"
+            lines.append(f"- {prefix} {m.content}")
+        return "## Personal Memories\n\n" + "\n".join(lines) if lines else ""
+    except Exception:
+        _log.warning("Failed to load personal memories for user %s", user_id, exc_info=True)
+        return ""
+
+
+async def _load_active_task_plan(db, conversation_id: str) -> str:
+    """Return a formatted task plan if there are any tasks for this conversation."""
+    from sqlalchemy import select
+    from api.models.conversation import AgentTask
+
+    result = await db.execute(
+        select(AgentTask)
+        .where(AgentTask.conversation_id == conversation_id)
+        .order_by(AgentTask.sequence_num)
+    )
+    tasks = result.scalars().all()
+    if not tasks:
+        return ""
+
+    STATUS_ICON = {
+        "completed": "✓",
+        "running": "→",
+        "failed": "✗",
+        "skipped": "-",
+    }
+    lines = ["## Current Task Plan"]
+    for task in tasks:
+        icon = STATUS_ICON.get(task.status, " ")
+        suffix = f" ({task.status})" if task.status not in ("pending", "completed") else ""
+        lines.append(f"[{icon}] {task.sequence_num}. {task.title}{suffix}")
+    return "\n".join(lines)
+
+
+def _read_task_files_sync(conv_media_path: str) -> list[str]:
+    """Read non-image task output files from media directory. Runs in a thread."""
+    from pathlib import Path
+    conv_media = Path(conv_media_path)
+    if not conv_media.exists():
+        return []
+    image_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+    parts = []
+    for f in sorted(conv_media.iterdir()):
+        if f.is_file() and f.suffix.lower() not in image_exts:
+            try:
+                content = f.read_text(encoding="utf-8")
+                if len(content) < 5000:
+                    parts.append(f"### {f.name}\n{content}")
+            except (UnicodeDecodeError, OSError):
+                pass
+    return parts
+
+
+async def _persist_assistant_message(
+    db, conversation_id: str, content: str, tool_calls: list[dict],
+    message_id: str | None = None, images: list[dict] | None = None,
+) -> None:
+    """Save an assistant message to DB after stream_end."""
+    import json as _json
+    import uuid as _uuid
+    from sqlalchemy import func, select
+    from api.models.conversation import Conversation, Message as DbMessage
+
+    await db.execute(
+        select(Conversation.conversation_id)
+        .where(Conversation.conversation_id == conversation_id)
+        .with_for_update()
+    )
+    max_seq_result = await db.execute(
+        select(func.coalesce(func.max(DbMessage.sequence_num), 0))
+        .where(DbMessage.conversation_id == conversation_id)
+    )
+    next_seq = max_seq_result.scalar() + 1
+    tool_calls_json = _json.dumps(tool_calls) if tool_calls else None
+    knowledge_refs_json = _json.dumps({"images": images}) if images else None
+    msg = DbMessage(
+        message_id=message_id or str(_uuid.uuid4()),
+        conversation_id=conversation_id,
+        role="assistant",
+        content=content,
+        tool_calls=tool_calls_json,
+        knowledge_refs=knowledge_refs_json,
+        sequence_num=next_seq,
+    )
+    db.add(msg)
+    await db.commit()
+
+
+async def _persist_task_event(db, conversation_id: str, event_type: str, task_id: str | None, payload: dict) -> tuple[str, int]:
+    """Append a durable TaskEvent and return (event_id, sequence)."""
+    import json as _json
+    import uuid as _uuid
+    from sqlalchemy import func, select
+    from api.models.task_event import TaskEvent
+
+    max_seq = await db.execute(
+        select(func.coalesce(func.max(TaskEvent.sequence), 0))
+        .where(TaskEvent.conversation_id == conversation_id)
+    )
+    next_seq = max_seq.scalar() + 1
+    eid = str(_uuid.uuid4())
+    bounded_payload = _json.dumps(payload, ensure_ascii=False)[:8000]
+    evt = TaskEvent(
+        event_id=eid,
+        conversation_id=conversation_id,
+        sequence=next_seq,
+        event_type=event_type,
+        task_id=task_id,
+        payload=bounded_payload,
+    )
+    db.add(evt)
+    await db.commit()
+    return eid, next_seq
+
+
+async def _persist_tasks(db, conversation_id: str, tasks: list[dict]) -> None:
+    """Bulk insert AgentTask rows on task_plan_created."""
+    import json as _json
+    import uuid
+    from api.models.conversation import AgentTask
+
+    for idx, task in enumerate(tasks):
+        # Events use the planner's task ID, so persist that same ID. Appending
+        # a suffix breaks real-time task updates after history is reloaded.
+        task_id = str(task.get("id") or uuid.uuid4())
+        tools = task.get("tools_needed")
+        depends = task.get("depends_on")
+        record = AgentTask(
+            task_id=task_id,
+            conversation_id=conversation_id,
+            sequence_num=idx,
+            title=task.get("title", ""),
+            status="pending",
+            estimated_complexity=task.get("estimated_complexity"),
+            tools_needed=_json.dumps(tools) if isinstance(tools, list) else tools,
+            depends_on=_json.dumps(depends) if isinstance(depends, list) else depends,
+        )
+        db.add(record)
+    await db.commit()
+
+
+async def _update_task_status(
+    db,
+    task_id: str,
+    status: str,
+    result_summary: str | None = None,
+    error_message: str | None = None,
+    current_step: str | None = None,
+    next_step: str | None = None,
+    progress_completed: int | None = None,
+    progress_total: int | None = None,
+) -> None:
+    """Update status (and optional summary/error/progress) for a single AgentTask."""
+    import datetime
+    from sqlalchemy import update
+    from api.models.conversation import AgentTask
+
+    values: dict = {"status": status}
+    if status == "running":
+        values["started_at"] = datetime.datetime.now(datetime.timezone.utc)
+    elif status in ("completed", "failed"):
+        values["completed_at"] = datetime.datetime.now(datetime.timezone.utc)
+    if result_summary is not None:
+        values["result_summary"] = result_summary[:2000]
+    if error_message is not None:
+        values["error_message"] = error_message[:2000]
+    if current_step is not None:
+        values["current_step"] = current_step[:500]
+    if next_step is not None:
+        values["next_step"] = next_step[:500]
+    if progress_completed is not None:
+        values["progress_completed"] = progress_completed
+    if progress_total is not None:
+        values["progress_total"] = progress_total
+
+    await db.execute(
+        update(AgentTask).where(AgentTask.task_id == task_id).values(**values)
+    )
+    await db.commit()
+
+
+async def _update_task_progress(db, task_id: str, data: dict) -> None:
+    """Persist task_progress event fields to the AgentTask row."""
+    from sqlalchemy import update
+    from api.models.conversation import AgentTask
+
+    if not task_id:
+        return
+    values: dict = {}
+    if data.get("current_step") is not None:
+        values["current_step"] = str(data["current_step"])[:500]
+    if data.get("next_step") is not None:
+        values["next_step"] = str(data["next_step"])[:500]
+    if data.get("progress_completed") is not None:
+        values["progress_completed"] = int(data["progress_completed"])
+    if data.get("progress_total") is not None:
+        values["progress_total"] = int(data["progress_total"])
+    if not values:
+        return
+    await db.execute(
+        update(AgentTask).where(AgentTask.task_id == task_id).values(**values)
+    )
+    await db.commit()
+
+
+async def _save_secret_from_response(
+    conversation_id: str, user_id: str, msg: dict
+) -> bool:
+    """Save a secret value from user_selection_response to project_secrets.
+
+    Returns True on success, False on failure.
+    The plaintext is never forwarded to the agent session.
+    """
+    from api.database import AsyncSessionLocal
+    from api.models.conversation import Conversation
+    from api.models.project_secret import ProjectSecret
+    from api.services.token_vault import encrypt_project_secret, key_hint
+    from sqlalchemy import select
+
+    service_key = msg.get("service_key", "")
+    environment = msg.get("environment")
+    value = msg.get("value", "")
+    if not service_key or not value:
+        return False
+
+    try:
+        async with AsyncSessionLocal() as db:
+            # Look up project_id from the conversation
+            result = await db.execute(
+                select(Conversation.project_id).where(
+                    Conversation.conversation_id == conversation_id
+                )
+            )
+            row = result.first()
+            if not row:
+                return False
+            project_id = str(row[0])
+
+            # Upsert by unique key — must check ALL rows (not just is_active=True)
+            # so that a previously soft-deleted row doesn't block the INSERT.
+            from datetime import datetime, timezone
+            env_clause = ProjectSecret.environment == environment
+            existing = await db.execute(
+                select(ProjectSecret).where(
+                    ProjectSecret.project_id == project_id,
+                    ProjectSecret.service_key == service_key,
+                    env_clause,
+                    ProjectSecret.secret_name == "default",
+                ).with_for_update()
+            )
+            secret = existing.scalar_one_or_none()
+            encrypted = encrypt_project_secret(value, project_id)
+            hint = key_hint(value)
+
+            if secret:
+                secret.encrypted_value = encrypted
+                secret.key_hint = hint
+                secret.updated_by = user_id
+                secret.updated_at = datetime.now(timezone.utc)
+                secret.is_active = True
+            else:
+                secret = ProjectSecret(
+                    project_id=project_id,
+                    service_key=service_key,
+                    environment=environment,
+                    secret_name="default",
+                    encrypted_value=encrypted,
+                    key_hint=hint,
+                    created_by=user_id,
+                )
+                db.add(secret)
+            await db.commit()
+            return True
+    except Exception:
+        _log.warning("Failed to save secret from user response", exc_info=True)
+        return False
+
+
+async def _scan_pending_task_files(
+    db, conversation_id: str, project_id: str, project_fs_path: str
+) -> str:
+    """Scan for temp files from pending/running tasks and return their content."""
+    from pathlib import Path
+    from sqlalchemy import select
+    from api.models.conversation import AgentTask
+
+    result = await db.execute(
+        select(AgentTask).where(
+            AgentTask.conversation_id == conversation_id,
+            AgentTask.status.in_(["running", "pending"]),
+        )
+    )
+    pending_tasks = result.scalars().all()
+    if not pending_tasks:
+        return ""
+
+    conv_media = Path(project_fs_path) / ".tmp" / "media" / conversation_id
+    parts = await asyncio.to_thread(_read_task_files_sync, str(conv_media))
+    if not parts:
+        return ""
+    return "## Pending Task Files\n\n" + "\n\n".join(parts)
+
+
+async def _maybe_generate_episode(conversation_id: str, user_id: str) -> None:
+    """Generate an episodic memory summary if the conversation is long enough."""
+    try:
+        from api.services.episodic_service import generate_episodic_summary
+        await generate_episodic_summary(conversation_id, user_id)
+    except Exception as e:
+        _log.warning("Episodic generation failed for %s: %s", conversation_id, e)

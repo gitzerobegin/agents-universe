@@ -1,0 +1,335 @@
+"""Shell tool — restricted Bash execution for git and file operations."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from .base import Tool, ToolContext
+
+_log = logging.getLogger(__name__)
+_TIMEOUT = 30
+_MAX_TIMEOUT = 300
+_NPM_INSTALL_TIMEOUT = 120
+_MAX_OUTPUT = 10_000
+
+# On Windows, use Git Bash so Unix commands (find, grep, etc.) work correctly.
+# Searched in order; first match wins. Falls back to cmd.exe if none found.
+_GIT_BASH_CANDIDATES = [
+    r"C:\Program Files\Git\bin\bash.exe",
+    r"C:\Program Files (x86)\Git\bin\bash.exe",
+]
+
+def _get_shell() -> list[str] | None:
+    """Return [shell, flag] for subprocess, or None to use create_subprocess_shell default."""
+    if sys.platform != "win32":
+        return None  # Linux/macOS: create_subprocess_shell uses /bin/sh natively
+    for candidate in _GIT_BASH_CANDIDATES:
+        if Path(candidate).exists():
+            return [candidate, "-c"]
+    return None  # fall back to cmd.exe
+
+_SHELL_ARGS = _get_shell()
+
+
+def _build_env() -> dict[str, str]:
+    """Build subprocess environment with JAVA_HOME/bin on PATH."""
+    env = os.environ.copy()
+    java_home = env.get("JAVA_HOME", "")
+    if java_home:
+        java_bin = os.path.join(java_home, "bin")
+        path = env.get("PATH", "")
+        if java_bin not in path.split(os.pathsep):
+            env["PATH"] = java_bin + os.pathsep + path
+    return env
+
+
+# Allowlist of safe commands
+_ALLOWED_CMDS = re.compile(
+    r"^(git|ls|cat|grep|find|jq|echo|pwd|head|tail|wc|sort|uniq|diff|mkdir|cp|mv|npx|npm|node|python3?|java|javac|mvn)(?:\s|$)"
+)
+_WRAPPER_COMMAND = re.compile(r"^\./(?:mvnw|gradlew)(?:\s|$)")
+
+# Blocklist patterns (additional safety net)
+_BLOCKED_PATTERNS = re.compile(
+    r"(rm\s+-rf|rm\s+-r|sudo|chmod\s+[0-7]*7|curl\s+|wget\s+|pip\s+install|apt-get|yum|-exec\b|xargs\b)"
+)
+
+
+class ShellTool(Tool):
+    name = "shell"
+    description = (
+        "Run shell commands (bash) in a restricted environment. "
+        "Allowed: git, ls, cat, grep, find, jq, echo, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
+        "Blocked: rm -rf, sudo, curl, wget, pip install."
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "Shell command to run"},
+            "cwd": {"type": "string", "description": "Working directory (relative to project root)"},
+            "timeout_seconds": {
+                "type": "integer", "default": 30, "minimum": 1, "maximum": 300,
+                "description": "Command timeout in seconds (capped at 300)",
+            },
+        },
+        "required": ["command"],
+    }
+
+    async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        command = params["command"].strip()
+
+        # Security checks
+        if _BLOCKED_PATTERNS.search(command):
+            return {"error": f"Command blocked for safety: contains disallowed operation"}
+
+        tokens = command.split()
+        first_token = tokens[0] if tokens else ""
+        if not (_ALLOWED_CMDS.match(command) or _WRAPPER_COMMAND.match(command)):
+            return {"error": f"Command not in allowlist. First token: {first_token!r}"}
+
+        timeout_value = params.get("timeout_seconds", _TIMEOUT)
+        if isinstance(timeout_value, bool) or not isinstance(timeout_value, int):
+            return {"error": "timeout_seconds must be an integer between 1 and 300"}
+        if not 1 <= timeout_value <= _MAX_TIMEOUT:
+            return {"error": f"timeout_seconds must be between 1 and {_MAX_TIMEOUT}"}
+
+        # Block find / and find ~ which scan the whole filesystem
+        if first_token == "find" and re.search(r"find\s+[/~]", command):
+            return {"error": "find with / or ~ path is blocked. Search within the project directory instead (e.g. find . ...)."}
+
+        # Resolve working directory
+        cwd = context.project_fs_path
+        if params.get("cwd"):
+            base = Path(context.project_fs_path).resolve()
+            cwd_path = (base / params["cwd"]).resolve()
+            if not cwd_path.is_relative_to(base):
+                return {"error": "Working directory must be within project scope"}
+            cwd = str(cwd_path)
+
+        # Auto-install Node.js dependencies when running npx/npm commands
+        # in a directory that has package.json but no usable node_modules.
+        install_error = await self._ensure_node_deps(command, cwd)
+        if install_error:
+            return {"error": install_error}
+
+        # Inject npm cache env to avoid /.npm permission errors in containers.
+        try:
+            command = self._inject_npm_cache_env(command, cwd)
+        except OSError as exc:
+            return {"error": f"Failed to prepare npm cache: {exc}"}
+
+        env = _build_env()
+        try:
+            if _SHELL_ARGS:
+                proc = await asyncio.create_subprocess_exec(
+                    *_SHELL_ARGS, command,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=cwd,
+                    env=env,
+                )
+            else:
+                proc = await asyncio.create_subprocess_shell(
+                    command,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=cwd,
+                    env=env,
+                )
+        except OSError as exc:
+            return {"error": f"Failed to start shell command: {exc}"}
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_value)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return {"error": f"Command timed out after {timeout_value}s"}
+
+        stdout_str = stdout.decode(errors="replace")[:_MAX_OUTPUT]
+        stderr_str = stderr.decode(errors="replace")[:_MAX_OUTPUT]
+        if proc.returncode != 0:
+            _log.warning("shell command failed (exit=%d): %r\nstderr: %s", proc.returncode, command, stderr_str[:500])
+        return {
+            "stdout": stdout_str,
+            "stderr": stderr_str,
+            "exit_code": proc.returncode,
+        }
+
+    def _inject_npm_cache_env(self, command: str, cwd: str) -> str:
+        """Prefix npm/npx commands with a writable cache directory.
+
+        Linux containers support symlinks, so npm creates local package binaries in
+        ``node_modules/.bin`` without disabling bin links.
+        """
+        if not re.match(r"^(npm|npx)\b", command):
+            return command
+        if "npm_config_cache=" not in command and "--cache" not in command:
+            if sys.platform != "win32":
+                cache_dir = "/tmp/npm-cache"
+                os.makedirs(cache_dir, exist_ok=True)
+                command = f"npm_config_cache={cache_dir} {command}"
+        return command
+
+    async def _ensure_node_deps(self, command: str, cwd: str) -> str | None:
+        """Install and validate local Node dependencies before running a command.
+
+        npm's bin links are intentionally left enabled in Linux containers.  The
+        generated Playwright tests invoke the local ``playwright`` and ``tsc``
+        shims, so checking only for the node_modules directory is insufficient.
+        """
+        if not re.match(r"^(npx\b|npm\s+(?:run\b|test\b|install\b|i\b))", command):
+            return None
+
+        cwd_path = Path(cwd)
+        search = cwd_path
+        pkg_dir: Path | None = None
+        for _ in range(5):
+            if (search / "package.json").is_file():
+                pkg_dir = search
+                break
+            parent = search.parent
+            if parent == search:
+                break
+            search = parent
+        if pkg_dir is None and "playwright" in command:
+            tests_candidate = cwd_path / "tests"
+            if (tests_candidate / "package.json").is_file():
+                pkg_dir = tests_candidate
+        if pkg_dir is None:
+            return None
+
+        required = self._required_node_bins(pkg_dir, command)
+        nm = pkg_dir / "node_modules"
+        if nm.exists() and os.access(str(nm), os.W_OK) and not required:
+            return None
+        if nm.exists() and not os.access(str(nm), os.W_OK):
+            _log.info("Removing unwritable node_modules in %s", pkg_dir)
+            cleanup_error = await self._rm_dir(str(nm))
+            if cleanup_error:
+                return cleanup_error
+
+        npm_cache = "/tmp/npm-cache"
+        if sys.platform != "win32":
+            try:
+                os.makedirs(npm_cache, exist_ok=True)
+            except OSError as exc:
+                return f"Failed to prepare npm cache: {exc}"
+            prefix = f"npm_config_cache={npm_cache} "
+        else:
+            prefix = ""
+        lockfile = pkg_dir / "package-lock.json"
+        # npm ci rejects package.json changes that have not been reflected in
+        # package-lock.json. The test generator may add scripts/dependencies to
+        # an existing scaffold, so use npm install until the lock catches up.
+        use_ci = lockfile.is_file() and lockfile.stat().st_mtime >= (pkg_dir / "package.json").stat().st_mtime
+        install_cmd = f"{prefix}npm {'ci' if use_ci else 'install'} --prefer-offline"
+        _log.info("Installing Node.js deps in %s", pkg_dir)
+        env = _build_env()
+        try:
+            if _SHELL_ARGS:
+                proc = await asyncio.create_subprocess_exec(
+                    *_SHELL_ARGS, install_cmd, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, cwd=str(pkg_dir), env=env,
+                )
+            else:
+                proc = await asyncio.create_subprocess_shell(
+                    install_cmd, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE, cwd=str(pkg_dir), env=env,
+                )
+        except OSError as exc:
+            _log.warning("Failed to start npm dependency install in %s: %s", pkg_dir, exc)
+            return f"Failed to start npm dependency install: {exc}"
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_NPM_INSTALL_TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            _log.warning("npm dependency install timed out in %s", pkg_dir)
+            return f"npm dependency install timed out after {_NPM_INSTALL_TIMEOUT}s"
+        stderr_text = stderr.decode(errors="replace")[:_MAX_OUTPUT]
+        if proc.returncode != 0:
+            # ENOTEMPTY means a previous install left a corrupt node_modules.
+            # Wipe it and retry once before giving up.
+            if "ENOTEMPTY" in stderr_text and nm.exists():
+                _log.warning("npm ENOTEMPTY in %s — removing node_modules and retrying", pkg_dir)
+                cleanup_error = await self._rm_dir(str(nm))
+                if cleanup_error:
+                    return cleanup_error
+                retry_cmd = f"{prefix}npm install"
+                try:
+                    if _SHELL_ARGS:
+                        retry_proc = await asyncio.create_subprocess_exec(
+                            *_SHELL_ARGS, retry_cmd, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE, cwd=str(pkg_dir), env=env,
+                        )
+                    else:
+                        retry_proc = await asyncio.create_subprocess_shell(
+                            retry_cmd, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE, cwd=str(pkg_dir), env=env,
+                        )
+                    _, retry_stderr = await asyncio.wait_for(retry_proc.communicate(), timeout=_NPM_INSTALL_TIMEOUT)
+                    retry_stderr_text = retry_stderr.decode(errors="replace")[:_MAX_OUTPUT]
+                    if retry_proc.returncode != 0:
+                        _log.warning("npm retry failed (exit=%d) in %s: %s", retry_proc.returncode, pkg_dir, retry_stderr_text[:500])
+                        return f"npm dependency install failed (exit code {retry_proc.returncode}): {retry_stderr_text[:1000]}"
+                except (OSError, asyncio.TimeoutError) as exc:
+                    return f"npm dependency install retry failed: {exc}"
+            else:
+                _log.warning("npm dependency install failed (exit=%d) in %s: %s", proc.returncode, pkg_dir, stderr_text[:500])
+                return f"npm dependency install failed (exit code {proc.returncode}): {stderr_text[:1000]}"
+
+        missing = self._required_node_bins(pkg_dir, command)
+        if missing:
+            return "npm dependency install completed but required local binaries are missing: " + ", ".join(missing)
+        return None
+
+    @staticmethod
+    def _required_node_bins(pkg_dir: Path, command: str) -> list[str]:
+        """Return missing declared dependencies and their npm bin shims."""
+        try:
+            import json
+            package = json.loads((pkg_dir / "package.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(package, dict):
+            return ["valid package.json"]
+        declared = {}
+        for key in ("dependencies", "devDependencies"):
+            values = package.get(key, {})
+            if isinstance(values, dict):
+                declared.update(values)
+        requirements: list[tuple[str, Path, str]] = []
+        needs_playwright = "@playwright/test" in declared or "playwright" in command
+        needs_typescript = "typescript" in declared or re.search(r"\btsc\b|typecheck", command)
+        needs_eslint = "eslint" in declared or re.search(r"\beslint\b|lint", command)
+        if needs_playwright:
+            requirements.append(("@playwright/test", pkg_dir / "node_modules/@playwright/test", "playwright"))
+        if needs_typescript:
+            requirements.append(("typescript", pkg_dir / "node_modules/typescript", "tsc"))
+        if needs_eslint:
+            requirements.append(("eslint", pkg_dir / "node_modules/eslint", "eslint"))
+        missing = []
+        for name, module_path, bin_name in requirements:
+            if not module_path.exists():
+                missing.append(name)
+            bin_dir = pkg_dir / "node_modules/.bin"
+            # Windows npm creates .cmd shims; accept either form.
+            if not (bin_dir / bin_name).exists() and not (bin_dir / (bin_name + ".cmd")).exists():
+                missing.append(f".bin/{bin_name}")
+        return missing
+
+    async def _rm_dir(self, path: str) -> str | None:
+        """Remove a directory tree in a background thread and report failures."""
+        import shutil
+        loop = asyncio.get_event_loop()
+        try:
+            await loop.run_in_executor(None, shutil.rmtree, path)
+        except OSError as e:
+            _log.warning("Failed to remove %s: %s", path, e)
+            return f"Failed to clean up node_modules before npm install: {e}"
+        return None

@@ -1,0 +1,133 @@
+"""Conversation history compressor.
+
+When conversation history token count exceeds a threshold, earlier messages
+are summarized using model_low to stay within budget.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from functools import lru_cache
+
+from .providers.base import LLMProvider, Message
+
+COMPRESS_THRESHOLD_RATIO = 0.6
+RECENT_TURNS_KEEP = 8
+TOKENS_PER_WORD = 1.3
+TOKENS_PER_CJK_CHAR = 0.6
+
+_log = logging.getLogger("agent_core.compressor")
+
+SUMMARY_PROMPT = """Summarize the conversation so far concisely. Preserve:
+- Key facts and decisions made
+- Important tool call results (file paths, URLs, data found)
+- Unresolved questions or pending work
+- Context needed to continue the conversation
+
+Be factual and brief. Output only the summary, no preamble."""
+
+_CJK_RE = re.compile(
+    r"[一-鿿぀-ゟ゠-ヿ가-힣㐀-䶿　-〿]"
+)
+
+
+@lru_cache(maxsize=256)
+def _estimate_tokens(text: str) -> int:
+    cjk_chars = len(_CJK_RE.findall(text))
+    cjk_tokens = int(cjk_chars * TOKENS_PER_CJK_CHAR)
+    non_cjk_text = _CJK_RE.sub("", text)
+    non_cjk_words = len(non_cjk_text.split())
+    non_cjk_tokens = int(non_cjk_words * TOKENS_PER_WORD)
+    return cjk_tokens + non_cjk_tokens
+
+
+def _content_as_str(content: str | list | None) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+
+
+def estimate_history_tokens(messages: list[Message]) -> int:
+    """Estimate total tokens in a message list."""
+    return sum(_estimate_tokens(_content_as_str(m.content)) for m in messages)
+
+
+async def compress_history(
+    messages: list[Message],
+    token_budget: int,
+    provider: LLMProvider,
+) -> list[Message]:
+    """Compress early messages into a summary if history is too long.
+
+    Returns a new message list with:
+    - A system summary message at the front (if compression happened)
+    - The most recent RECENT_TURNS_KEEP messages preserved as-is
+    """
+    total_tokens = estimate_history_tokens(messages)
+    threshold = int(token_budget * COMPRESS_THRESHOLD_RATIO)
+
+    if total_tokens <= threshold:
+        return messages
+
+    # If too few messages to split, truncate large tool results in-place
+    if len(messages) <= RECENT_TURNS_KEEP:
+        truncated = []
+        for m in messages:
+            content = _content_as_str(m.content)
+            if m.role == "tool" and _estimate_tokens(content) > 2000:
+                max_chars = int(2000 / TOKENS_PER_WORD * 5)
+                truncated.append(Message(
+                    role=m.role,
+                    content=content[:max_chars] + "\n[... truncated ...]",
+                    tool_call_id=m.tool_call_id,
+                    name=m.name,
+                ))
+            else:
+                truncated.append(m)
+        return truncated
+
+    early = messages[:-RECENT_TURNS_KEEP]
+    recent = messages[-RECENT_TURNS_KEEP:]
+
+    # Build the early conversation text for summarization
+    early_text_parts = []
+    for m in early:
+        role_label = m.role.upper()
+        content = _content_as_str(m.content)
+        if m.tool_calls:
+            tool_names = [tc.get("function", {}).get("name", "?") for tc in m.tool_calls if isinstance(tc, dict)]
+            content += f" [tools: {', '.join(tool_names)}]"
+        if content.strip():
+            early_text_parts.append(f"{role_label}: {content[:2000]}")
+
+    if not early_text_parts:
+        return messages
+
+    early_text = "\n".join(early_text_parts)
+
+    # Generate summary using model_low
+    summary_messages = [
+        Message(role="system", content=SUMMARY_PROMPT),
+        Message(role="user", content=f"Conversation to summarize:\n\n{early_text}"),
+    ]
+
+    try:
+        response = await provider.complete(summary_messages, tools=None)
+        summary = response.message.content or "Previous conversation context unavailable."
+    except Exception as e:
+        _log.warning("History summarization failed: %s", e, exc_info=True)
+        summary = "Previous conversation context (summarization failed)."
+
+    # Build new message list — use "user" role so it doesn't overwrite the
+    # agent system prompt in providers that flatten multiple system messages.
+    summary_msg = Message(
+        role="user",
+        content=f"[Earlier conversation summary — this is automated context, not a user message]\n\n{summary}",
+    )
+    ack_msg = Message(
+        role="assistant",
+        content="Understood, I have the earlier conversation context.",
+    )
+    return [summary_msg, ack_msg] + recent
