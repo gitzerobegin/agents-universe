@@ -39,9 +39,9 @@ KONG_BASE_URL_UAT=
 KONG_BASE_URL_INT=
 
 # ── Git Integration ──────────────────────────────────────────────────────
-GIT_PROVIDER=
-GIT_BASE_URL=
-GIT_API_BASE_PATH=
+# GIT_REPOSITORY is the default repo path (e.g. org/repo-name).
+# Git token and base URL are per-user config: Settings -> Integrations.
+GIT_REPOSITORY=
 GIT_COMMIT_SEARCH_MODE=branch
 
 # ── Atlassian / Jira ─────────────────────────────────────────────────────

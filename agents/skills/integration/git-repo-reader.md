@@ -22,13 +22,13 @@ description: "Clone, update, and query local git repositories. Records repositor
 
 ## Required Configuration
 
-Read Git configuration from project `environment/environment` knowledge:
+Git authentication and base URL are handled automatically by the `git_repo`
+and `github` tools. The user configures their personal Git token and base URL
+in Settings -> Integrations (service key `git`). No environment variables or
+knowledge files need to be read for authentication.
 
-- `GIT_BASE_URL` — the Git host URL (e.g. `https://github.com` for public GitHub, or your GitHub Enterprise Server host)
-- `GIT_REPOSITORY` — the default repository path (e.g. `org/repo-name`)
-- `GIT_PROVIDER` — typically `github`
-- `GIT_COMMIT_SEARCH_MODE` — `branch` or `all`
-- Git token — stored as encrypted project secret with service key `git` (add via Settings → Integrations)
+The default repository path (e.g. `org/repo-name`) may be stored in project
+knowledge `environment/environment` as `GIT_REPOSITORY` for convenience.
 
 ## Primary Tool: `git_repo`
 
@@ -65,20 +65,13 @@ github(operation="get_repo_info", repository="org/repo")
 
 When you learn about a git repository URL for the first time:
 
-1. Normalize the URL and update `environment/environment` before cloning so the `git_repo` tool can build an authenticated clone URL:
-   - Derive `GIT_BASE_URL` from the URL scheme and host, for example `https://github.example.com`.
-   - Derive `GIT_REPOSITORY` from the URL path, for example `org/repo-name` with any trailing `.git` removed.
-   - Fill `GIT_PROVIDER` if it is empty and the provider is obvious.
-   - Preserve existing non-empty values unless the user supplied a different repository URL for this project.
-   ```json
-   knowledge_rw(operation="read", slug="environment/environment")
-   knowledge_rw(operation="write", slug="environment/environment", content="...updated environment content...", change_summary="Configure Git repository URL before clone")
-   ```
-
-2. Clone the repository using the normalized repository path:
+1. Clone the repository using the repository path:
    ```json
    git_repo(operation="clone", repository="org/repo-name")
    ```
+   The `git_repo` tool handles authentication and base URL automatically from
+   the user's Settings -> Integrations configuration. No manual URL normalization
+   or knowledge file update is needed before cloning.
 
 3. **Do NOT create knowledge files when cloning for learning/exploration purposes.**
    Only create a knowledge reference file when the repository is a long-term project dependency that other skills will repeatedly reference. Skip this step if:
@@ -136,9 +129,10 @@ git_repo(operation="unshallow", repository="repo-name")
 ### Step 1: Ensure Local Repository Available
 
 Check `git_repo(operation="list_repos")`. If the target repo is not cloned:
-- Read `environment/environment` for `GIT_BASE_URL` and repository path
 - Clone via `git_repo(operation="clone", repository="org/repo-name")`
 - Pull if already exists: `git_repo(operation="pull", repository="repo-name")`
+The tool resolves the Git host and credentials automatically from the user's
+Settings -> Integrations configuration.
 
 ### Step 2: Determine Search Keys
 

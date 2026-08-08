@@ -25,15 +25,14 @@ description: "Discover, inspect, approve, and merge GitHub Enterprise pull reque
 
 ## Required Configuration
 
-Read Git configuration from project `environment/environment` knowledge:
+Git authentication and base URL are handled automatically by the `github` and
+`git_repo` tools. The user configures their personal Git token and base URL in
+Settings → Integrations (service key `git`). No environment variables or
+knowledge files need to be read for authentication.
 
-- `GIT_PROVIDER`
-- `GIT_BASE_URL`
-- `GIT_API_BASE_PATH`
-- `GIT_ACCESS_TOKEN` — add via Settings → Integrations (service key `github`)
-- Optional `GIT_USERNAME` — add via Settings → Integrations
-
-The Git host comes from project settings or environment config (`GIT_BASE_URL`). Read it from `environment/environment` knowledge rather than hardcoding a host here.
+The default repository path (e.g. `org/repo-name`) may be stored in project
+knowledge `environment/environment` as `GIT_REPOSITORY` for convenience, but
+the `repository` parameter can also be passed directly to each tool call.
 
 ## Tool Calls
 
@@ -68,7 +67,7 @@ Tool behavior:
 
 ## Data Source Priority
 
-1. **Repository-local wrappers first**
+1. **`github` tool for all PR operations**
   - Use `github(operation="get_repo_info", repository="<owner/repo>")`
   - Use `github(operation="get_user")`
   - Use `github(operation="list_prs", ...)`
@@ -76,7 +75,7 @@ Tool behavior:
   - Use `github(operation="approve_pr", ...)` only after the user explicitly requests approval
   - Use `github(operation="merge_pr", ...)` only after the user explicitly requests merge
 
-2. **`git_repo` tool only when wrappers lack one anchor**
+2. **`git_repo` tool for local repository state**
   - Use `git_repo(operation="status", repository="<repo>")` to get current branch
   - Use `github(operation="get_repo_info", repository="<owner/repo>")` to get default branch and remote URL
   - Never use `shell(command="git remote get-url origin")` — the clone URL contains an embedded token and will leak credentials in shell output.
@@ -107,14 +106,14 @@ When the task is to query PRs, review repository PRs, or find PRs for a person, 
 - requested reviewers when the task is reviewer-oriented
 - candidate matches for ambiguous natural-language names such as `fan` or `qiang`
 
-Preferred local wrapper sequence:
+Use the `github` tool:
 
-1. `fetch:git-repo` to resolve the current repository when the repo is not explicitly given.
-2. `fetch:git-prs --state open` to read the repository queue.
-3. `fetch:git-user` when the task is reviewer-oriented and the current login must be resolved.
-4. `fetch:git-prs --reviewer <login> --state open --all-repos true` for the current user's cross-repository review queue.
-5. `fetch:git-prs --reviewer <login> --state open --all-repos true` when the user asks for the current user's open / opening PRs, meaning PRs waiting for the current user's review across repositories.
-6. `fetch:git-prs --repo <owner/repo> --state open --reviewer <login>` or `fetch:git-prs --repo <owner/repo> --state open --author <login>` when the scope is explicitly one repository.
+1. `github(operation="get_repo_info", repository="<owner/repo>")` to resolve the current repository when the repo is not explicitly given.
+2. `github(operation="list_prs", repository="<owner/repo>", state="open")` to read the repository queue.
+3. `github(operation="get_user")` when the task is reviewer-oriented and the current login must be resolved.
+4. `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` for the current user's cross-repository review queue.
+5. `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` when the user asks for the current user's open / opening PRs, meaning PRs waiting for the current user's review across repositories.
+6. `github(operation="list_prs", repository="<owner/repo>", state="open", reviewer="<login>")` or `github(operation="list_prs", repository="<owner/repo>", state="open", author="<login>")` when the scope is explicitly one repository.
 
 Queue wording rule: `PRs that need my review`, `review-requested`, `my open/opening PRs`, `current user's opening PRs`, `当前用户下的所有 opening PR`, or equivalent reviewer wording means the reviewer queue. Only use the author queue when the user explicitly says PRs created/authored by the current user.
 
@@ -131,11 +130,10 @@ When the task is anchored to one PR, collect at least:
 - issue comments when available
 - head SHA for checks and merge-decision follow-up
 
-Preferred local wrapper sequence for single-PR detail:
+Use the `github` tool:
 
-1. `fetch:git-pr --number <PR-NUMBER>` when the current repository is already the target.
-2. `fetch:git-pr --repo <owner/repo> --number <PR-NUMBER>` when the repository is explicit.
-3. `fetch:git-pr --url <PR-URL>` when the PR URL is the only stable anchor.
+1. `github(operation="get_pr_detail", repository="<owner/repo>", number=<N>)` when the repository is explicit.
+2. `github(operation="get_pr_detail", url="<PR-URL>")` when the PR URL is the only stable anchor.
 
 ### Step 4: Pre-Approval Checks
 
@@ -151,11 +149,10 @@ Use an English approval comment that reflects the actual review context.
 
 ### Step 5: Submit Approval
 
-When the prechecks pass, use one of these wrappers:
+When the prechecks pass, use the `github` tool:
 
-- `git:approve-pr --number <PR-NUMBER>`
-- `git:approve-pr --repo <owner/repo> --number <PR-NUMBER> --body "<comment>"`
-- `git:approve-pr --url <PR-URL> --body-file <comment.md>`
+- `github(operation="approve_pr", repository="<owner/repo>", number=<N>, body="<comment>")`
+- `github(operation="approve_pr", url="<PR-URL>", body="<comment>")`
 
 Record at least:
 
@@ -179,11 +176,11 @@ Use the PR detail result as the main pre-merge source, then select `merge`, `squ
 
 ### Step 7: Merge And Validate
 
-When the prechecks pass, use one of these wrappers:
+When the prechecks pass, use the `github` tool:
 
-- `git:merge-pr --number <PR-NUMBER> --method merge`
-- `git:merge-pr --repo <owner/repo> --number <PR-NUMBER> --method squash --sha <HEAD-SHA>`
-- `git:merge-pr --url <PR-URL> --method rebase --title "<commit title>" --body-file <message.md>`
+- `github(operation="merge_pr", repository="<owner/repo>", number=<N>, merge_method="merge")`
+- `github(operation="merge_pr", repository="<owner/repo>", number=<N>, merge_method="squash", sha="<HEAD-SHA>")`
+- `github(operation="merge_pr", url="<PR-URL>", merge_method="rebase", commit_title="<commit title>")`
 
 After merge, retain at least:
 

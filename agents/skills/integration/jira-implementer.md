@@ -33,8 +33,8 @@ If the Jira description alone cannot determine the target repositories, read `kn
 For each repository identified in Step 1, perform the following in order, before reading or writing implementation files:
 
 1. Run a **clean gate** with `git_repo(operation="status", repository="<owner/repo>")`. Stop for any uncommitted, staged, untracked, or otherwise unexpected change. Do not overwrite or clean user changes; ask the user how to proceed.
-2. Check out `main`, then update it strictly with `git checkout main` followed by `git pull --ff-only origin main` through the repository Git capability. A non-fast-forward result is a blocker; do not rebase or force-update `main`.
-3. Create or reuse `feature/{JIRA}` from the updated `main` (for example, `feature/PROJ-456`). If the branch already exists, verify it is the intended Jira branch and use it without discarding changes. Never use a branch name based on a user name.
+2. Prepare the feature branch with `git_repo(operation="branch_prepare", repository="<repo>", branch="feature/{JIRA}")`. This tool fetches latest `main`, creates or reuses the feature branch, and handles the fast-forward update automatically. A non-fast-forward result is a blocker; do not rebase or force-update `main`.
+3. The branch name must be exactly `feature/{JIRA}` (for example, `feature/PROJ-456`). Never use a branch name based on a user name.
 
 Repositories are stored at `{project_workspace}/repos/<repo-name>/` and are reused across tasks. The clean gate must pass again before any checkout or pull if the repository was already present.
 
@@ -61,7 +61,7 @@ After the clean gate and before writing any code, use `user_confirm` to present:
 
 ### Step 5: Implement on `feature/{JIRA}`
 
-Use the repository Git capability to check out or reuse the branch created in Step 2. The exact branch format is `feature/{JIRA}` (for example, `feature/PROJ-456`). Do not create a second Jira branch or rename it to a user-specific branch.
+The feature branch was already prepared in Step 2 via `git_repo(operation="branch_prepare")`. Verify the current branch with `git_repo(operation="status", repository="<repo>")` before writing code. The exact branch format is `feature/{JIRA}` (for example, `feature/PROJ-456`).
 
 ### Step 6: Implement Code Changes
 
@@ -78,9 +78,8 @@ For each file changed, keep a running list: `{repo} → {file path} → {what ch
 
 1. Run the first applicable test after implementation. Record the exact command and result. Database and Redis setup failures may be marked `environment-blocked` and must not prevent continuing to the PR when the test itself cannot run; disclose the dependency and skipped coverage. Compilation failures, assertion failures, and unknown failures are blocking failures.
 2. Stage only the intended files and commit with an exact path list, not a blanket `git add -A`:
-   ```text
-   git add -- path/to/file.py path/to/test_file.py
-   git commit -m "<JIRA-KEY>: <concise imperative description>"
+   ```json
+   git_repo(operation="commit", repository="<repo>", paths=["path/to/file.py", "path/to/test_file.py"], message="<JIRA-KEY>: <concise imperative description>")
    ```
 3. Place the mandatory `user_confirm` immediately adjacent to the commit operation: confirm the exact commit paths and message before committing, then commit only after confirmation. Never commit unrelated user changes.
 
@@ -90,9 +89,9 @@ Commit message format: `<JIRA-KEY>: <imperative verb> <what changed>`, e.g. `PRO
 
 Before opening a PR, for each repository:
 
-1. Fetch the latest `origin/main` and the remote `feature/{JIRA}`. Merge them normally into the feature branch. Resolve conflicts explicitly and do not use rebase.
+1. Synchronize the feature branch with `git_repo(operation="sync_branch", repository="<repo>", branch="feature/{JIRA}")`. This tool fetches `origin/main` and `origin/feature/{JIRA}`, merges them, and reports conflicts explicitly. Resolve conflicts manually if reported, then re-run sync.
 2. Run the final applicable test suite. Apply the same failure classification: database/Redis dependency failures are `environment-blocked` and may proceed only with disclosure; compilation, assertion, and unknown failures block the PR.
-3. Push with an ordinary non-force push. Never use `--force`, `--force-with-lease`, or rebase on `main` or any shared branch. If a non-force push is rejected, stop and report the divergence.
+3. Push with `git_repo(operation="push", repository="<repo>", branch="feature/{JIRA}")`. Never use `--force`, `--force-with-lease`, or rebase. If push is rejected, run sync_branch again and retry.
 
 For each repository, call:
 
