@@ -1,10 +1,30 @@
 <template>
   <div class="app-layout">
+    <!-- Mobile Top Bar (visible only on small screens) -->
+    <div class="mobile-topbar">
+      <button class="mobile-topbar-btn" @click="toggleLeft" title="菜单">
+        <Menu :size="20" />
+      </button>
+      <span class="mobile-topbar-title"><Bot :size="16" class="sidebar-title-icon" /> Agents Universe</span>
+      <button class="mobile-topbar-btn" @click="toggleRight" title="面板">
+        <PanelRight :size="20" />
+      </button>
+    </div>
+
+    <!-- Mobile Backdrop — tap to close any open sidebar -->
+    <Transition name="fade">
+      <div
+        v-if="showBackdrop"
+        class="mobile-backdrop"
+        @click="closeMobilePanels"
+      />
+    </Transition>
+
     <!-- Left Sidebar -->
     <aside class="sidebar-left" :class="{ collapsed: leftCollapsed }">
       <div class="sidebar-header">
         <span class="sidebar-title"><Bot :size="16" class="sidebar-title-icon" /> Agents Universe</span>
-        <button class="sidebar-toggle" @click="leftCollapsed = !leftCollapsed" title="Toggle sidebar">
+        <button class="sidebar-toggle" @click="toggleLeft" title="Toggle sidebar">
           <ChevronLeft v-if="!leftCollapsed" :size="16" />
           <ChevronRight v-else :size="16" />
         </button>
@@ -35,7 +55,7 @@
             @click="activeTab = tab.id"
           ><component :is="tab.icon" :size="13" /> {{ tab.label }}</button>
         </div>
-        <button class="sidebar-toggle" @click="rightCollapsed = !rightCollapsed" title="Toggle panel">
+        <button class="sidebar-toggle" @click="toggleRight" title="Toggle panel">
           <ChevronRight v-if="!rightCollapsed" :size="16" />
           <ChevronLeft v-else :size="16" />
         </button>
@@ -55,9 +75,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
-import { RouterView, useRouter } from 'vue-router'
-import { ChevronLeft, ChevronRight, Bot, MessageSquare, BookOpen, Brain } from 'lucide-vue-next'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { RouterView, useRouter, useRoute } from 'vue-router'
+import { ChevronLeft, ChevronRight, Bot, Menu, PanelRight, MessageSquare, BookOpen, Brain } from 'lucide-vue-next'
 import { useProjectStore } from '@/stores/project'
 import { useAgentStore } from '@/stores/agent'
 import { useConversationStore } from '@/stores/conversation'
@@ -72,10 +92,79 @@ import { useProjectData } from '@/composables/useProjectData'
 
 useProjectData()
 
+/* ── Sidebar state ────────────────────────────────────────────── */
+const MOBILE_BREAKPOINT = 1024
 const leftCollapsed = ref(false)
 const rightCollapsed = ref(false)
+const isMobile = ref(false)
 const activeTab = ref<'conversations' | 'knowledge' | 'memory'>('conversations')
 
+/** Sync isMobile flag and auto-collapse sidebars when entering mobile. */
+function checkMobile() {
+  const wasMobile = isMobile.value
+  isMobile.value = window.innerWidth <= MOBILE_BREAKPOINT
+  // When transitioning to mobile, collapse both sidebars so the center panel is visible.
+  if (!wasMobile && isMobile.value) {
+    leftCollapsed.value = true
+    rightCollapsed.value = true
+  }
+}
+
+/** Backdrop is visible on mobile when at least one sidebar is open. */
+const showBackdrop = computed(() =>
+  isMobile.value && (!leftCollapsed.value || !rightCollapsed.value),
+)
+
+/** Toggle left sidebar — on mobile, ensure mutual exclusion with right. */
+function toggleLeft() {
+  if (isMobile.value) {
+    if (leftCollapsed.value) {
+      leftCollapsed.value = false
+      rightCollapsed.value = true
+    } else {
+      leftCollapsed.value = true
+    }
+  } else {
+    leftCollapsed.value = !leftCollapsed.value
+  }
+}
+
+/** Toggle right sidebar — on mobile, ensure mutual exclusion with left. */
+function toggleRight() {
+  if (isMobile.value) {
+    if (rightCollapsed.value) {
+      rightCollapsed.value = false
+      leftCollapsed.value = true
+    } else {
+      rightCollapsed.value = true
+    }
+  } else {
+    rightCollapsed.value = !rightCollapsed.value
+  }
+}
+
+/** Close both sidebars (used by backdrop tap and route change on mobile). */
+function closeMobilePanels() {
+  leftCollapsed.value = true
+  rightCollapsed.value = true
+}
+
+onMounted(() => {
+  checkMobile()
+  window.addEventListener('resize', checkMobile)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', checkMobile)
+})
+
+/* ── Auto-close sidebars on navigation (mobile) ───────────────── */
+const route = useRoute()
+watch(() => route.fullPath, () => {
+  if (isMobile.value) closeMobilePanels()
+})
+
+/* ── Panel tabs & content ─────────────────────────────────────── */
 const tabs = [
   { id: 'conversations' as const, label: '会话', icon: MessageSquare },
   { id: 'knowledge' as const, label: '知识', icon: BookOpen },
