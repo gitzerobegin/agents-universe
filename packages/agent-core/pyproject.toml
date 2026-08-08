@@ -22,6 +22,8 @@ dependencies = [
     "python-frontmatter>=1.1.0",
     "pyyaml>=6.0.2",
     "pydantic>=2.8.0",
+    # DB (tools/_auth.py reads tokens via context.db_session)
+    "sqlalchemy>=2.0.0",
     # Utils
     "tenacity>=8.5.0",
 ]
