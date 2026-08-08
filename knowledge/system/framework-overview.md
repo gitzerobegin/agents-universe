@@ -12,7 +12,7 @@ tags: ["architecture", "overview", "getting-started"]
 Agents Universe is an enterprise AI agent framework that:
 - Runs AI agents inside Linux containers
 - Connects to multiple LLM providers (Azure OpenAI, OpenAI, Google Gemini, Anthropic Claude)
-- Routes tasks to the right model tier based on complexity
+- Lets each user configure their own models (Settings → AI Models) and pick one per conversation
 - Manages per-project knowledge with on-demand context loading
 - Provides a Codex-style web UI for interacting with agents
 
@@ -24,21 +24,28 @@ The orchestrator. Runs in two modes:
 - **Task mode**: Calls `plan_task` tool to generate task list, then executes each task sequentially
 
 ### LLM Provider (providers/)
-Abstract interface for all LLM providers. Each agent has three configured models:
-- `model_low` — fast, cheap (Haiku, gpt-4o-mini, Gemini Flash)
-- `model_mid` — balanced (Sonnet, gpt-4o, Gemini Pro)
-- `model_high` — powerful (Opus, o1, Gemini Ultra)
+Abstract interface with lazy-loaded adapters: `anthropic`, `openai`, `azure_openai`, `google_gemini`.
+Models are configured per user in Settings → AI Models (`user_model_configs` table, API keys
+AES-256-GCM encrypted) and selected per conversation in the UI — the first usable config is the
+fallback. There is no automatic complexity-based routing: `complexity.py` and the `model_low/mid/high`
+columns on the `agents` table are legacy and not used at runtime. History compression summarizes
+with the same model as the current conversation.
 
 ### Knowledge Loader (knowledge/loader.py)
-On-demand context injection. For each user message:
-1. Embeds the message
-2. Queries knowledge_metadata by cosine similarity (scoped to current project)
-3. Re-ranks by recency, category intent, cross-reference popularity
-4. Loads top files within token budget
+Two-tier loading when a project is selected. No embedding model, no vector search.
+1. **Primary files** (no `knowledge_level: detail` in frontmatter): read in full from disk,
+   injected into context
+2. **Detail files** (`knowledge_level: detail`): indexed in DB — only metadata + summary exposed;
+   the agent loads content on demand via `knowledge_rw load` and it is released when the
+   associated task completes or on explicit unload
+Cross-references use `[[slug]]` syntax, resolved to `knowledge_id` at index time.
 
 ### Tool Registry (tools/)
-8 built-in tools: `filesystem`, `web_fetch`, `browser_playwright`, `code_executor`,
-`knowledge_rw`, `sql_query`, `shell`, `planner`, `image_annotator`.
+Core tools (always available): `filesystem`, `knowledge_rw`, `memory_rw`, `web_fetch`,
+`planner`, `sql_query`, `shell`.
+Optional tools (lazy-loaded, enabled per agent): `browser_playwright`, `chart_renderer`,
+`code_executor`, `image_annotator`, `focus_template`, `user_confirm`, `jira`, `confluence`,
+`github`, `kong`, `api_request`, `test_generator`, `git_repo`.
 
 ### Skill System (skills/)
 Skills are Markdown files loaded on-demand. Four types:

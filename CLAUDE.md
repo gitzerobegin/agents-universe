@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Full-stack enterprise AI agent framework that runs in Linux containers. Agents have autonomous planning capabilities, multi-LLM support with three complexity tiers, on-demand knowledge loading, and a Codex-style web UI.
+Full-stack enterprise AI agent framework that runs in Linux containers. Agents have autonomous planning capabilities, multi-LLM provider support (Anthropic / OpenAI / Azure OpenAI / Google Gemini), on-demand knowledge loading, and a Codex-style web UI.
 
 **Core principle:** Project knowledge is loaded in full when a project is selected. No embedding model — context management is through MD file cross-references (`[[slug]]`).
 
@@ -12,7 +12,7 @@ Full-stack enterprise AI agent framework that runs in Linux containers. Agents h
 |---|---|
 | `packages/agent-core/` | Python 3.12 — LLM orchestration engine (pure library, no HTTP) |
 | `packages/api/` | Python 3.12 — FastAPI web service, auth, DB, WebSocket |
-| `packages/web/` | TypeScript + React 18 — Codex-style browser UI |
+| `packages/web/` | TypeScript + Vue 3 — Codex-style browser UI |
 | `agents/` | Agent definitions (`*.agent.md`) and skills (`skills/**/*.md`) |
 | `knowledge/` | Global framework knowledge base (system/, technical/, _template/) |
 | `workflows/` | Workflow definitions (`*.workflow.md`) — agent reads and follows |
@@ -42,11 +42,11 @@ docker compose up --build
 
 1. **Token security** — Encrypted tokens are never logged, printed, or included in error messages. AES-256-GCM in `token_vault.py`.
 2. **Knowledge cross-links** — Use `[[slug]]` syntax inside Markdown files. Resolved to `knowledge_id` at index time.
-3. **Project context loading** — `knowledge/loader.py` loads all project knowledge files on project selection. If budget exceeded, overflow files listed for Agent to read via `knowledge_rw` tool.
+3. **Project context loading** — `knowledge/loader.py` uses a two-tier model on project selection: primary files are loaded in full from disk; files with `knowledge_level: detail` are indexed in DB (metadata + summary only) and loaded on demand via the `knowledge_rw` tool.
 4. **DB primary keys** — Always `UNIQUEIDENTIFIER DEFAULT NEWID()`. Never use `IDENTITY`.
 5. **SQL Server driver** — Use `mssql+aioodbc`. Never use `pymssql`.
 6. **Project isolation** — Knowledge queries always scope to `project_id = :current OR project_id IS NULL`. No cross-project queries.
-7. **Agent definitions** — Markdown frontmatter + body in `agents/*.agent.md`. Three model tiers: `model_low`, `model_mid`, `model_high`.
+7. **Agent definitions** — Markdown frontmatter + body in `agents/*.agent.md`. Models are NOT defined per-agent: users configure models in Settings → AI Models (`user_model_configs` table) and pick one per conversation. The `model_low/mid/high` columns on the `agents` table and `complexity.py` are legacy — no complexity-based routing at runtime.
 8. **Skill types** — `guidance` (LLM instructions), `template` (code templates), `executable` (runnable code blocks), `composite` (chains other skills).
 9. **Workflow definitions** — Same format as skills. Files end in `.workflow.md`. No YAML engine — the agent reads and executes.
 10. **Image outputs** — Stored in `{PROJECTS_ROOT}/{slug}/.tmp/media/{conversation_id}/`. Served via `/api/media/` endpoint with JWT auth. Never stored as DB blobs.
@@ -88,4 +88,4 @@ docker compose up --build
 
 - `agent-core`: pytest + pytest-asyncio. Mock LLM providers via recorded VCR cassettes.
 - `api`: pytest + httpx AsyncClient. Test DB uses SQLite in-memory (SQLAlchemy 2.x is dialect-agnostic for most queries).
-- `web`: Vitest + React Testing Library.
+- `web`: Vitest + Vue Test Utils.

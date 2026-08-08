@@ -139,7 +139,7 @@ Force push is permanently disabled. Non-fast-forward push → run sync_branch, r
 
 ## planner (plan_task)
 
-Generate a structured task list for complex goals. Uses `model_high` for quality.
+Generate a structured task list for complex goals. Runs on the conversation's current model.
 
 ```
 Inputs: goal (str), context (str, optional)
