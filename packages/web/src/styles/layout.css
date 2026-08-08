@@ -88,6 +88,7 @@
   display: grid;
   grid-template-columns: 224px 1fr 284px;
   height: 100vh;
+  height: 100dvh; /* mobile: adjusts for dynamic browser chrome */
   overflow: hidden;
   background: var(--bg-primary);
   transition: grid-template-columns 0.25s ease;
@@ -1696,6 +1697,7 @@
   align-items: center;
   justify-content: center;
   height: 100vh;
+  height: 100dvh;
   background: var(--bg-primary);
 }
 
@@ -2733,8 +2735,9 @@ textarea:focus-visible {
     top: 0;
     left: 0;
     right: 0;
-    height: 48px;
+    height: calc(48px + env(safe-area-inset-top));
     padding: 0 12px;
+    padding-top: env(safe-area-inset-top);
     background: var(--bg-secondary);
     border-bottom: 1px solid var(--border);
     z-index: 600;
@@ -2746,8 +2749,8 @@ textarea:focus-visible {
     border: none;
     color: var(--text-secondary);
     cursor: pointer;
-    padding: 6px;
-    border-radius: 6px;
+    padding: 10px;
+    border-radius: 8px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2775,24 +2778,37 @@ textarea:focus-visible {
     display: block;
     position: fixed;
     inset: 0;
-    top: 48px;
+    top: calc(48px + env(safe-area-inset-top));
     background: rgba(0, 0, 0, 0.5);
     z-index: 450;
     backdrop-filter: blur(1px);
   }
 
-  /* Layout: single column, offset for top bar */
+  /* Layout: single column, offset for top bar.
+     Flex instead of grid: the mobile sidebars are position:fixed, which
+     removes them from grid flow — an auto-placed grid would put the only
+     in-flow item (center-panel) into the 0px first column, making it
+     width 0 and the whole chat invisible. Flex handles this correctly.
+     Use --app-height (set via JS visualViewport API) for accurate
+     mobile viewport height that accounts for keyboard. */
   .app-layout {
-    grid-template-columns: 0px 1fr 0px;
-    padding-top: 48px;
-    height: 100vh;
+    display: flex !important;
+    grid-template-columns: none !important;
+    padding-top: calc(48px + env(safe-area-inset-top));
+    height: var(--app-height, 100vh);
+    height: var(--app-height, 100dvh);
+  }
+
+  .center-panel {
+    flex: 1;
+    min-width: 0;
   }
 
   /* Sidebars as fixed overlays */
   .sidebar-left,
   .panel-right {
     position: fixed;
-    top: 48px;
+    top: calc(48px + env(safe-area-inset-top));
     bottom: 0;
     z-index: 500;
     width: 280px;
@@ -2824,6 +2840,7 @@ textarea:focus-visible {
   .messages-list {
     padding: 16px 12px;
     gap: 12px;
+    overscroll-behavior: contain;
   }
 
   .message {
@@ -2849,7 +2866,7 @@ textarea:focus-visible {
 
   /* Composer: compact */
   .composer {
-    padding: 8px 10px 10px;
+    padding: 8px 10px calc(10px + env(safe-area-inset-bottom));
   }
 
   .composer-editor {
@@ -2864,12 +2881,14 @@ textarea:focus-visible {
 
   .toolbar-btn {
     font-size: 12px;
-    padding: 4px 8px;
+    padding: 6px 10px;
+    min-height: 36px;
   }
 
   .submit-btn {
-    padding: 5px 12px;
+    padding: 8px 14px;
     font-size: 12px;
+    min-height: 36px;
   }
 
   /* Provider pills: allow wrap */
@@ -2884,7 +2903,7 @@ textarea:focus-visible {
 
   /* Knowledge panel: compact */
   .panel-content {
-    padding: 10px 8px;
+    padding: 10px 8px calc(10px + env(safe-area-inset-bottom));
   }
 
   /* Context meter: compact */
@@ -2977,7 +2996,7 @@ textarea:focus-visible {
 
   /* Empty project page: reduce padding */
   .empty-project-page {
-    padding: 16px 12px;
+    padding: 16px 12px calc(16px + env(safe-area-inset-bottom));
   }
 
   .feature-cards {

@@ -1,5 +1,6 @@
 # Agents Universe
 
+[![Live Site](https://img.shields.io/website?url=https%3A%2F%2Fagents-universe.com&label=agents-universe.com&color=7c3aed)](https://agents-universe.com)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/agents-universe/agents-universe/actions/workflows/ci.yml/badge.svg)](https://github.com/agents-universe/agents-universe/actions/workflows/ci.yml)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
@@ -8,6 +9,12 @@
 > **开源共建 · 技术平权 —— 让智能体像人一样学习和工作。**
 
 Agents Universe 是一个开源的企业级 AI Agent 平台。它不是又一个"更聪明的聊天框"，而是要让智能体真正成为能干活的人：入职第一天读懂项目文档，接到任务先拆解规划，用个人身份和权限执行，完成后留下可审计的轨迹——并且，把这一切沉淀为每个人都能复用、共同建设的资产。
+
+> ### 🚀 它正在管理它自己
+>
+> **本项目已部署在 [agents-universe.com](https://agents-universe.com)，并且正在被它自己管理。** 平台上运行的 **Product Owner** 与 **Tech Lead** 智能体，就是这个仓库的日常维护者：需求、代码、PR 都由智能体们在对话中完成。
+>
+> 因此——**给这个项目做贡献，不需要会写代码**。注册账号、配置你自己的模型 API Key 与 Git Token，然后用聊天让 Tech Lead 为你写代码并提交。详见 [零代码共建](#零代码共建用对话为项目做贡献)。
 
 ## 愿景：技术平权，始于开源
 
@@ -55,7 +62,22 @@ Agents Universe 是一个开源的企业级 AI Agent 平台。它不是又一个
 - **像人一样传承** — 四类技能（guidance / template / executable / composite）+ Markdown 工作流，经验即资产
 - **企业就绪** — 项目隔离、最小权限、可追责，SQL Server + Redis，Docker 一键部署
 
+## 零代码共建：用对话为项目做贡献
+
+Agents Universe 部署在 [agents-universe.com](https://agents-universe.com)，而它正在管理它自己：平台上跑的 **Product Owner** 与 **Tech Lead** 智能体，就是构建这个仓库的"员工"。需求由 Product Owner 澄清、拆解并确认验收标准；代码由 Tech Lead 阅读、实现、测试并提交。
+
+这意味着给这个项目做贡献**不需要写一行代码**：
+
+1. **注册** — 打开 [agents-universe.com](https://agents-universe.com) 注册账号
+2. **配置模型** — Settings → **AI Models**，填入你自己的 LLM API Key（支持 Anthropic / OpenAI / Azure OpenAI / Gemini），密钥经 AES-256-GCM 加密，只属于你
+3. **配置 Git Token** — Settings 中添加你自己的 Git Token（支持 GitHub Enterprise 自定义端点），提交以你的身份、进入你授权的仓库
+4. **聊天驱动开发** — 创建或加入项目，用自然语言向 **Product Owner** 描述需求，再让 **Tech Lead** 动手：读代码、写实现、跑测试、提交 commit 并创建 Pull Request
+
+> 💡 传统开源贡献流程是 fork → clone → 写代码 → PR；在这里，它变成了一段对话。你负责提需求和评审，代码交给智能体——像带一支真正的团队，而不是敲键盘。
+
 ## 快速开始
+
+> 不想搭环境？直接在 [agents-universe.com](https://agents-universe.com) 上体验，并按 [零代码共建](#零代码共建用对话为项目做贡献) 的方式参与共建。
 
 ### 环境要求
 
@@ -254,7 +276,15 @@ cd packages/web && npm test
 
 ## 参与共建
 
-技术平权的前提是共建。欢迎贡献：
+技术平权的前提是共建——而这个仓库本身就是最好的例子：**它正被运行在 [agents-universe.com](https://agents-universe.com) 上的智能体们维护着**。
+
+### 不写代码，也能贡献
+
+按 [零代码共建](#零代码共建用对话为项目做贡献) 的四个步骤，注册并配置你的模型与 Git Token，然后通过对话提出改进建议——**Product Owner** 会帮你把它变成清晰的任务，**Tech Lead** 会实现它并提交 PR，**QA 智能体** 负责测试把关。你只需要提需求、做评审。
+
+### 写代码的人，贡献得更深
+
+除了代码，还可以贡献任何可以沉淀为资产的成果：
 
 - **技能** — `agents/skills/**/*.md`，四类技能：指引、模板、可执行、复合
 - **工作流** — `workflows/*.workflow.md`，把完整工作方法沉淀为可复用的步骤
