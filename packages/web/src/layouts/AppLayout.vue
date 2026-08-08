@@ -110,6 +110,16 @@ function checkMobile() {
   }
 }
 
+/** Update --app-height CSS var from visualViewport for accurate mobile height (keyboard support). */
+function updateAppHeight() {
+  if (window.visualViewport) {
+    document.documentElement.style.setProperty(
+      '--app-height',
+      `${window.visualViewport.height}px`,
+    )
+  }
+}
+
 /** Backdrop is visible on mobile when at least one sidebar is open. */
 const showBackdrop = computed(() =>
   isMobile.value && (!leftCollapsed.value || !rightCollapsed.value),
@@ -152,10 +162,13 @@ function closeMobilePanels() {
 onMounted(() => {
   checkMobile()
   window.addEventListener('resize', checkMobile)
+  updateAppHeight()
+  window.visualViewport?.addEventListener('resize', updateAppHeight)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', checkMobile)
+  window.visualViewport?.removeEventListener('resize', updateAppHeight)
 })
 
 /* ── Auto-close sidebars on navigation (mobile) ───────────────── */
