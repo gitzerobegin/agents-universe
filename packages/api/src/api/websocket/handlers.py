@@ -453,6 +453,25 @@ async def _handle_message(
                 "NO_PROXY":             ",".join(filter(None, [_s.no_proxy, _s.app_no_proxy])),
             }
 
+            # Override system integration settings with per-user base_urls
+            # stored on user_tokens (Settings -> Integrations).
+            from sqlalchemy import text as _sa_text
+            _bu_result = await db.execute(
+                _sa_text(
+                    "SELECT service_key, base_url FROM user_tokens "
+                    "WHERE user_id = :uid AND base_url IS NOT NULL"
+                ),
+                {"uid": user_id},
+            )
+            _service_to_setting = {
+                "git":   "GIT_BASE_URL",
+                "jira":  "ATLASSIAN_BASE_URL",
+            }
+            for _row in _bu_result:
+                _setting_key = _service_to_setting.get(_row[0])
+                if _setting_key and _row[1]:
+                    tool_context.integration_settings[_setting_key] = _row[1]
+
             # Load project knowledge (after agent is known — agent frontmatter may filter)
             project_context = await load_project_context(
                 project_id=project_id,
