@@ -143,7 +143,6 @@ async def lifespan(app: FastAPI):
     from .paths import AGENTS_DIR, WORKFLOWS_DIR
 
     _apply_proxy_settings()
-    _run_migrations()
 
     await init_redis()
     await _sync_agents(str(AGENTS_DIR))
