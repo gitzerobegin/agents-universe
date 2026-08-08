@@ -85,15 +85,15 @@ export const useConversationStore = defineStore('conversation', () => {
 
   function _saveConversationId(id: string) {
     try {
-      const projectId = localStorage.getItem('agent-world:currentProjectId')
+      const projectId = localStorage.getItem('agents-universe:currentProjectId')
       if (projectId) {
-        localStorage.setItem(`agent-world:conv:${projectId}`, id)
+        localStorage.setItem(`agents-universe:conv:${projectId}`, id)
       }
     } catch { /* ignore */ }
   }
 
   function _draftKey(id = conversationId.value) {
-    return id ? `agent-world:draft:${id}` : null
+    return id ? `agents-universe:draft:${id}` : null
   }
 
   function _saveDraft() {
@@ -120,7 +120,7 @@ export const useConversationStore = defineStore('conversation', () => {
   function _applyDraft(targetId: string) {
     if (!targetId) return
     try {
-      const raw = localStorage.getItem(`agent-world:draft:${targetId}`)
+      const raw = localStorage.getItem(`agents-universe:draft:${targetId}`)
       if (!raw) return
       const draft = JSON.parse(raw) as {
         activeToolCalls: ToolCallRecord[]
@@ -131,7 +131,7 @@ export const useConversationStore = defineStore('conversation', () => {
       }
       // Expire drafts older than 2 hours
       if (Date.now() - draft.savedAt > 2 * 60 * 60 * 1000) {
-        localStorage.removeItem(`agent-world:draft:${targetId}`)
+        localStorage.removeItem(`agents-universe:draft:${targetId}`)
         return
       }
       if (!draft.activeToolCalls?.length && !draft.streamingContent) return
@@ -157,7 +157,7 @@ export const useConversationStore = defineStore('conversation', () => {
 
   function getSavedConversationId(projectId: string): string | null {
     try {
-      return localStorage.getItem(`agent-world:conv:${projectId}`)
+      return localStorage.getItem(`agents-universe:conv:${projectId}`)
     } catch { return null }
   }
 
@@ -165,8 +165,8 @@ export const useConversationStore = defineStore('conversation', () => {
     try {
       const savedId = getSavedConversationId(projectId)
       const knownIds = new Set([conversationId.value, savedId].filter((id): id is string => Boolean(id)))
-      for (const id of knownIds) localStorage.removeItem(`agent-world:draft:${id}`)
-      localStorage.removeItem(`agent-world:conv:${projectId}`)
+      for (const id of knownIds) localStorage.removeItem(`agents-universe:draft:${id}`)
+      localStorage.removeItem(`agents-universe:conv:${projectId}`)
     } catch { /* ignore storage failures */ }
   }
 

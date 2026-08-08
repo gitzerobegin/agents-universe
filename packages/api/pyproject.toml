@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "agent-world-api"
+name = "agents-universe-api"
 version = "0.1.0"
-description = "Agent World — FastAPI web service"
+description = "Agents Universe — FastAPI web service"
 requires-python = ">=3.12"
 dependencies = [
     "agent-core",

@@ -549,7 +549,7 @@ async def _cli_main(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Agent World knowledge indexer")
+    parser = argparse.ArgumentParser(description="Agents Universe knowledge indexer")
     parser.add_argument("--global-dir", help="Path to global knowledge/ directory")
     parser.add_argument("--project-dir", help="Path to project root (knowledge/ subdirectory will be indexed)")
     parser.add_argument("--project-id", help="Project UUID for project-scoped knowledge")

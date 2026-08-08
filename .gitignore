@@ -4,10 +4,21 @@
 !.env.example
 .claude/settings.local.json
 .claude/worktrees/
+
+# Local deployment configs (contain environment-specific domains/DB names)
+docker-compose.yml
+docker-compose.local.yml
+docker-compose.*.yml
+!docker-compose.example.yml
 push-image.sh
 build-push.ps1
 build-push.local.ps1
-push-image.log
+
+# Logs
+*.log
+
+# Generated analysis output
+graphify-out/
 
 # Sub-project workspaces (user data, not application code)
 dev-projects/
@@ -44,7 +55,7 @@ Thumbs.db
 
 # IDE
 .idea/
-.vscode/settings.json
+.vscode/
 
 # Alembic compiled
 packages/api/alembic/__pycache__/

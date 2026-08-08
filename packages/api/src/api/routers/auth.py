@@ -26,7 +26,7 @@ from api.services.redis_client import (
 
 router = APIRouter(tags=["auth"])
 
-_log = logging.getLogger("agent_world.auth")
+_log = logging.getLogger("agents_universe.auth")
 
 
 def _basic_auth(client_id: str, client_secret: str) -> str:

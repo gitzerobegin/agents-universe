@@ -22,7 +22,7 @@ from api.services.token_vault import decrypt
 
 router = APIRouter(prefix="/api/integrations")
 
-_log = logging.getLogger("agent_world.integrations")
+_log = logging.getLogger("agents_universe.integrations")
 
 
 def _external_error(service: str, e: Exception) -> HTTPException:

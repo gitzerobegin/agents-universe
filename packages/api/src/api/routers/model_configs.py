@@ -10,7 +10,7 @@ from pydantic import BaseModel, field_validator
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-_log = logging.getLogger("agent_world.model_configs")
+_log = logging.getLogger("agents_universe.model_configs")
 
 from api.config import get_settings
 from api.database import get_db

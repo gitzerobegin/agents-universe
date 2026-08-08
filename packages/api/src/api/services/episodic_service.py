@@ -10,7 +10,7 @@ from api.database import AsyncSessionLocal
 from api.models.conversation import Conversation, Message as DbMessage
 from api.models.memory import EpisodicMemory
 
-_log = logging.getLogger("agent_world.episodic")
+_log = logging.getLogger("agents_universe.episodic")
 
 EPISODIC_SYSTEM_PROMPT = """\
 You are a conversation summarizer. Given a conversation between a user and an AI agent, produce a JSON object with:

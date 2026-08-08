@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .config import get_settings
 
-log = logging.getLogger("agent_world.paths")
+log = logging.getLogger("agents_universe.paths")
 
 
 def _find_package_root() -> Path:

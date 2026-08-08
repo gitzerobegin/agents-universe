@@ -3,7 +3,7 @@
     <!-- Left Sidebar -->
     <aside class="sidebar-left" :class="{ collapsed: leftCollapsed }">
       <div class="sidebar-header">
-        <span class="sidebar-title"><Bot :size="16" class="sidebar-title-icon" /> Agent World</span>
+        <span class="sidebar-title"><Bot :size="16" class="sidebar-title-icon" /> Agents Universe</span>
         <button class="sidebar-toggle" @click="leftCollapsed = !leftCollapsed" title="Toggle sidebar">
           <ChevronLeft v-if="!leftCollapsed" :size="16" />
           <ChevronRight v-else :size="16" />

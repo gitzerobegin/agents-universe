@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 
-_log = logging.getLogger("agent_world.projects")
+_log = logging.getLogger("agents_universe.projects")
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 

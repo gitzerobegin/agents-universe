@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-core"
 version = "0.1.0"
-description = "Agent World — LLM orchestration engine"
+description = "Agents Universe — LLM orchestration engine"
 requires-python = ">=3.12"
 dependencies = [
     # LLM providers

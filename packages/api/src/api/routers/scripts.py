@@ -101,7 +101,7 @@ def _on_script_task_done(task: asyncio.Task) -> None:
     exc = task.exception()
     if exc:
         import logging
-        logging.getLogger("agent_world.scripts").error("Script execution failed: %s", exc, exc_info=exc)
+        logging.getLogger("agents_universe.scripts").error("Script execution failed: %s", exc, exc_info=exc)
 
 
 async def _execute_script(run_id: str, content: str, script_type: str, triggered_by: str = "") -> None:

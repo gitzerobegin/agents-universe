@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     # Database — individual fields (preferred over MSSQL_CONNECTION_STRING)
     db_host: str = "127.0.0.1"
     db_port: int = 1433
-    db_name: str = "agentworld"
+    db_name: str = "agentsuniverse"
     db_user: str = "sa"
     db_password: str = "YourPassword"
     db_driver: str = "ODBC Driver 17 for SQL Server"

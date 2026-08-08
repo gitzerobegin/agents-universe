@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import type { Project } from '@/types'
 
-const STORAGE_KEY = 'agent-world:currentProjectId'
+const STORAGE_KEY = 'agents-universe:currentProjectId'
 
 export const useProjectStore = defineStore('project', () => {
   const currentProject = ref<Project | null>(null)

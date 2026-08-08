@@ -27,7 +27,7 @@ async def _sync_agents(agents_dir: str) -> None:
     from .database import AsyncSessionLocal
     from .models.agent import Agent
 
-    log = logging.getLogger("agent_world.startup")
+    log = logging.getLogger("agents_universe.startup")
     agents_path = Path(agents_dir)
     if not agents_path.exists():
         log.warning("agents_dir %s not found, skipping agent sync", agents_dir)
@@ -119,7 +119,7 @@ def _run_migrations() -> None:
     from alembic.config import Config
     from pathlib import Path
 
-    log = logging.getLogger("agent_world.startup")
+    log = logging.getLogger("agents_universe.startup")
     alembic_ini = Path(__file__).parent.parent.parent / "alembic.ini"
     if not alembic_ini.exists():
         log.debug("alembic.ini not found at %s, skipping auto-migrate", alembic_ini)
@@ -156,7 +156,7 @@ async def lifespan(app: FastAPI):
         except Exception:
             # Cleanup is recoverable; it must never prevent the API from starting.
             import logging
-            logging.getLogger("agent_world.startup").exception("Project deletion sweep failed")
+            logging.getLogger("agents_universe.startup").exception("Project deletion sweep failed")
 
     app.state.knowledge_cache = KnowledgeCache()
 
@@ -182,13 +182,13 @@ def create_app() -> FastAPI:
     from fastapi.responses import JSONResponse
 
     app = FastAPI(
-        title="Agent World API",
+        title="Agents Universe API",
         version="0.1.0",
         root_path=settings.app_root_path,
         lifespan=lifespan,
     )
 
-    _app_log = _logging.getLogger("agent_world.http")
+    _app_log = _logging.getLogger("agents_universe.http")
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception):

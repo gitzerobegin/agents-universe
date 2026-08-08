@@ -1,4 +1,4 @@
-"""Centralized logging configuration for the Agent World API."""
+"""Centralized logging configuration for the Agents Universe API."""
 from __future__ import annotations
 
 import json

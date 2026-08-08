@@ -9,7 +9,7 @@ from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-_log = logging.getLogger("agent_world.auth")
+_log = logging.getLogger("agents_universe.auth")
 
 from api.config import get_settings
 from api.database import get_db

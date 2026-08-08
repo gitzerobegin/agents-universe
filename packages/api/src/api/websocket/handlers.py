@@ -18,7 +18,7 @@ def _json_default(obj: object) -> object:
 from ..logging_setup import correlation_ctx_var, request_id_var
 from .manager import manager
 
-_log = logging.getLogger("agent_world.ws")
+_log = logging.getLogger("agents_universe.ws")
 
 router = APIRouter()
 
@@ -188,7 +188,7 @@ def _on_task_done(task: asyncio.Task, ws: WebSocket) -> None:
     exc = task.exception()
     if exc:
         import logging
-        logging.getLogger("agent_world.ws").error(
+        logging.getLogger("agents_universe.ws").error(
             "Agent task failed (unhandled): %s", exc, exc_info=exc
         )
 
@@ -726,7 +726,7 @@ async def _handle_message(
                     except Exception:
                         await event_db.rollback()
                         import logging
-                        logging.getLogger("agent_world.ws").warning(
+                        logging.getLogger("agents_universe.ws").warning(
                             "Failed to persist event %s to DB: conversation=%s message_id=%s call_id=%s tool=%s buffered_calls=%d",
                             event.type,
                             conversation_id,

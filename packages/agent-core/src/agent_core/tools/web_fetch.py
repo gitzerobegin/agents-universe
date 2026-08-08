@@ -50,7 +50,7 @@ class WebFetchTool(Tool):
                 response = await http.get(
                     current_url,
                     timeout=timeout,
-                    headers={"User-Agent": "AgentWorld/1.0"},
+                    headers={"User-Agent": "AgentsUniverse/1.0"},
                     follow_redirects=False,
                 )
 

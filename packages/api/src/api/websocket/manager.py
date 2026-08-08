@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import WebSocket
 
-_log = logging.getLogger("agent_world.ws")
+_log = logging.getLogger("agents_universe.ws")
 
 
 class ConnectionManager:

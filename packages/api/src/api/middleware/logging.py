@@ -10,7 +10,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from ..logging_setup import request_id_var
 
-_log = logging.getLogger("agent_world.http")
+_log = logging.getLogger("agents_universe.http")
 
 
 class StructuredLoggingMiddleware(BaseHTTPMiddleware):

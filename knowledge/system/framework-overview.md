@@ -1,15 +1,15 @@
 ---
 slug: "system/framework-overview"
-title: "Agent World Framework Overview"
+title: "Agents Universe Framework Overview"
 category: "system"
 tags: ["architecture", "overview", "getting-started"]
 ---
 
-# Agent World Framework Overview
+# Agents Universe Framework Overview
 
 ## What This Framework Does
 
-Agent World is an enterprise AI agent framework that:
+Agents Universe is an enterprise AI agent framework that:
 - Runs AI agents inside Linux containers
 - Connects to multiple LLM providers (Azure OpenAI, OpenAI, Google Gemini, Anthropic Claude)
 - Routes tasks to the right model tier based on complexity

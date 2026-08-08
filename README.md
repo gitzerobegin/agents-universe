@@ -1,4 +1,4 @@
-# Agent World
+# Agents Universe
 
 Enterprise AI Agent Framework — 全栈企业级 AI Agent 平台，运行于 Linux 容器，提供自主规划能力、多 LLM 分级路由、按需知识加载和 Codex 风格 Web UI。
 
@@ -40,7 +40,7 @@ Enterprise AI Agent Framework — 全栈企业级 AI Agent 平台，运行于 Li
 ## Monorepo 结构
 
 ```
-agent-world/
+agents-universe/
 ├── packages/
 │   ├── agent-core/       # LLM 编排引擎 (纯 Python 库)
 │   │   └── src/agent_core/

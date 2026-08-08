@@ -21,7 +21,7 @@ from api.models.script import AutomationScript, ScriptRun
 from api.models.task_event import TaskEvent
 from api.paths import PROJECTS_ROOT
 
-_log = logging.getLogger("agent_world.project_deletion")
+_log = logging.getLogger("agents_universe.project_deletion")
 _RUNNING = ("pending", "running")
 _STATES = ("prepared", "quarantined", "db_deleted", "failed")
 _REPARSE = 0x400

@@ -4,7 +4,7 @@ import { agentsApi } from '@/api/agents'
 import { modelConfigsApi } from '@/api/modelConfigs'
 import type { AgentInfo, ModelConfig } from '@/types'
 
-const STORAGE_KEY = 'agent-world:currentAgentSlug'
+const STORAGE_KEY = 'agents-universe:currentAgentSlug'
 
 export const useAgentStore = defineStore('agent', () => {
   const agents = ref<AgentInfo[]>([])

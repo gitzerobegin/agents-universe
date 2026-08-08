@@ -4,8 +4,8 @@ import { useProjectStore } from './project'
 import { useAgentStore } from './agent'
 import type { Project, AgentInfo } from '@/types'
 
-const PROJECT_FAV_KEY = 'agent-world:favoriteProjectIds'
-const AGENT_FAV_KEY = 'agent-world:favoriteAgentSlugs'
+const PROJECT_FAV_KEY = 'agents-universe:favoriteProjectIds'
+const AGENT_FAV_KEY = 'agents-universe:favoriteAgentSlugs'
 
 function loadFromStorage(key: string): string[] {
   try {

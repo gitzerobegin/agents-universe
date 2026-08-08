@@ -1,6 +1,6 @@
 import { withApi } from '@/utils/basePath'
 
-const DB_NAME = 'agent-world-image-cache'
+const DB_NAME = 'agents-universe-image-cache'
 const STORE_NAME = 'images'
 const DB_VERSION = 1
 

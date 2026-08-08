@@ -5,7 +5,7 @@
         <span class="empty-project-logo-icon">
           <Bot :size="36" />
         </span>
-        <h1 class="empty-project-brand">Agent World</h1>
+        <h1 class="empty-project-brand">Agents Universe</h1>
         <p class="empty-project-tagline">企业级 AI Agent 框架</p>
       </div>
 

@@ -1,1 +1,1 @@
-"""Agent World — agent-core: LLM orchestration engine."""
+"""Agents Universe — agent-core: LLM orchestration engine."""

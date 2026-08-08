@@ -1,24 +1,47 @@
-# ── Stage 1: (empty stage — mermaid is in web build context) ─────────────────
-# mermaid.min.js is already in packages/web/node_modules after npm install locally
-FROM scratch AS mermaid-bundle
-COPY packages/web/node_modules/mermaid/dist/mermaid.min.js /mermaid.min.js
+# ── Stage 1: Build web frontend ────────────────────────────────────────────
+FROM node:22-slim AS web-build
+WORKDIR /app
+COPY packages/web/package*.json ./
+# package-lock.json has internal Nexus URLs unreachable outside corp network.
+# Use --no-package-lock to resolve from the npm registry instead.
+# Defaults to the China mirror (npmmirror) for fast CN builds; override with
+# --build-arg NPM_REGISTRY=https://registry.npmjs.org for other environments.
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+RUN npm install -g npm@latest --registry=$NPM_REGISTRY \
+    && rm -f package-lock.json \
+    && npm install --registry=$NPM_REGISTRY
+COPY packages/web/ ./
+ARG VITE_BASE_PATH=/
+ARG VITE_API_BASE_PATH=
+ENV VITE_BASE_PATH=$VITE_BASE_PATH
+ENV VITE_API_BASE_PATH=$VITE_API_BASE_PATH
+RUN npx vite build
 
-# ── Stage 2: Python base with ODBC + Playwright ──────────────────────────
-# Pin to bookworm (Debian 12) — Microsoft ODBC packages support bookworm;
+# ── Stage 2: Python base with ODBC + Playwright + nginx ───────────────────
+# Pin to bookworm (Debian 12) - Microsoft ODBC packages support bookworm;
 # the untagged python:3.12-slim has moved to trixie (Debian 13).
 FROM python:3.12-slim-bookworm AS python-base
 
-# Accept proxy build args — used by apt and curl inside this layer.
+# Accept proxy build args - used by apt and curl inside this layer.
 ARG http_proxy
 ARG https_proxy
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+# China build mirrors (override with --build-arg for other environments).
+ARG APT_MIRROR_HOST=mirrors.tuna.tsinghua.edu.cn
+# No working China mirror exists for the Microsoft repo (huaweicloud and others
+# return HTML 404s for these paths) - keep the official repo.
+ARG MS_REPO=https://packages.microsoft.com
+ARG NODE_BASE_URL=https://npmmirror.com/mirrors/node
+ARG PLAYWRIGHT_DOWNLOAD_HOST=https://npmmirror.com/mirrors/playwright
 
-# Install ODBC Driver 17 for SQL Server
-# Corporate SSL-inspection proxy presents self-signed certs — disable verification for both
-# curl and apt so the Microsoft package repo can be fetched inside the build network.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PLAYWRIGHT_DOWNLOAD_HOST=$PLAYWRIGHT_DOWNLOAD_HOST
+
+# Install ODBC Driver 17 for SQL Server, Java, Maven, nginx and common tools.
+# Corporate SSL-inspection proxy presents self-signed certs - disable
+# verification for curl and apt so the Microsoft package repo can be fetched.
 RUN if [ -n "$http_proxy" ]; then \
         echo "Acquire::http::Proxy \"$http_proxy\";" > /etc/apt/apt.conf.d/99proxy; \
         echo "Acquire::https::Proxy \"$http_proxy\";" >> /etc/apt/apt.conf.d/99proxy; \
@@ -29,14 +52,15 @@ RUN if [ -n "$http_proxy" ]; then \
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     set -eu \
-    && echo 'Acquire::https::Verify-Peer "false";\nAcquire::https::Verify-Host "false";' \
+    && sed -i 's|deb.debian.org|'"$APT_MIRROR_HOST"'|g' \
+        /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true \
+    && echo 'Acquire::https::Verify-Peer "false";\nAcquire::https::Verify-Host "false";\nAcquire::Retries "3";' \
         > /etc/apt/apt.conf.d/99no-verify \
     && apt-get update && apt-get install -y --no-install-recommends \
-        bash curl git gnupg jq nodejs npm unixodbc-dev maven \
-    && curl -fsSLk https://packages.microsoft.com/keys/microsoft.asc \
+        bash curl git gnupg jq unixodbc-dev maven nginx \
+    && curl -fsSLk $MS_REPO/keys/microsoft.asc \
         | gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg \
-    && curl -fsSLk https://packages.microsoft.com/config/debian/12/prod.list \
-        | sed 's|^deb |deb [signed-by=/usr/share/keyrings/microsoft-prod.gpg] |' \
+    && echo "deb [signed-by=/usr/share/keyrings/microsoft-prod.gpg] $MS_REPO/debian/12/prod bookworm main" \
         > /etc/apt/sources.list.d/mssql-release.list \
     && apt-get update \
     && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql17 msopenjdk-21 \
@@ -53,7 +77,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 \
         libxrandr2 libxshmfence1
 
-# ── Stage 2: Install Python deps ─────────────────────────────────────────
+# Playwright >= 1.60 requires Node >= 20, but Debian bookworm apt only ships
+# Node 18. Install Node 22 LTS (from the China mirror) so agents can run Playwright.
+RUN curl -fsSLk $NODE_BASE_URL/v22.14.0/node-v22.14.0-linux-x64.tar.gz \
+        | tar -xz -C /usr/local --strip-components=1 \
+    && node --version && npm --version
+
+# ── Stage 3: Install Python deps ──────────────────────────────────────────
 FROM python-base AS python-deps
 WORKDIR /app
 
@@ -66,35 +96,53 @@ RUN mkdir -p /tmp/agent-core/src/agent_core /tmp/api/src/api \
     && touch /tmp/agent-core/src/agent_core/__init__.py \
              /tmp/api/src/api/__init__.py
 
-RUN pip install --no-cache-dir \
+# China PyPI mirror (override with --build-arg PIP_INDEX_URL for other environments).
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN pip install --no-cache-dir --index-url $PIP_INDEX_URL \
     /tmp/agent-core \
     /tmp/api \
     && python -m playwright install chromium
 
-# ── Stage 3: Final API image ──────────────────────────────────────────────
-FROM python-base AS api
+# ── Stage 4: Final combined image (API + Web) ─────────────────────────────
+FROM python-base AS final
 RUN groupadd -r appuser && useradd -r -m -d /home/appuser -g appuser appuser
 WORKDIR /app
 
+# Copy Python environment and Playwright browser from deps stage
 COPY --from=python-deps /usr/local/lib/python3.12 /usr/local/lib/python3.12
 COPY --from=python-deps /usr/local/bin /usr/local/bin
 COPY --from=python-deps /ms-playwright /ms-playwright
-COPY --from=mermaid-bundle /mermaid.min.js /app/vendor/mermaid/mermaid.min.js
 
+# Copy Mermaid runtime from the web-build stage (no local npm install required)
+COPY --from=web-build /app/node_modules/mermaid/dist/mermaid.min.js /app/vendor/mermaid/mermaid.min.js
+
+# Copy built web dist into nginx html directory
+COPY --from=web-build /app/dist /usr/share/nginx/html
+
+# Copy application source (agent-core + api merged into /app/src)
 COPY packages/agent-core/src ./src
 COPY packages/api/src ./src
 COPY packages/api/alembic ./alembic
 COPY packages/api/alembic.ini .
 
-# Bundle agents, workflows, and knowledge templates
+# Bundle agents, workflows, knowledge, scaffold
 COPY agents/ ./agents/
 COPY workflows/ ./workflows/
 COPY knowledge/ ./knowledge/
+COPY scaffold/ ./scaffold/
+
+ENV JAVA_HOME=/usr/lib/jvm/msopenjdk-21-amd64 \
+    HOME=/home/appuser \
+    MAVEN_USER_HOME=/home/appuser/.m2 \
+    GRADLE_USER_HOME=/home/appuser/.gradle \
+    PYTHONPATH=/app/src \
+    PATH="/usr/lib/jvm/msopenjdk-21-amd64/bin:${PATH}" \
+    npm_config_cache=/tmp/npm-cache
 
 # Fail during the image build if the tools used by agents and healthchecks are
-# missing from the final API runtime (not just from python-base).
+# missing from the final runtime.
 RUN set -eux; \
-    command -v bash git jq node npm curl java javac mvn; \
+    command -v bash git jq node npm curl java javac mvn nginx; \
     bash --version; \
     git --version; \
     jq --version; \
@@ -104,56 +152,39 @@ RUN set -eux; \
     java --version; \
     javac --version; \
     mvn --version; \
-    test -x /ms-playwright/chromium-*/chrome-linux/chrome
+    test -x /ms-playwright/chromium-*/chrome-linux/chrome \
+        || test -x /ms-playwright/chromium-*/chrome-linux64/chrome
 
-RUN mkdir -p /home/appuser/.m2 /home/appuser/.gradle \
-    && chown -R appuser:appuser /app /ms-playwright /home/appuser
-
-ENV JAVA_HOME=/usr/lib/jvm/msopenjdk-21-amd64 \
-    HOME=/home/appuser \
-    MAVEN_USER_HOME=/home/appuser/.m2 \
-    GRADLE_USER_HOME=/home/appuser/.gradle \
-    PYTHONPATH=/app/src \
-    PATH="/usr/lib/jvm/msopenjdk-21-amd64/bin:${PATH}"
-
-EXPOSE 8000
-USER appuser
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn api.main:app --host 0.0.0.0 --port 8000"]
-
-# ── Stage 4: Web production build ───────────────────────────────────────────
-FROM node:20-slim AS web-build
-WORKDIR /app
-COPY packages/web/package*.json ./
-RUN npm ci
-COPY packages/web/ ./
-ARG VITE_BASE_PATH=./
-ARG VITE_API_BASE_PATH=
-ENV VITE_BASE_PATH=$VITE_BASE_PATH
-ENV VITE_API_BASE_PATH=$VITE_API_BASE_PATH
-RUN npm run build
-
-# ── Stage 5: Web production server ───────────────────────────────────────────
-FROM nginx:1.25-alpine AS web
-# wget is provided by the BusyBox base image and is used by the compose
-# healthcheck. Avoid apk here so the build-push production image stays offline-safe.
-COPY --from=web-build /app/dist /usr/share/nginx/html
-COPY packages/web/nginx.conf /etc/nginx/conf.d/default.conf
+# Configure nginx for non-root execution
 RUN sed -i \
         -e 's|^user .*;|# user directive is unnecessary for non-root nginx|' \
         -e 's|^pid .*;|pid /tmp/nginx.pid;|' \
         /etc/nginx/nginx.conf \
-    && mkdir -p /tmp/nginx /var/cache/nginx \
-    && chown -R 101:101 /tmp/nginx /var/cache/nginx /usr/share/nginx/html
-USER 101:101
-ENTRYPOINT []
-EXPOSE 8080
-CMD ["nginx", "-g", "daemon off;"]
+    && rm -f /etc/nginx/sites-enabled/default \
+    && mkdir -p /tmp/nginx /var/cache/nginx /var/lib/nginx/body /var/log/nginx \
+    && chown -R appuser:appuser /tmp/nginx /var/cache/nginx /var/lib/nginx /var/log/nginx /usr/share/nginx/html
 
-# ── Stage 6: Web dev server (local dev only) ──────────────────────────────
-FROM node:20-slim AS web-dev
+# Copy nginx config and entrypoint script
+COPY nginx-combined.conf /etc/nginx/conf.d/default.conf
+COPY docker-entrypoint.sh /docker-entrypoint.sh
+# Strip Windows CRLF line endings so the script runs correctly on Linux
+RUN sed -i 's/\r$//' /docker-entrypoint.sh \
+    && chmod +x /docker-entrypoint.sh
+
+RUN mkdir -p /home/appuser/.m2 /home/appuser/.gradle /app/projects /tmp/npm-cache \
+    && chown -R appuser:appuser /app /ms-playwright /home/appuser /tmp/npm-cache
+
+EXPOSE 8000
+USER appuser
+CMD ["/docker-entrypoint.sh"]
+
+# ── Stage 5: Web dev server (local dev only) ──────────────────────────────
+FROM node:22-slim AS web-dev
 WORKDIR /app
 COPY packages/web/package*.json ./
-RUN npm ci
+# package-lock.json has internal Nexus URLs unreachable outside corp network.
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+RUN rm -f package-lock.json && npm install --registry=$NPM_REGISTRY
 COPY packages/web/ ./
 EXPOSE 5173
 CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0"]
