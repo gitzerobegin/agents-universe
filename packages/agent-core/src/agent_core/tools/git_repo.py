@@ -743,6 +743,16 @@ class GitRepoTool(Tool):
                     "message": "Fetch and merge with sync_branch, rerun tests, then push normally.",
                     "branch": branch,
                 }
+            if "denied" in stderr.lower() or "403" in stderr.lower():
+                return {
+                    "error": (
+                        f"git push failed: {stderr} "
+                        "The Git token's account lacks push permission for this repository — "
+                        "check that the personal access token has write scope "
+                        "(classic PAT: 'repo'; fine-grained: Contents read-and-write) "
+                        "and that the account is a collaborator with write access."
+                    )
+                }
             return {"error": f"git push failed: {stderr}"}
         return {
             "status": "pushed", "branch": branch, "path": self._display(repo, context)

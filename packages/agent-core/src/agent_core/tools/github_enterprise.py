@@ -84,8 +84,17 @@ class GitHubEnterpriseTool(Tool):
             return await handler(params, api_url, headers, http)
         except httpx.HTTPStatusError as e:
             body = e.response.text[:500] if e.response else ""
-            _log.warning("github %s HTTP %d: %s", operation, e.response.status_code, body[:200])
-            return {"error": f"GitHub API returned {e.response.status_code}: {body}"}
+            status = e.response.status_code
+            _log.warning("github %s HTTP %d: %s", operation, status, body[:200])
+            hint = ""
+            if status == 403:
+                hint = (
+                    " The Git token's account lacks permission for this repository — "
+                    "check that the personal access token has write scope "
+                    "(classic PAT: 'repo'; fine-grained: Contents + Pull requests read-and-write) "
+                    "and that the account is a collaborator with write access."
+                )
+            return {"error": f"GitHub API returned {status}: {body}{hint}"}
         except Exception as e:
             _log.warning("github %s failed: %s", operation, e, exc_info=True)
             return {"error": f"GitHub operation failed: {e}"}
