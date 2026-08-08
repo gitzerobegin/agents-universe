@@ -55,7 +55,7 @@ PR review can accept any of the following anchors:
 If the user does not provide a specific PR anchor and instead says `review 仓库里的 PR` or `看哪些 PR 需要我 review`, enter `review-queue` mode:
 
 1. If the user asks for all open PRs in the current repository, or says `review 仓库里的 PR`, first fetch all open PRs from the current remote repository.
-2. If the user explicitly asks for PRs that need their review, first resolve the current login with GitHub Enterprise `GET /user`.
+2. If the user explicitly asks for PRs that need their review, first resolve the current login with `github(operation="get_user")`.
 3. If the user asks for the current user's open / opening PRs or PRs that need their review, first resolve the current login with `github(operation="get_user")`, then prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` using the resolved login.
 4. Only use the author queue when the user explicitly says PRs created/authored by the current user; then prefer `github(operation="list_prs", author="<login>", state="open", all_repos=true)`.
 5. If the reviewer wrapper is unavailable, fall back to GitHub search with `is:open is:pr review-requested:<login> archived:false` (substituting the resolved login). If the explicit author wrapper is unavailable, fall back to GitHub search with `is:open is:pr author:<login> archived:false`.
@@ -83,22 +83,13 @@ If multiple Jira keys are extracted, determine the primary key using the main ti
 
 When the input is not a single PR but a repo-level review:
 
-1. If the target is all open PRs in the current repository, directly read the open PRs from the current remote repository:
+1. If the target is all open PRs in the current repository, use `github(operation="list_prs", repository="<owner/repo>", state="open")`.
 
-```text
-GET /repos/{owner}/{repo}/pulls?state=open&per_page=100
-```
+2. If the target is PRs in the current repository that need the current user to review, resolve the current login with `github(operation="get_user")`.
 
-2. If the target is PRs in the current repository that need the current user to review, get the current GitHub Enterprise login first:
-
-```text
-GET /user
-```
-
-3. Then prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` so the queue result is already executable for later detail, approval, and merge commands.
-3.5. If that wrapper is unavailable, fall back to GitHub search with `is:open is:pr review-requested:<login> archived:false` (substituting the resolved login).
-3.6. If search is also unavailable, fall back to reading open PRs in the current repository and filtering by `requested_reviewers` against the current login.
-3.7. If the target is the current user's open / opening PRs across repositories, treat it as the review-requested queue: resolve the current login via `github(operation="get_user")` first, then prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)`. Only use `--author <login>` when the user explicitly asks for PRs authored/created by the current user.
+3. Then use `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` so the queue result is already executable for later detail, approval, and merge commands.
+4. If the target is the current user's open / opening PRs across repositories, treat it as the review-requested queue: resolve the current login via `github(operation="get_user")` first, then use `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)`. Only filter by author when the user explicitly asks for PRs authored/created by the current user.
+5. Run the subsequent review steps only on the matched PRs.
 4. Run the subsequent review steps only on the matched PRs.
 
 ### Step 1: Inventory the PR Basics
@@ -115,13 +106,12 @@ Fetch at least:
 - changed files
 - commits
 
-Recommended endpoints:
+Use the `github` tool:
 
-```text
-GET /repos/{owner}/{repo}/pulls/{number}
-GET /repos/{owner}/{repo}/pulls/{number}/files?per_page=100
-GET /repos/{owner}/{repo}/pulls/{number}/commits?per_page=100
+```json
+github(operation="get_pr_detail", repository="<owner/repo>", number=<N>)
 ```
+This returns PR metadata, changed files, commits, and head SHA in a single call.
 
 ### Step 2: Check Whether `all checks have passed`
 
@@ -130,12 +120,12 @@ For the PR head SHA, inspect both categories of status:
 1. combined status
 2. check runs
 
-Recommended endpoints:
+Use the `github` tool:
 
-```text
-GET /repos/{owner}/{repo}/commits/{sha}/status
-GET /repos/{owner}/{repo}/commits/{sha}/check-runs?per_page=100
+```json
+github(operation="get_commit_checks", repository="<owner/repo>", sha="<HEAD-SHA>")
 ```
+This returns both the combined status and check runs in a single call.
 
 Decision rules:
 
@@ -285,4 +275,4 @@ If this is a review queue, it is recommended to wrap the results as:
 - `checks` all green only means automated validation passed; it does not mean the implementation satisfies Jira.
 - After extracting the Jira key from the commit / branch / PR title and then aligning the requirement, it is easier to discover that the implementation is off-target or only half-finished than by looking only at the PR diff.
 - For review tasks, the check status and requirement satisfaction must be reported separately; one cannot substitute for the other.
-- For repo-level review, the default target is all open PRs in the current repository. Only when the user explicitly says they want PRs that need their review should the flow switch to reviewer-filter mode, and that mode should prefer the local wrapper `fetch:git-prs --reviewer <login> --state open --all-repos true` before falling back to raw search.
+- For repo-level review, the default target is all open PRs in the current repository. Only when the user explicitly says they want PRs that need their review should the flow switch to reviewer-filter mode, and that mode should prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)`.

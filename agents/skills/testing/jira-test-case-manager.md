@@ -26,7 +26,7 @@ Convert the test design in the target issue comment into a Jira test card, autom
 1. If the target issue does not yet have a structured test-design comment, write that comment to the target issue first. Only enter the test-card flow after the comment has been written and verified by readback.
 2. Read the target issue comments and prefer the latest test-design comment that is both recent and structurally complete.
 3. Immediately read the target issue comments back after the comment is written. Confirm the latest comment's body, comment id, and structure, then treat that comment as the sole input source for the downstream test-card flow.
-4. Generate the test-card title. The default recommended format is `[AI test][UI][<TARGET-KEY>] <summary>`. For pure API scenarios, use `[AI test][API][<TARGET-KEY>] <summary>` and pass `--test-kind api` to `jira:create-test`.
+4. Generate the test-card title. The default recommended format is `[AI test][UI][<TARGET-KEY>] <summary>`. For pure API scenarios, use `[AI test][API][<TARGET-KEY>] <summary>` and pass `test_kind="api"` to `jira(operation="create_test_issue", ...)`.
 5. Create the Jira test card:
   - Default issue type comes from `JIRA_TEST_ISSUE_TYPE` in `environment/environment` knowledge.
   - The description must contain a stable, concise execution contract: target issue and link, business test scope, reusable actions and expected outcome, data dependencies, and pointers to the generated test assets. Keep the detailed UI/API/DB parameters, scripts, assertions, and evidence in the structured test design and generated artifacts; include a specific technical detail in Jira only when needed to reproduce or explain a defect.
@@ -34,7 +34,7 @@ Convert the test design in the target issue comment into a Jira test card, autom
   - If any step uses the self-adapt DB access service, prefix that source line with `[SELF-ADAPT-DB]` so the framework renders it in red in Jira.
 6. Link the test card to the target issue via `JIRA_TEST_LINK_TYPE` in `environment/environment` knowledge.
 7. When needed, write minimal technical anchors or artifact pointers back into the test-card description or comment. Keep the complete execution result in the structured test design, execution artifact, or generated assets; do not default to copying it into Jira prose.
-8. If the run produces real system UI screenshots or other key visual evidence from an actual product page/dialog, upload those screenshots to the corresponding test card and explain in the comment which case or scenario each screenshot belongs to. Always use `jira:attach` for uploads, and upload files one by one rather than batching multiple attachments into a single Jira request.
+8. If the run produces real system UI screenshots or other key visual evidence from an actual product page/dialog, upload those screenshots to the corresponding test card and explain in the comment which case or scenario each screenshot belongs to. Always use `jira(operation="add_attachment", ...)` for uploads, and upload files one by one rather than batching multiple attachments into a single Jira request.
 8.1 Every executed UI case must include at least one real-system-UI screenshot and one recording attachment. API-only and file-only cases must not fabricate screenshots just to satisfy a visual evidence checklist.
 8.2 If the case uploads a file, upload the exact original input file used by the test to the Jira test card as evidence.
 8.3 If the case calls a JSON API, save the exact JSON request body as a `.json` file and upload it as evidence. Do not include secrets in the saved request evidence.
@@ -60,7 +60,7 @@ Convert the test design in the target issue comment into a Jira test card, autom
 
 - Do not bypass the comment and reconstruct test scope directly from the Jira description.
 - If the comment does not yet contain structured and readable test design, add the comment first and then create the test card.
-- In Windows / PowerShell environments, do not pass multi-line Markdown or long Chinese-rich bodies directly as long CLI arguments to commands such as `jira:comment` or `jira:create-test`. Prefer writing the body to a UTF-8 file and then submitting it through a connector, REST call, or file-backed read.
+- In Windows / PowerShell environments, do not pass multi-line Markdown or long Chinese-rich bodies directly as long CLI arguments. Use the `jira` tool with the `description` or `comment_body` parameter directly.
 - For long bodies such as Jira comments and test-card descriptions, always read them back immediately after submission. If the result is garbled, truncated, or only the first line was written, stop the downstream flow and fix the body first.
 - For the same target issue, the test card must explicitly reference the target issue key and the source comment so the linkage is not lost later.
 - Scenario descriptions in the test-design comment, test-card description, execution-result comment, and Bug must all include the target-issue link.

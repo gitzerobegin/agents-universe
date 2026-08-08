@@ -62,7 +62,7 @@ If the user provides full Kong URLs instead of relative paths, the agent should 
 
 1. Normalize them into project base + relative path.
 2. Write the normalized variants into `kong-map.md`.
-3. Reuse those normalized entries through `fetch:kong`.
+3. Reuse those normalized entries through the `kong` tool: `kong(operation="request", path="...", method="GET", env="dev")`.
 
 Do not ask the user to manually convert the URLs into `kong-map` format first.
 
@@ -93,10 +93,10 @@ Use this source marker in bodies that will be sent through the framework CLI:
 
 Framework behavior:
 
-- `jira:create-test`
-- `jira:update-description`
-- `jira:comment`
-- `jira:complete-test`
+- `jira(operation="create_test_issue", ...)`
+- `jira(operation="update_description", ...)`
+- `jira(operation="add_comment", ...)`
+- `jira(operation="create_test_cycle", ...)`
 
 All convert lines prefixed with `[SELF-ADAPT-DB]` or `[DB-SERVICE]` into Jira red text automatically.
 

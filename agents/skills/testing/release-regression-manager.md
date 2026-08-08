@@ -23,7 +23,7 @@ Based on a Jira release link, produce one release-level summary test card and on
 
 ## Execution Steps
 
-1. First call `fetch:jira-release` to read the release metadata and the issue list within the release; preserve the release link, version id, JQL, and total issue count.
+1. First call `jira(operation="get_release_scope", version_id="<versionId>")` to read the release metadata and the issue list within the release; preserve the release link, version id, JQL, and total issue count.
 2. Quickly classify each issue in the release as directly designable, requiring more Git/code confirmation, or currently untestable.
 3. Create a release-level summary test card. Suggested title: `[AI test][Release <PROJECT>-<VERSION-ID>] <release name> regression summary`.
 4. Create the corresponding test cycle. Suggested name: `[AI test][Cycle Release <PROJECT>-<VERSION-ID>] <release name> SIT`.
