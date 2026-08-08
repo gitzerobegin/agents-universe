@@ -464,8 +464,9 @@ async def _handle_message(
                 {"uid": user_id},
             )
             _service_to_setting = {
-                "git":   "GIT_BASE_URL",
-                "jira":  "ATLASSIAN_BASE_URL",
+                "git":         "GIT_BASE_URL",
+                "jira":        "ATLASSIAN_BASE_URL",
+                "confluence":  "CONFLUENCE_BASE_URL",
             }
             for _row in _bu_result:
                 _setting_key = _service_to_setting.get(_row[0])

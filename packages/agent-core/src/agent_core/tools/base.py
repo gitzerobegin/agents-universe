@@ -125,15 +125,15 @@ class ToolContext:
         """Read a config value — prefers injected settings over os.environ.
 
         Credential keys (containing TOKEN, SECRET, PASSWORD, COOKIE, KEY,
-        CREDENTIAL, or AUTH) are never read from os.environ; they must be
-        stored in user_tokens and retrieved via get_token().
+        CREDENTIAL, or AUTH) are never returned, even from injected settings;
+        they must be stored in user_tokens and retrieved via get_token().
         """
-        from_settings = self.integration_settings.get(key)
-        if from_settings:
-            return from_settings
         upper = key.upper()
         if any(segment in upper for segment in self._CREDENTIAL_KEYS):
             return default
+        from_settings = self.integration_settings.get(key)
+        if from_settings:
+            return from_settings
         import os
         return os.environ.get(key, default)
 
