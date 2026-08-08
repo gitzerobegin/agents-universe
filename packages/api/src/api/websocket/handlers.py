@@ -252,12 +252,13 @@ async def _handle_message(
             tier_models: dict[str, dict] = {}
             azure_configs_missing_endpoint: set[str] = set()
 
-            def _build_cred(provider: str, plain: str, base_url: str | None = None, model_id: str | None = None) -> dict:
+            def _build_cred(provider: str, plain: str, base_url: str | None = None, model_id: str | None = None, url_mode: str = "base_url") -> dict:
                 cred: dict = {"api_key": plain, "ssl_verify": _ssl_verify}
                 if provider == "azure_openai":
                     cred["endpoint"] = (base_url or "").strip()
                 elif base_url:
                     cred["base_url"] = base_url.strip()
+                    cred["url_mode"] = url_mode
                 if model_id:
                     cred["model"] = model_id
                 return cred
@@ -275,7 +276,7 @@ async def _handle_message(
                         if mc.provider == "azure_openai" and not (mc.base_url or "").strip():
                             azure_configs_missing_endpoint.add(mc.config_id)
                             continue
-                        credentials[mc.config_id] = _build_cred(mc.provider, plain, base_url=mc.base_url, model_id=mc.model_id)
+                        credentials[mc.config_id] = _build_cred(mc.provider, plain, base_url=mc.base_url, model_id=mc.model_id, url_mode=mc.url_mode)
                         tier_models[mc.config_id] = {"provider": mc.provider, "model": mc.model_id}
                     except Exception:
                         _log.warning("Failed to decrypt model config %s for user %s", mc.config_id, user_id, exc_info=True)
@@ -451,6 +452,26 @@ async def _handle_message(
                 "HTTPS_PROXY":          _s.https_proxy,
                 "NO_PROXY":             ",".join(filter(None, [_s.no_proxy, _s.app_no_proxy])),
             }
+
+            # Override system integration settings with per-user base_urls
+            # stored on user_tokens (Settings -> Integrations).
+            from sqlalchemy import text as _sa_text
+            _bu_result = await db.execute(
+                _sa_text(
+                    "SELECT service_key, base_url FROM user_tokens "
+                    "WHERE user_id = :uid AND base_url IS NOT NULL"
+                ),
+                {"uid": user_id},
+            )
+            _service_to_setting = {
+                "git":         "GIT_BASE_URL",
+                "jira":        "ATLASSIAN_BASE_URL",
+                "confluence":  "CONFLUENCE_BASE_URL",
+            }
+            for _row in _bu_result:
+                _setting_key = _service_to_setting.get(_row[0])
+                if _setting_key and _row[1]:
+                    tool_context.integration_settings[_setting_key] = _row[1]
 
             # Load project knowledge (after agent is known — agent frontmatter may filter)
             project_context = await load_project_context(

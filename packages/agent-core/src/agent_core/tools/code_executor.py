@@ -22,6 +22,9 @@ class CodeExecutorTool(Tool):
     description = (
         "Execute Python or Bash code in a sandboxed subprocess. "
         "30 second timeout. No network access. "
+        "The working directory is the project root, so code can read and write "
+        "project files via relative paths. The project root is also available "
+        "as the PROJECT_DIR environment variable. "
         "For image output, write PNG files to the path in OUTPUT_DIR env var "
         "(e.g., $OUTPUT_DIR/output_0.png, $OUTPUT_DIR/output_1.png)."
     )
@@ -67,17 +70,21 @@ class CodeExecutorTool(Tool):
                 Path(code_file).write_text(code, encoding="utf-8")
                 cmd = ["bash", code_file]
 
+            # Run with the project root as cwd so code can access project files.
+            # The temp dir is still used for the script file and image outputs.
+            project_cwd = context.project_fs_path
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    cwd=tmpdir,
+                    cwd=project_cwd,
                     env={
                         **os.environ,
                         "HOME": tmpdir,
                         "TMPDIR": tmpdir,
                         "OUTPUT_DIR": output_dir,
+                        "PROJECT_DIR": project_cwd,
                     },
                 )
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_TIMEOUT)

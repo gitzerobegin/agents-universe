@@ -14,6 +14,7 @@ push-image.sh
 build-push.ps1
 build-push.local.ps1
 build-deploy.local.ps1
+deploy-local.ps1
 
 # Logs
 *.log

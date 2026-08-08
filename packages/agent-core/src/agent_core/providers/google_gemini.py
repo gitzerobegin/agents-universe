@@ -31,10 +31,11 @@ class GoogleGeminiProvider(LLMProvider):
     keys in one process, we re-configure before each call via _ensure_configured().
     """
 
-    def __init__(self, api_key: str, model: str = "gemini-1.5-flash", base_url: str | None = None) -> None:
+    def __init__(self, api_key: str, model: str = "gemini-1.5-flash", base_url: str | None = None, url_mode: str = "base_url") -> None:
         self._api_key = api_key
         self._model_name = model
         self._base_url = base_url
+        self._url_mode = url_mode
 
     def _ensure_configured(self) -> None:
         """Re-apply this instance's API key (and optional endpoint) before making a call."""

@@ -27,10 +27,10 @@ def get_provider(provider_key: str, credentials: dict[str, Any]) -> LLMProvider:
     """Instantiate a provider from its key and credential dict.
 
     Credential keys per provider:
-      anthropic:     api_key, model
-      openai:        api_key, model
+      anthropic:     api_key, model, base_url (opt), url_mode (opt: base_url|full_url)
+      openai:        api_key, model, base_url (opt), url_mode (opt: base_url|full_url)
       azure_openai:  api_key, endpoint, deployment, api_version (opt), model (opt)
-      google_gemini: api_key, model
+      google_gemini: api_key, model, base_url (opt), url_mode (opt: base_url|full_url)
     """
     loader = _PROVIDER_LOADERS.get(provider_key)
     if loader is None:

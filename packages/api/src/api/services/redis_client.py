@@ -79,6 +79,30 @@ async def validate_and_consume_state(redis: Redis, state: str) -> bool:
     return bool(result)
 
 
+# ── OAuth session cache (duplicate-callback resilience) ────────────────────────
+
+async def save_oauth_session(redis: Redis, state: str, session_id: str, ttl: int = 120) -> None:
+    """Cache the session_id that resulted from an OAuth callback.
+
+    Mobile browsers (Chrome on Android, Safari on iOS) often prefetch the
+    callback URL, consuming the OAuth state.  When the *real* navigation
+    arrives the state is gone, but the session was already created by the
+    prefetch request.  This cache lets the duplicate callback recover the
+    session_id and re-set the cookie instead of bouncing the user back to
+    the login page.
+    """
+    await redis.setex(f"oauth_session:{state}", ttl, session_id)
+
+
+async def get_oauth_session(redis: Redis, state: str) -> str | None:
+    """Return the cached session_id for a state, if still valid."""
+    return await redis.get(f"oauth_session:{state}")
+
+
+async def delete_oauth_session(redis: Redis, state: str) -> None:
+    await redis.delete(f"oauth_session:{state}")
+
+
 # ── Active users ──────────────────────────────────────────────────────────────
 
 async def track_active_user(redis: Redis, user_id: str, window: int) -> None:

@@ -34,7 +34,7 @@ def _normalize_base_url(value: str | None) -> str | None:
 
 class TokenUpsert(BaseModel):
     display_name: str | None = None
-    # None ⇒ keep the existing key and update metadata only.
+    # None => keep the existing key and update metadata only.
     # ("__keep__" is still accepted as a deprecated alias for older clients.)
     value: str | None = None
     base_url: str | None = None   # custom endpoint override, e.g. internal proxy
@@ -84,7 +84,7 @@ async def upsert_token(
     )
     token = result.scalar_one_or_none()
 
-    # value=None (or legacy "__keep__") ⇒ update metadata only, don't re-encrypt the key
+    # value=None (or legacy "__keep__") => update metadata only, don't re-encrypt the key
     keep_existing_key = body.value in (None, "__keep__")
     if keep_existing_key:
         if token is None:
@@ -253,7 +253,7 @@ async def test_token(
             import httpx
             from api.config import get_settings as _cfg
             cfg = _cfg()
-            git = GitClient(token=plain)
+            git = GitClient(token=plain, base_url=token.base_url or "")
             async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.git_ssl_verify) as http:
                 resp = await http.get(f"{git.api_url}/user", headers=git._headers)
             if resp.status_code == 200:
@@ -266,8 +266,9 @@ async def test_token(
             import httpx
             from api.config import get_settings as _cfg
             cfg = _cfg()
-            if not cfg.atlassian_base_url:
-                return {"ok": False, "provider": provider, "error": "ATLASSIAN_BASE_URL not configured in .env"}
+            effective_base = token.base_url or cfg.atlassian_base_url
+            if not effective_base:
+                return {"ok": False, "provider": provider, "error": "No base URL configured - set one in integration settings or system config"}
             email = ""
             if cfg.atlassian_auth_type != "bearer":
                 email_result = await db.execute(
@@ -278,9 +279,9 @@ async def test_token(
                 )
                 email_token = email_result.scalar_one_or_none()
                 if not email_token:
-                    return {"ok": False, "provider": provider, "error": "Jira Email not configured — save it first"}
+                    return {"ok": False, "provider": provider, "error": "Jira Email not configured - save it first"}
                 email = decrypt(email_token.encrypted_value, current_user.user_id)
-            jira = JiraClient(api_token=plain, email=email)
+            jira = JiraClient(api_token=plain, email=email, base_url=token.base_url or "")
             async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.atlassian_ssl_verify) as http:
                 resp = await http.get(f"{jira.base_url}/rest/api/2/myself", headers=jira._headers)
             if resp.status_code == 200:
@@ -292,8 +293,9 @@ async def test_token(
             import httpx
             from api.config import get_settings as _cfg
             cfg = _cfg()
-            if not cfg.atlassian_base_url:
-                return {"ok": False, "provider": provider, "error": "ATLASSIAN_BASE_URL not configured in .env"}
+            effective_base = token.base_url or cfg.atlassian_base_url
+            if not effective_base:
+                return {"ok": False, "provider": provider, "error": "No base URL configured - set one in integration settings or system config"}
             email = ""
             if cfg.atlassian_auth_type != "bearer":
                 email_result = await db.execute(
@@ -304,9 +306,9 @@ async def test_token(
                 )
                 email_token = email_result.scalar_one_or_none()
                 if not email_token:
-                    return {"ok": False, "provider": provider, "error": "Jira Email not configured — save it first"}
+                    return {"ok": False, "provider": provider, "error": "Jira Email not configured - save it first"}
                 email = decrypt(email_token.encrypted_value, current_user.user_id)
-            conf = ConfluenceClient(api_token=plain, email=email)
+            conf = ConfluenceClient(api_token=plain, email=email, base_url=token.base_url or "")
             async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.atlassian_ssl_verify) as http:
                 resp = await http.get(f"{conf._rest_base}/user/current", headers=conf._headers)
             if resp.status_code == 200:
@@ -314,7 +316,7 @@ async def test_token(
             return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
 
         else:
-            # jira:email, kong:*, and other plain values — no live test
+            # jira:email, kong:*, and other plain values - no live test
             return {"ok": True, "provider": provider, "note": "saved"}
 
     except Exception as exc:

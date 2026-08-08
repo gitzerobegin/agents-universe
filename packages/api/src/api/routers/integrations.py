@@ -1,8 +1,9 @@
-"""Integration endpoints — proxy access to Jira, Confluence, Git, Kong.
+"""Integration endpoints - proxy access to Jira, Confluence, Git, Kong.
 
 These endpoints allow the agent tools and frontend to call external services.
 Tokens are read from the user's encrypted records in user_tokens table.
-Base URLs come from system config (env vars).
+Base URLs come from user config (UserToken.base_url) or fall back to system
+config (env vars).
 """
 from __future__ import annotations
 
@@ -29,14 +30,42 @@ def _external_error(service: str, e: Exception) -> HTTPException:
     """Log the real exception server-side; return a generic 502 to the client.
 
     Raw exception strings from external services may contain internal URLs,
-    hostnames, or auth hints — never send them to the client.
+    hostnames, or auth hints - never send them to the client.
     """
     _log.error("External service call failed (%s)", service, exc_info=e)
     return HTTPException(status_code=502, detail=f"External service unavailable: {service}")
 
 
+# ── System defaults ───────────────────────────────────────────────────────
+
+@router.get("/defaults")
+async def get_integration_defaults(
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """Return system-configured base URLs so the frontend can show them as
+    default / placeholder values when users add integrations."""
+    settings = get_settings()
+    defaults: dict[str, str] = {}
+    if settings.git_base_url:
+        defaults["git"] = settings.git_base_url
+    if settings.atlassian_base_url:
+        defaults["jira"] = settings.atlassian_base_url
+        defaults["confluence"] = settings.atlassian_base_url
+    return defaults
+
+
+# ── Token + base_url helpers ──────────────────────────────────────────────
+
 async def _get_user_token(db: AsyncSession, user_id: str, service_key: str) -> str:
     """Decrypt and return a user's token for a given service key."""
+    token, _ = await _get_user_token_and_base_url(db, user_id, service_key)
+    return token
+
+
+async def _get_user_token_and_base_url(
+    db: AsyncSession, user_id: str, service_key: str,
+) -> tuple[str, str | None]:
+    """Decrypt and return a user's token **and** custom base_url for a service."""
     result = await db.execute(
         select(UserToken).where(
             UserToken.user_id == user_id,
@@ -46,7 +75,7 @@ async def _get_user_token(db: AsyncSession, user_id: str, service_key: str) -> s
     row = result.scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=400, detail=f"Token not configured: {service_key}")
-    return decrypt(row.encrypted_value, user_id)
+    return decrypt(row.encrypted_value, user_id), row.base_url
 
 
 # ── Jira ─────────────────────────────────────────────────────────────────
@@ -55,9 +84,9 @@ class JiraCommentBody(BaseModel):
     body: str
 
 
-def _jira_client(email: str, token: str):
+def _jira_client(email: str, token: str, base_url: str | None = None):
     from api.services.jira_client import JiraClient
-    return JiraClient(email=email, api_token=token)
+    return JiraClient(email=email, api_token=token, base_url=base_url or "")
 
 
 @router.get("/jira/issue/{issue_key}")
@@ -66,10 +95,10 @@ async def get_jira_issue(
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
-    token = await _get_user_token(db, current_user.user_id, "jira")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
     email = await _get_user_token(db, current_user.user_id, "jira:email")
     try:
-        client = _jira_client(email, token)
+        client = _jira_client(email, token, base_url)
         return await client.get_issue(issue_key)
     except HTTPException:
         raise
@@ -83,10 +112,10 @@ async def get_jira_comments(
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
-    token = await _get_user_token(db, current_user.user_id, "jira")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
     email = await _get_user_token(db, current_user.user_id, "jira:email")
     try:
-        client = _jira_client(email, token)
+        client = _jira_client(email, token, base_url)
         return await client.get_issue_comments(issue_key)
     except HTTPException:
         raise
@@ -100,10 +129,10 @@ async def get_jira_transitions(
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
-    token = await _get_user_token(db, current_user.user_id, "jira")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
     email = await _get_user_token(db, current_user.user_id, "jira:email")
     try:
-        client = _jira_client(email, token)
+        client = _jira_client(email, token, base_url)
         return await client.get_issue_transitions(issue_key)
     except HTTPException:
         raise
@@ -118,10 +147,10 @@ async def add_jira_comment(
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
-    token = await _get_user_token(db, current_user.user_id, "jira")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
     email = await _get_user_token(db, current_user.user_id, "jira:email")
     try:
-        client = _jira_client(email, token)
+        client = _jira_client(email, token, base_url)
         return await client.add_comment(issue_key, body.body)
     except HTTPException:
         raise
@@ -135,10 +164,10 @@ async def search_jira(
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
-    token = await _get_user_token(db, current_user.user_id, "jira")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
     email = await _get_user_token(db, current_user.user_id, "jira:email")
     try:
-        client = _jira_client(email, token)
+        client = _jira_client(email, token, base_url)
         return await client.search_issues(jql)
     except HTTPException:
         raise
@@ -155,10 +184,10 @@ async def get_confluence_page(
     current_user: UserInfo = Depends(get_current_user),
 ):
     from api.services.confluence_client import ConfluenceClient
-    token = await _get_user_token(db, current_user.user_id, "confluence")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "confluence")
     email = await _get_user_token(db, current_user.user_id, "jira:email")
     try:
-        client = ConfluenceClient(email=email, api_token=token)
+        client = ConfluenceClient(email=email, api_token=token, base_url=base_url or "")
         page = await client.get_page(page_id)
         body_html = page.get("body", {}).get("storage", {}).get("value", "")
         return {
@@ -182,10 +211,10 @@ async def get_confluence_tree(
     current_user: UserInfo = Depends(get_current_user),
 ):
     from api.services.confluence_client import ConfluenceClient
-    token = await _get_user_token(db, current_user.user_id, "confluence")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "confluence")
     email = await _get_user_token(db, current_user.user_id, "jira:email")
     try:
-        client = ConfluenceClient(email=email, api_token=token)
+        client = ConfluenceClient(email=email, api_token=token, base_url=base_url or "")
         return await client.get_page_tree(root_page_id, max_pages=max_pages)
     except HTTPException:
         raise
@@ -201,9 +230,9 @@ async def get_git_user(
     current_user: UserInfo = Depends(get_current_user),
 ):
     from api.services.git_client import GitClient
-    token = await _get_user_token(db, current_user.user_id, "git")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "git")
     try:
-        client = GitClient(token=token)
+        client = GitClient(token=token, base_url=base_url or "")
         return await client.get_user()
     except HTTPException:
         raise
@@ -222,9 +251,9 @@ async def list_git_prs(
     current_user: UserInfo = Depends(get_current_user),
 ):
     from api.services.git_client import GitClient
-    token = await _get_user_token(db, current_user.user_id, "git")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "git")
     try:
-        client = GitClient(token=token)
+        client = GitClient(token=token, base_url=base_url or "")
         return await client.list_prs(owner, repo, state=state, author=author, reviewer=reviewer)
     except HTTPException:
         raise
@@ -241,9 +270,9 @@ async def get_git_pr(
     current_user: UserInfo = Depends(get_current_user),
 ):
     from api.services.git_client import GitClient
-    token = await _get_user_token(db, current_user.user_id, "git")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "git")
     try:
-        client = GitClient(token=token)
+        client = GitClient(token=token, base_url=base_url or "")
         pr = await client.get_pr(owner, repo, number)
         files = await client.get_pr_files(owner, repo, number)
         commits = await client.get_pr_commits(owner, repo, number)
@@ -263,9 +292,9 @@ async def get_commit_checks(
     current_user: UserInfo = Depends(get_current_user),
 ):
     from api.services.git_client import GitClient
-    token = await _get_user_token(db, current_user.user_id, "git")
+    token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "git")
     try:
-        client = GitClient(token=token)
+        client = GitClient(token=token, base_url=base_url or "")
         status = await client.get_commit_status(owner, repo, sha)
         check_runs = await client.get_check_runs(owner, repo, sha)
         return {"combined_status": status, "check_runs": check_runs}
@@ -328,5 +357,3 @@ async def kong_request(
         return {"status": e.response.status_code, "body": e.response.text}
     except Exception as e:
         raise _external_error("kong", e)
-
-

@@ -123,7 +123,7 @@ class ConfluenceTool(Tool):
                 detail = msg.split(" (", 1)[1].rstrip(")") if " (" in msg else ""
                 raise ToolAuthError("confluence", detail) from orig
         email = await get_token_optional(context, "jira:email") or ""
-        base_url = context.cfg("ATLASSIAN_BASE_URL")
+        base_url = context.cfg("CONFLUENCE_BASE_URL") or context.cfg("ATLASSIAN_BASE_URL")
         if not base_url:
             raise ToolAuthError("confluence", "ATLASSIAN_BASE_URL is not configured — set it in .env")
         conf_path = context.cfg("CONFLUENCE_BASE_PATH")

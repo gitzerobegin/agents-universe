@@ -7,6 +7,7 @@ interface ModelConfigResponse {
   model_id: string
   key_hint: string | null
   base_url: string | null
+  url_mode: 'base_url' | 'full_url'
   is_system: boolean
 }
 
@@ -15,12 +16,14 @@ export interface ModelConfigCreatePayload {
   model_id: string
   api_key?: string
   base_url?: string
+  url_mode?: string
 }
 
 export interface ModelConfigUpdatePayload {
   model_id?: string
   api_key?: string
   base_url?: string
+  url_mode?: string
 }
 
 export const modelConfigsApi = {
@@ -51,7 +54,7 @@ export const modelConfigsApi = {
     return await apiFetch(`/api/model-configs/${configId}/test`, { method: 'POST' })
   },
 
-  testConnection: async (payload: { provider: string; model_id: string; api_key: string; base_url?: string }): Promise<{ ok: boolean; error?: string }> => {
+  testConnection: async (payload: { provider: string; model_id: string; api_key: string; base_url?: string; url_mode?: string }): Promise<{ ok: boolean; error?: string }> => {
     return await apiFetch('/api/model-configs/test-connection', {
       method: 'POST',
       body: JSON.stringify(payload),

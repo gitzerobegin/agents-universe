@@ -73,8 +73,12 @@
                 <input
                   v-model="editForms[cfg.config_id].base_url"
                   class="input token-url-input"
-                  :placeholder="'Base URL（可选）'"
+                  :placeholder="editForms[cfg.config_id].url_mode === 'full_url' ? '完整 API 地址' : 'Base URL（可选）'"
                 />
+                <select v-model="editForms[cfg.config_id].url_mode" class="input token-url-mode-select">
+                  <option value="base_url">Base URL</option>
+                  <option value="full_url">完整地址</option>
+                </select>
               </div>
               <div class="token-row-actions">
                 <button class="btn-sm" @click="saveConfig(cfg.config_id)" :disabled="saving === cfg.config_id">
@@ -110,7 +114,13 @@
               </select>
               <input v-model="newModelId" class="input" placeholder="模型 ID（如 gpt-4o）" />
               <input v-model="newApiKey" class="input" type="password" placeholder="API Key" />
-              <input v-model="newBaseUrl" class="input" placeholder="Base URL（可选）" />
+              <div class="token-url-row">
+                <input v-model="newBaseUrl" class="input token-url-input" :placeholder="newUrlMode === 'full_url' ? '完整 API 地址' : 'Base URL（可选）'" />
+                <select v-model="newUrlMode" class="input token-url-mode-select">
+                  <option value="base_url">Base URL</option>
+                  <option value="full_url">完整地址</option>
+                </select>
+              </div>
               <div class="token-row-actions">
                 <button class="btn-sm" @click="addConfig" :disabled="!newProvider || !newModelId || saving === '__new__'">
                   {{ saving === '__new__' ? '添加中…' : '添加' }}
@@ -132,8 +142,9 @@
 
         <!-- Integrations -->
         <div v-else-if="activeTab === 'integrations'" class="token-section">
+          <!-- User-configured integration rows -->
           <div
-            v-for="svc in integrationServices"
+            v-for="svc in configuredIntegrations"
             :key="svc.key"
             class="token-service-row"
           >
@@ -147,6 +158,12 @@
             </div>
 
             <div class="token-edit-block">
+              <input
+                v-model="formValues[svc.key + ':base_url']"
+                class="input"
+                type="text"
+                :placeholder="integrationDefaults[svc.key] ? `系统默认: ${integrationDefaults[svc.key]}` : 'Base URL'"
+              />
               <input
                 v-model="formValues[svc.key]"
                 class="input"
@@ -169,11 +186,73 @@
                 <button class="btn-sm secondary" @click="testService(svc.key)" :disabled="testing === svc.key">
                   {{ testing === svc.key ? '测试中…' : '测试' }}
                 </button>
+                <button class="btn-sm danger" @click="deleteIntegration(svc.key)" :disabled="saving === svc.key">
+                  删除
+                </button>
                 <span v-if="messages[svc.key]" class="token-inline-msg" :class="messages[svc.key].ok ? 'success' : 'error'">
                   {{ messages[svc.key].ok ? '✓' : '✗' }} {{ messages[svc.key].text }}
                 </span>
               </div>
             </div>
+          </div>
+
+          <!-- Empty state -->
+          <div v-if="!configuredIntegrations.length" class="token-empty-state">
+            未配置任何外部集成，点击下方按钮添加
+          </div>
+
+          <!-- Add integration section -->
+          <div class="token-add-section">
+            <div v-if="showAddIntegrationForm" class="token-add-form">
+              <select v-model="newIntegrationKey" class="input">
+                <option value="" disabled>选择集成类型</option>
+                <option
+                  v-for="svc in availableToAdd"
+                  :key="svc.key"
+                  :value="svc.key"
+                >{{ svc.label }}</option>
+              </select>
+              <input
+                v-if="newIntegrationKey"
+                v-model="formValues[newIntegrationKey + ':base_url']"
+                class="input"
+                type="text"
+                :placeholder="integrationDefaults[newIntegrationKey] ? `系统默认: ${integrationDefaults[newIntegrationKey]}` : 'Base URL'"
+              />
+              <input
+                v-if="newIntegrationKey"
+                v-model="formValues[newIntegrationKey]"
+                class="input"
+                type="password"
+                :placeholder="newIntegrationService?.placeholder || 'Token'"
+              />
+              <template v-if="newIntegrationKey && newIntegrationService?.extraFields">
+                <div v-for="field in newIntegrationService.extraFields" :key="field.key" class="token-url-row">
+                  <input
+                    v-model="formValues[field.key]"
+                    class="input token-url-input"
+                    :type="field.sensitive === false ? 'text' : 'password'"
+                    :placeholder="field.placeholder"
+                  />
+                  <span class="token-url-hint">{{ field.label }}</span>
+                </div>
+              </template>
+              <div class="token-row-actions">
+                <button class="btn-sm" @click="addIntegration" :disabled="!newIntegrationKey || !formValues[newIntegrationKey] || saving === '__new_integration__'">
+                  {{ saving === '__new_integration__' ? '添加中…' : '添加' }}
+                </button>
+                <button class="btn-sm secondary" @click="testNewIntegration" :disabled="!newIntegrationKey || !formValues[newIntegrationKey] || testing === '__new_integration__'">
+                  {{ testing === '__new_integration__' ? '测试中…' : '测试' }}
+                </button>
+                <button class="btn-sm secondary" @click="cancelAddIntegration">取消</button>
+                <span v-if="messages['__new_integration__']" class="token-inline-msg" :class="messages['__new_integration__'].ok ? 'success' : 'error'">
+                  {{ messages['__new_integration__'].ok ? '✓' : '✗' }} {{ messages['__new_integration__'].text }}
+                </span>
+              </div>
+            </div>
+            <button v-else-if="availableToAdd.length" class="btn-sm add-model-btn" @click="showAddIntegrationForm = true">
+              + 添加集成
+            </button>
           </div>
         </div>
       </div>
@@ -202,7 +281,7 @@ const tabs = [
 const systemDefault = computed(() => agentStore.modelConfigs.find(c => c.is_system) ?? null)
 const userConfigs = computed(() => agentStore.modelConfigs.filter(c => !c.is_system))
 
-const editForms = reactive<Record<string, { model_id: string; api_key: string; base_url: string }>>({})
+const editForms = reactive<Record<string, { model_id: string; api_key: string; base_url: string; url_mode: string }>>({})
 
 function initEditForms() {
   for (const cfg of userConfigs.value) {
@@ -211,6 +290,7 @@ function initEditForms() {
         model_id: cfg.model_id,
         api_key: '',
         base_url: cfg.base_url ?? '',
+        url_mode: cfg.url_mode ?? 'base_url',
       }
     }
   }
@@ -251,6 +331,7 @@ async function saveConfig(configId: string) {
     if (form.model_id) body.model_id = form.model_id
     if (form.api_key) body.api_key = form.api_key
     if (form.base_url !== undefined) body.base_url = form.base_url
+    if (form.url_mode) body.url_mode = form.url_mode
     await agentStore.updateModelConfig(configId, body)
     form.api_key = ''
     messages[configId] = { ok: true, text: '已保存' }
@@ -296,6 +377,7 @@ const newProvider = ref('')
 const newModelId = ref('')
 const newApiKey = ref('')
 const newBaseUrl = ref('')
+const newUrlMode = ref('base_url')
 
 async function addConfig() {
   saving.value = '__new__'
@@ -306,16 +388,19 @@ async function addConfig() {
       model_id: newModelId.value,
       api_key: newApiKey.value || undefined,
       base_url: newBaseUrl.value || undefined,
+      url_mode: newUrlMode.value,
     })
     editForms[created.config_id] = {
       model_id: created.model_id,
       api_key: '',
       base_url: created.base_url ?? '',
+      url_mode: created.url_mode ?? 'base_url',
     }
     newProvider.value = ''
     newModelId.value = ''
     newApiKey.value = ''
     newBaseUrl.value = ''
+    newUrlMode.value = 'base_url'
     showAddForm.value = false
     messages['__new__'] = { ok: true, text: '已添加' }
   } catch (e) {
@@ -334,6 +419,7 @@ async function testNewConfig() {
       model_id: newModelId.value,
       api_key: newApiKey.value,
       base_url: newBaseUrl.value || undefined,
+      url_mode: newUrlMode.value,
     })
     messages['__new__'] = res.ok
       ? { ok: true, text: '连接成功' }
@@ -345,26 +431,64 @@ async function testNewConfig() {
   }
 }
 
-// ── Integrations (unchanged) ───────────────────────────────────────
+// ── Integrations ───────────────────────────────────────────────────
 
 interface ExtraField { key: string; label: string; placeholder: string; sensitive?: boolean }
 interface IntegrationService { key: string; label: string; description: string; icon: any; placeholder: string; sensitive?: boolean; extraFields?: ExtraField[] }
 
 const integrationServices: IntegrationService[] = [
   { key: 'git', label: 'GitHub / Git', description: 'Personal Access Token', icon: GitBranch, placeholder: 'ghp_...' },
-  { key: 'jira', label: 'Jira', description: 'Atlassian Bearer Token', icon: BookOpen, placeholder: 'Bearer Token' },
-  { key: 'confluence', label: 'Confluence', description: '与 Jira 共用 Atlassian Token', icon: Globe, placeholder: 'Bearer Token' },
+  { key: 'jira', label: 'Jira', description: 'Atlassian Token', icon: BookOpen, placeholder: 'API Token', extraFields: [{ key: 'jira:email', label: 'Email', placeholder: 'you@example.com', sensitive: false }] },
+  { key: 'confluence', label: 'Confluence', description: '与 Jira 共用 Atlassian Token', icon: Globe, placeholder: 'API Token' },
 ]
 
+/** System-configured default base URLs from GET /api/integrations/defaults */
+const integrationDefaults = reactive<Record<string, string>>({})
+
+/** Saved token hints + base_urls keyed by service_key */
 const savedKeys = reactive<Record<string, string>>({})
+const savedBaseUrls = reactive<Record<string, string | null>>({})
+
+/** Services the user has configured (has a saved token) */
+const configuredIntegrationKeys = ref<Set<string>>(new Set())
+
+const configuredIntegrations = computed(() =>
+  integrationServices.filter(s => configuredIntegrationKeys.value.has(s.key))
+)
+
+const availableToAdd = computed(() =>
+  integrationServices.filter(s => !configuredIntegrationKeys.value.has(s.key))
+)
+
 const formValues = reactive<Record<string, string>>({})
+
+async function loadIntegrationDefaults() {
+  try {
+    const data = await apiFetch<Record<string, string>>('/api/integrations/defaults')
+    Object.assign(integrationDefaults, data)
+  } catch { /* ignore */ }
+}
 
 async function loadIntegrationTokens() {
   try {
-    const data = await apiFetch<Array<{ service_key: string; key_hint: string }>>('/api/tokens')
+    const data = await apiFetch<Array<{ service_key: string; key_hint: string; base_url: string | null }>>('/api/tokens')
+    const llmProviders = ['anthropic', 'openai', 'azure_openai', 'google_gemini']
+    const configured = new Set<string>()
     for (const t of data) {
-      if (!['anthropic', 'openai', 'azure_openai', 'google_gemini'].includes(t.service_key.split(':')[0])) {
-        savedKeys[t.service_key] = t.key_hint
+      if (llmProviders.includes(t.service_key.split(':')[0])) continue
+      savedKeys[t.service_key] = t.key_hint
+      savedBaseUrls[t.service_key] = t.base_url
+      // Map sub-keys (e.g. "jira:email") back to their parent service
+      const parentKey = t.service_key.split(':')[0]
+      if (integrationServices.some(s => s.key === parentKey)) {
+        configured.add(parentKey)
+      }
+    }
+    configuredIntegrationKeys.value = configured
+    // Pre-fill base_url form values from saved data
+    for (const svc of integrationServices) {
+      if (savedBaseUrls[svc.key]) {
+        formValues[svc.key + ':base_url'] = savedBaseUrls[svc.key]!
       }
     }
   } catch { /* ignore */ }
@@ -374,14 +498,24 @@ async function saveIntegration(svc: IntegrationService) {
   saving.value = svc.key
   delete messages[svc.key]
   try {
+    const baseUrlVal = formValues[svc.key + ':base_url'] ?? ''
+    // Save token value (or keep existing if empty)
     if (formValues[svc.key]) {
       const res = await apiFetch<{ key_hint: string }>(`/api/tokens/${svc.key}`, {
         method: 'PUT',
-        body: JSON.stringify({ value: formValues[svc.key] }),
+        body: JSON.stringify({ value: formValues[svc.key], base_url: baseUrlVal || null }),
       })
       savedKeys[svc.key] = res.key_hint
       formValues[svc.key] = ''
+    } else {
+      // Update base_url only, keep existing token
+      await apiFetch(`/api/tokens/${svc.key}`, {
+        method: 'PUT',
+        body: JSON.stringify({ base_url: baseUrlVal || null }),
+      })
     }
+    savedBaseUrls[svc.key] = baseUrlVal || null
+    // Save extra fields (e.g. jira:email)
     if (svc.extraFields) {
       for (const field of svc.extraFields) {
         if (formValues[field.key]) {
@@ -425,6 +559,124 @@ async function testService(key: string) {
   }
 }
 
+async function deleteIntegration(key: string) {
+  saving.value = key
+  delete messages[key]
+  try {
+    // Delete the main token and any extra field tokens
+    await apiFetch(`/api/tokens/${key}`, { method: 'DELETE' })
+    const svc = integrationServices.find(s => s.key === key)
+    if (svc?.extraFields) {
+      for (const field of svc.extraFields) {
+        if (savedKeys[field.key]) {
+          await apiFetch(`/api/tokens/${field.key}`, { method: 'DELETE' }).catch(() => {})
+        }
+      }
+    }
+    // Clean up local state
+    delete savedKeys[key]
+    delete savedBaseUrls[key]
+    delete formValues[key]
+    delete formValues[key + ':base_url']
+    if (svc?.extraFields) {
+      for (const field of svc.extraFields) {
+        delete savedKeys[field.key]
+        delete formValues[field.key]
+      }
+    }
+    configuredIntegrationKeys.value = new Set(
+      [...configuredIntegrationKeys.value].filter(k => k !== key)
+    )
+    messages[key] = { ok: true, text: '已删除' }
+  } catch (e) {
+    messages[key] = { ok: false, text: e instanceof Error ? e.message : '删除失败' }
+  } finally {
+    saving.value = null
+  }
+}
+
+// ── Add New Integration ────────────────────────────────────────────
+
+const showAddIntegrationForm = ref(false)
+const newIntegrationKey = ref('')
+
+const newIntegrationService = computed(() =>
+  integrationServices.find(s => s.key === newIntegrationKey.value)
+)
+
+function cancelAddIntegration() {
+  showAddIntegrationForm.value = false
+  newIntegrationKey.value = ''
+  delete formValues['__new_integration_base_url__']
+  delete messages['__new_integration__']
+}
+
+async function addIntegration() {
+  const key = newIntegrationKey.value
+  if (!key || !formValues[key]) return
+  saving.value = '__new_integration__'
+  delete messages['__new_integration__']
+  try {
+    const baseUrlVal = formValues[key + ':base_url'] ?? ''
+    const res = await apiFetch<{ key_hint: string }>(`/api/tokens/${key}`, {
+      method: 'PUT',
+      body: JSON.stringify({ value: formValues[key], base_url: baseUrlVal || null }),
+    })
+    savedKeys[key] = res.key_hint
+    savedBaseUrls[key] = baseUrlVal || null
+    // Save extra fields
+    const svc = newIntegrationService.value
+    if (svc?.extraFields) {
+      for (const field of svc.extraFields) {
+        if (formValues[field.key]) {
+          const fieldRes = await apiFetch<{ key_hint: string }>(`/api/tokens/${field.key}`, {
+            method: 'PUT',
+            body: JSON.stringify({ value: formValues[field.key] }),
+          })
+          savedKeys[field.key] = fieldRes.key_hint
+        }
+      }
+    }
+    configuredIntegrationKeys.value = new Set([...configuredIntegrationKeys.value, key])
+    // Reset add form
+    formValues[key] = ''
+    delete formValues[key + ':base_url']
+    if (svc?.extraFields) {
+      for (const field of svc.extraFields) {
+        delete formValues[field.key]
+      }
+    }
+    newIntegrationKey.value = ''
+    showAddIntegrationForm.value = false
+    messages['__new_integration__'] = { ok: true, text: '已添加' }
+  } catch (e) {
+    messages['__new_integration__'] = { ok: false, text: e instanceof Error ? e.message : '添加失败' }
+  } finally {
+    saving.value = null
+  }
+}
+
+async function testNewIntegration() {
+  const key = newIntegrationKey.value
+  if (!key || !formValues[key]) return
+  testing.value = '__new_integration__'
+  delete messages['__new_integration__']
+  try {
+    // Save first, then test
+    await addIntegration()
+    if (messages['__new_integration__']?.ok) {
+      const res = await apiFetch<{ ok: boolean; error?: string }>(`/api/tokens/${key}/test`, { method: 'POST' })
+      messages['__new_integration__'] = res.ok
+        ? { ok: true, text: '连接成功' }
+        : { ok: false, text: res.error || '连接失败' }
+    }
+  } catch (e) {
+    messages['__new_integration__'] = { ok: false, text: e instanceof Error ? e.message : '测试失败' }
+  } finally {
+    testing.value = null
+  }
+}
+
 // ── Lifecycle ──────────────────────────────────────────────────────
 
 function onKeydown(e: KeyboardEvent) { if (e.key === 'Escape') emit('close') }
@@ -432,6 +684,7 @@ function onKeydown(e: KeyboardEvent) { if (e.key === 'Escape') emit('close') }
 onMounted(async () => {
   await agentStore.fetchModelConfigs()
   initEditForms()
+  loadIntegrationDefaults()
   loadIntegrationTokens()
   document.addEventListener('keydown', onKeydown)
 })
@@ -474,5 +727,17 @@ onUnmounted(() => document.removeEventListener('keydown', onKeydown))
 .btn-sm.danger:hover {
   background: var(--danger);
   color: #fff;
+}
+.token-url-mode-select {
+  width: 120px;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+.token-url-row {
+  display: flex;
+  gap: 8px;
+}
+.token-url-input {
+  flex: 1;
 }
 </style>
