@@ -255,6 +255,7 @@ Recommended `history` format:
 ## Error Handling
 
 - If the git token is missing, return a clear message asking the user to add it in Settings → Integrations (service key: `git`).
+- If Git returns `403` (`Permission denied` / `Resource not accessible by personal access token`), the configured Git token lacks access to the repository. **Do not retry** — report this and tell the user how to fix it: GitHub → Settings → Developer settings → Personal access tokens. For a classic token, generate one with the `repo` scope checked. For a fine-grained token, select the target repository and grant at least **Contents: Read-only** (write operations need Read and write). The account must also be a collaborator on the repository. After regenerating, the user updates the token in Settings → Integrations → Git (service key `git`) and then the flow can be retried. Never ask the user to paste the token into chat or knowledge — it lives only in Settings → Integrations.
 - If clone times out, suggest the user check network connectivity or try a specific branch.
 - If the local repository has no matching records, continue searching the enterprise Git platform via `github` tool.
 - If there are too many search results, keep the most recent, most relevant, and most file-concentrated records first.
