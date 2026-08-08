@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ._auth import get_secret_optional
+from ._auth import get_token_optional
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
@@ -267,7 +267,7 @@ class GitRepoTool(Tool):
     async def _get_token_and_url(
         self, params: dict[str, Any], context: ToolContext
     ) -> tuple[str | None, str | None, dict[str, Any] | None]:
-        token = await get_secret_optional(context, "git")
+        token = await get_token_optional(context, "git")
         base = context.cfg("GIT_BASE_URL", "")
         if not token:
             return None, None, {"error": "Git token not configured"}
@@ -329,7 +329,7 @@ class GitRepoTool(Tool):
         if "error" in before:
             return before
         result = await self._run_git(
-            ["pull", "--ff-only"], repo, _TIMEOUT_PULL, await get_secret_optional(context, "git")
+            ["pull", "--ff-only"], repo, _TIMEOUT_PULL, await get_token_optional(context, "git")
         )
         if "error" in result:
             return result
@@ -447,7 +447,7 @@ class GitRepoTool(Tool):
             return {"status": "already_full"}
         result = await self._run_git(
             ["fetch", "--unshallow"], repo, _TIMEOUT_CLONE,
-            await get_secret_optional(context, "git"),
+            await get_token_optional(context, "git"),
         )
         return result if "error" in result else {
             "status": "unshallowed", "path": self._display(repo, context)
@@ -489,7 +489,7 @@ class GitRepoTool(Tool):
             return status_error
         if not clean:
             return {"error": "Branch preparation blocked: working tree is dirty", "status": "dirty"}
-        token = await get_secret_optional(context, "git")
+        token = await get_token_optional(context, "git")
         commands = (
             (["fetch", "origin"], _TIMEOUT_PULL),
             (["checkout", "main"], _TIMEOUT_DEFAULT),
@@ -521,7 +521,7 @@ class GitRepoTool(Tool):
             return status_error
         if not clean:
             return {"error": "Branch creation blocked: working tree is dirty", "status": "dirty"}
-        token = await get_secret_optional(context, "git")
+        token = await get_token_optional(context, "git")
         for command, timeout in (
             (["fetch", "origin"], _TIMEOUT_PULL),
             (["checkout", base], _TIMEOUT_DEFAULT),
@@ -604,7 +604,7 @@ class GitRepoTool(Tool):
         if not clean:
             return {"error": "Branch synchronization blocked: working tree is dirty", "status": "dirty"}
 
-        token = await get_secret_optional(context, "git")
+        token = await get_token_optional(context, "git")
         fetch = await self._run_git(["fetch", "origin"], repo, _TIMEOUT_PULL, token)
         if "error" in fetch:
             return fetch
@@ -730,7 +730,7 @@ class GitRepoTool(Tool):
 
         # Existing checkouts use their configured origin. The askpass helper injects
         # the project token without exposing or rewriting the remote URL.
-        token = await get_secret_optional(context, "git")
+        token = await get_token_optional(context, "git")
         result = await self._run_git(
             ["push", "origin", f"{branch}:{branch}"], repo, _TIMEOUT_PULL, token
         )
