@@ -3,11 +3,12 @@ import { describe, expect, it } from 'vitest'
 import { renderKnowledgeMarkdown, renderMarkdown } from './markdown'
 
 describe('renderKnowledgeMarkdown', () => {
-  it('turns [[slug]] into knowledge-link markup', () => {
+  it('turns [[slug]] into a real knowledge-link anchor', () => {
     const html = renderKnowledgeMarkdown('See [[system/rules]] for details')
-    expect(html).toContain('knowledge-link')
-    expect(html).toContain('system/rules')
-    expect(html).toContain('href=')
+    expect(html).toContain('<a class="knowledge-link" data-slug="system/rules" href="#">system/rules</a>')
+    // regression guard: html:false must not escape the injected anchor into
+    // literal text (links were invisible and unclickable before)
+    expect(html).not.toContain('&lt;a')
   })
 
   it('escapes slug attribute values', () => {
