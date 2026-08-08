@@ -17,8 +17,10 @@ from api.services.oidc_discovery import discover
 from api.services.redis_client import (
     delete_session,
     get_active_users_count,
+    get_oauth_session,
     get_redis,
     get_session,
+    save_oauth_session,
     save_oauth_state,
     save_session,
     validate_and_consume_state,
@@ -39,7 +41,7 @@ async def login(redis: Redis = Depends(get_redis)):
     settings = get_settings()
     endpoints = await discover(settings.oauth_sso_domain)
     state = str(uuid.uuid4())
-    await save_oauth_state(redis, state, ttl=300)
+    await save_oauth_state(redis, state, ttl=600)
 
     params = {
         "response_type": "code",
@@ -61,12 +63,46 @@ async def auth_callback(
     state: str,
     redis: Redis = Depends(get_redis),
 ):
-    """Exchange the authorization code for tokens, create a Redis session."""
+    """Exchange the authorization code for tokens, create a Redis session.
+
+    Mobile browsers frequently prefetch the callback URL (Chrome preload,
+    Safari speculative loading), which consumes the OAuth state before the
+    real navigation arrives.  To handle this we cache the resulting
+    session_id keyed by state: a duplicate callback recovers the session
+    and re-sets the cookie instead of bouncing the user to the login page.
+    """
     settings = get_settings()
     endpoints = await discover(settings.oauth_sso_domain)
 
     if not await validate_and_consume_state(redis, state):
-        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
+        # State was already consumed — likely a duplicate callback from
+        # browser prefetch or a reverse-proxy retry.  Check whether a
+        # session was already created for this state; if so, re-set the
+        # cookie and redirect so the user lands inside the app.
+        cached_session_id = await get_oauth_session(redis, state)
+        if cached_session_id:
+            _log.info(
+                "Duplicate OAuth callback; re-setting cookie from cached session. state=%s",
+                state[:8],
+            )
+            response = RedirectResponse(url=settings.web_base_url)
+            response.set_cookie(
+                key=settings.auth_cookie_name,
+                value=cached_session_id,
+                max_age=settings.session_ttl,
+                httponly=True,
+                samesite="lax",
+                secure=settings.oauth_secure_cookie,
+                path="/",
+            )
+            return response
+
+        # Genuinely invalid — state expired or was never saved.
+        _log.warning(
+            "OAuth state not found (expired or invalid); "
+            "redirecting to web base URL. state=%s", state[:8],
+        )
+        return RedirectResponse(url=settings.web_base_url)
 
     basic = _basic_auth(settings.oauth_client_id, settings.oauth_client_secret)
 
@@ -124,6 +160,11 @@ async def auth_callback(
         },
         ttl=settings.session_ttl,
     )
+
+    # Cache the session for a short window so that a duplicate callback
+    # (browser prefetch / proxy retry) can recover it without re-exchanging
+    # the one-time authorization code.
+    await save_oauth_session(redis, state, session_id, ttl=120)
 
     response = RedirectResponse(url=settings.web_base_url)
     response.set_cookie(
