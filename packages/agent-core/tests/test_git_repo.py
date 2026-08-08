@@ -36,12 +36,12 @@ def _make_context(project_fs_path: str) -> Any:
     return ctx
 
 
-# Patch get_secret_optional in git_repo's namespace so all tests use local no-auth repos.
+# Patch get_token_optional in git_repo's namespace so all tests use local no-auth repos.
 @pytest.fixture(autouse=True)
 def no_git_token(monkeypatch):
-    async def _no_token(context, service_key, *, environment=None):
+    async def _no_token(context, service_key):
         return None
-    monkeypatch.setattr(_git_repo_mod, "get_secret_optional", _no_token)
+    monkeypatch.setattr(_git_repo_mod, "get_token_optional", _no_token)
 
 
 def _make_bare_remote(tmp_path: Path) -> Path:
