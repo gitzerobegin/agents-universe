@@ -2785,13 +2785,23 @@ textarea:focus-visible {
   }
 
   /* Layout: single column, offset for top bar.
+     Flex instead of grid: the mobile sidebars are position:fixed, which
+     removes them from grid flow — an auto-placed grid would put the only
+     in-flow item (center-panel) into the 0px first column, making it
+     width 0 and the whole chat invisible. Flex handles this correctly.
      Use --app-height (set via JS visualViewport API) for accurate
      mobile viewport height that accounts for keyboard. */
   .app-layout {
-    grid-template-columns: 0px 1fr 0px !important;
+    display: flex !important;
+    grid-template-columns: none !important;
     padding-top: calc(48px + env(safe-area-inset-top));
     height: var(--app-height, 100vh);
     height: var(--app-height, 100dvh);
+  }
+
+  .center-panel {
+    flex: 1;
+    min-width: 0;
   }
 
   /* Sidebars as fixed overlays */
