@@ -104,7 +104,7 @@ class TestGeneratorTool(Tool):
         if filepath.exists():
             return {"error": f"Spec file already exists and was not overwritten: {filepath}"}
         try:
-            filepath.write_text(spec_content, encoding="utf-8", exist_ok=False)
+            filepath.write_text(spec_content, encoding="utf-8")
         except OSError as e:
             _log.warning("test_generator: failed to write %s: %s", filepath, e)
             return {"error": f"Failed to write spec file: {e}"}
@@ -302,13 +302,13 @@ def _ensure_test_scaffold(tests_root: Path) -> str | None:
         pkg = tests_root / "package.json"
         if not pkg.exists():
             _log.info("Creating test scaffold package.json at %s", pkg)
-            pkg.write_text(_SCAFFOLD_PACKAGE_JSON, encoding="utf-8", exist_ok=False)
+            pkg.write_text(_SCAFFOLD_PACKAGE_JSON, encoding="utf-8")
         config = tests_root / "playwright.config.ts"
         if not config.exists():
-            config.write_text(_SCAFFOLD_PLAYWRIGHT_CONFIG, encoding="utf-8", exist_ok=False)
+            config.write_text(_SCAFFOLD_PLAYWRIGHT_CONFIG, encoding="utf-8")
         tsconfig = tests_root / "tsconfig.json"
         if not tsconfig.exists():
-            tsconfig.write_text(_SCAFFOLD_TSCONFIG, encoding="utf-8", exist_ok=False)
+            tsconfig.write_text(_SCAFFOLD_TSCONFIG, encoding="utf-8")
     except OSError as e:
         _log.warning("test_generator: failed to write scaffold in %s: %s", tests_root, e)
         return f"Failed to create test scaffold: {e}"

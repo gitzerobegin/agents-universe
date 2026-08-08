@@ -125,7 +125,7 @@ Do NOT create hierarchy preemptively. Prefer flat files until a trigger conditio
 5. **Verify symmetry**: Every child's `parent` must match the index; the index's `children` must list every child.
 6. **Append to `history.md`**: Record the hierarchy creation.
 
-Use `knowledge/_template/_index.md` as the format reference for new index files.
+Use the index file body format below as the reference for new index files.
 
 ### Index File Body Format
 

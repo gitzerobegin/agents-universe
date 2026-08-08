@@ -64,7 +64,7 @@ Use `knowledge_rw` list to see if a similar file already exists.
 If yes, ask the user: "A similar file `{slug}` already exists. Update it or create new?"
 
 ### Step 4 — Structure the content
-Apply the `generation/knowledge-writer` skill to format the raw content into
+Apply the `knowledge/knowledge-manager` skill conventions to format the raw content into
 a proper Markdown knowledge file with:
 - Valid frontmatter (slug, title, category, tags)
 - Hierarchy fields if applicable (knowledge_level, parent, children, summary)

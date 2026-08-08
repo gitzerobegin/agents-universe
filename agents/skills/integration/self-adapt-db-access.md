@@ -85,20 +85,14 @@ The actual variant names (`<variant-a>`, `<variant-b>`) are project-specific —
 
 If a test design, Jira test-card description, or execution writeback uses the self-adapt DB access service, the affected steps must be marked in red.
 
-Use this source marker in bodies that will be sent through the framework CLI:
+Wrap the affected lines in Jira wiki red-color markup yourself when writing bodies via
+`jira(operation="create_test_issue"|"update_description"|"add_comment"|"create_test_cycle", ...)`:
 
 ```text
-[SELF-ADAPT-DB] Query /kong/api/tables through Kong because no stable UI or product API is available.
+{color:red}[SELF-ADAPT-DB] Query /kong/api/tables through Kong because no stable UI or product API is available.{color}
 ```
 
-Framework behavior:
-
-- `jira(operation="create_test_issue", ...)`
-- `jira(operation="update_description", ...)`
-- `jira(operation="add_comment", ...)`
-- `jira(operation="create_test_cycle", ...)`
-
-All convert lines prefixed with `[SELF-ADAPT-DB]` or `[DB-SERVICE]` into Jira red text automatically.
+There is no automatic conversion; the `{color:red}...{color}` markup must be included in the body text.
 
 ## Output Requirements
 

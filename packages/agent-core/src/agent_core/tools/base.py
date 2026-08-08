@@ -124,16 +124,20 @@ class ToolContext:
     def cfg(self, key: str, default: str = "") -> str:
         """Read a config value — prefers injected settings over os.environ.
 
-        Credential keys (containing TOKEN, SECRET, PASSWORD, COOKIE, KEY,
-        CREDENTIAL, or AUTH) are never returned, even from injected settings;
-        they must be stored in user_tokens and retrieved via get_token().
+        Credential keys are never returned from injected settings; they must be
+        stored in user_tokens and retrieved via get_token(). The settings check
+        matches only the final underscore segment (so ATLASSIAN_AUTH_TYPE is
+        allowed but GIT_TOKEN is not); the os.environ fallback keeps the
+        broader substring blocking for defense-in-depth.
         """
         upper = key.upper()
-        if any(segment in upper for segment in self._CREDENTIAL_KEYS):
+        if upper.rsplit("_", 1)[-1] in self._CREDENTIAL_KEYS:
             return default
         from_settings = self.integration_settings.get(key)
         if from_settings:
             return from_settings
+        if any(segment in upper for segment in self._CREDENTIAL_KEYS):
+            return default
         import os
         return os.environ.get(key, default)
 

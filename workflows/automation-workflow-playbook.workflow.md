@@ -82,10 +82,10 @@ Language governance: files under `workflows/` are repository-wide framework docu
 - Coverage: release scope reading, card-level regression and main-flow design, release-level Jira assets, release-specific Bug linking rules.
 - Main outputs: release summary test card, test cycle, card-regression list, untestable-card list, main-flow regression list, SIT-style writeback result.
 
-## 5. Relationship With CLI Templates
+## 5. Source of Truth
 
-- `jira:create-workflow-subtasks` still keeps the minimal machine-readable template registry for creating `test-design`, `automation-development`, `regression-validation`, and `release-regression` subtasks.
-- This common document is the human-readable source of truth for the workflow. Runtime code should not keep duplicating large workflow explanations.
+- This common document is the human-readable source of truth for the workflow.
+- Subtasks such as `test-design`, `automation-development`, `regression-validation`, and `release-regression` are created with `jira(operation="create_issue", ...)` / `jira(operation="create_test_issue", ...)`.
 
 ## 6. Key Closed-Loop Requirements
 

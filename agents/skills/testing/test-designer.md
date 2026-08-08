@@ -90,7 +90,7 @@ Constraints:
 - For backend stories or batch tasks, prefer API, job, or DB-oriented cases instead of forcing UI cases.
 - If an acceptance point can be stably observed through the UI, design it as a UI or UI+integration case first instead of defaulting to pure API.
 - For UI-ready cases, the default step style is `login -> select company/context -> open the visible menu or button -> interact -> assert`. Do not default to direct route opening unless the case is explicitly checking direct-route denial or there is no reachable UI entry.
-- If both UI and product API are unavailable and a self-adapt DB access service call is unavoidable, mark the affected Jira-ready step lines with `[SELF-ADAPT-DB]` so the framework can render them in red.
+- If both UI and product API are unavailable and a self-adapt DB access service call is unavoidable, wrap the affected Jira-ready step lines in Jira wiki red markup: `{color:red}[SELF-ADAPT-DB] ...{color}`.
 - Within the same priority, the default order should be main flow or core regression -> boundary conditions -> negative or exception -> corner case.
 - The formatting goal is that users and Jira readers can follow it at a glance. If a table becomes hard to read because of line wrapping, long steps, or JSON code blocks, use a sectional list or numbered list instead.
 
