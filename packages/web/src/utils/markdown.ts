@@ -29,6 +29,28 @@ md.renderer.rules.fence = (tokens, idx, options, env, self) => {
   return defaultFence(tokens, idx, options, env, self)
 }
 
+// Turn [[slug]] into real anchor tokens instead of injecting raw HTML into the
+// source. mdKnowledge has html: false, so injected <a> tags were escaped and
+// v-html rendered them as literal text (links invisible AND unclickable).
+// Emitting tokens keeps html: false — raw HTML in knowledge content stays
+// escaped — while producing working anchors.
+mdKnowledge.inline.ruler.push('knowledge_links', (state, silent) => {
+  const pos = state.pos
+  if (state.src.charCodeAt(pos) !== 0x5b || state.src.charCodeAt(pos + 1) !== 0x5b) return false
+  const end = state.src.indexOf(']]', pos + 2)
+  if (end < 0 || end === pos + 2) return false
+  const slug = state.src.slice(pos + 2, end)
+  if (!silent) {
+    const open = state.push('link_open', 'a', 1)
+    open.attrs = [['class', 'knowledge-link'], ['data-slug', slug], ['href', '#']]
+    const label = state.push('text', '', 0)
+    label.content = slug
+    state.push('link_close', 'a', -1)
+  }
+  state.pos = end + 2
+  return true
+})
+
 export function renderMarkdown(src: string): string {
   return md.render(src)
 }
@@ -40,13 +62,6 @@ export function renderKnowledgeMarkdown(src: string, onSlugClick?: (slug: string
     .replace(/\\n/g, '\n')
     .replace(/\\t/g, '\t')
     .replace(/\\\\/g, '\\')
-
-  function escapeAttr(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  }
-  const withLinks = unescaped.replace(/\[\[([^\]]+)\]\]/g, (_, slug: string) =>
-    `<a class="knowledge-link" data-slug="${escapeAttr(slug)}" href="#">${escapeAttr(slug)}</a>`,
-  )
   void onSlugClick // handled by click delegation in component
-  return mdKnowledge.render(withLinks)
+  return mdKnowledge.render(unescaped)
 }
