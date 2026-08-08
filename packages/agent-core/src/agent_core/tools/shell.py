@@ -36,9 +36,13 @@ def _get_shell() -> list[str] | None:
 _SHELL_ARGS = _get_shell()
 
 
-def _build_env() -> dict[str, str]:
-    """Build subprocess environment with JAVA_HOME/bin on PATH."""
-    env = os.environ.copy()
+def _build_env(context: ToolContext) -> dict[str, str]:
+    """Build subprocess environment with JAVA_HOME/bin on PATH.
+
+    Uses safe_env() to strip credential-like keys (SECRET_KEY, DB URLs,
+    etc.) so LLM-generated commands cannot exfiltrate secrets.
+    """
+    env = context.safe_env()
     java_home = env.get("JAVA_HOME", "")
     if java_home:
         java_bin = os.path.join(java_home, "bin")
@@ -98,6 +102,16 @@ class ShellTool(Tool):
         if not 1 <= timeout_value <= _MAX_TIMEOUT:
             return {"error": f"timeout_seconds must be between 1 and {_MAX_TIMEOUT}"}
 
+        # Block absolute paths outside the project for file-reading commands
+        _FILE_CMDS = {"cat", "grep", "find", "head", "tail", "wc", "diff", "cp", "mv"}
+        if first_token in _FILE_CMDS:
+            for tok in tokens[1:]:
+                if tok.startswith("/") or tok.startswith("~"):
+                    # Allow /dev/null and common safe paths
+                    if tok in ("/dev/null", "-", "."):
+                        continue
+                    return {"error": f"Absolute path {tok!r} is not allowed. Use paths relative to the project directory."}
+
         # Block find / and find ~ which scan the whole filesystem
         if first_token == "find" and re.search(r"find\s+[/~]", command):
             return {"error": "find with / or ~ path is blocked. Search within the project directory instead (e.g. find . ...)."}
@@ -123,7 +137,7 @@ class ShellTool(Tool):
         except OSError as exc:
             return {"error": f"Failed to prepare npm cache: {exc}"}
 
-        env = _build_env()
+        env = _build_env(context)
         try:
             if _SHELL_ARGS:
                 proc = await asyncio.create_subprocess_exec(
@@ -229,7 +243,7 @@ class ShellTool(Tool):
         use_ci = lockfile.is_file() and lockfile.stat().st_mtime >= (pkg_dir / "package.json").stat().st_mtime
         install_cmd = f"{prefix}npm {'ci' if use_ci else 'install'} --prefer-offline"
         _log.info("Installing Node.js deps in %s", pkg_dir)
-        env = _build_env()
+        env = _build_env(context)
         try:
             if _SHELL_ARGS:
                 proc = await asyncio.create_subprocess_exec(

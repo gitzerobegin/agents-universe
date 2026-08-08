@@ -141,6 +141,34 @@ class ToolContext:
         import os
         return os.environ.get(key, default)
 
+    # Env-var keys to strip when building subprocess environments for tools
+    # that pass env to LLM-generated code (code_executor, shell).  Matches by
+    # final underscore segment OR known sensitive prefixes.
+    _ENV_DENY_SUFFIXES = _CREDENTIAL_KEYS | {"DRIVER", "URL", "Dsn".upper()}
+    _ENV_DENY_PREFIXES = (
+        "DB_", "DATABASE", "REDIS", "SECRET", "PASSWORD",
+        "TOKEN", "CREDENTIAL", "AUTH", "API_KEY", "PRIVATE",
+    )
+
+    def safe_env(self, *, extra: dict[str, str] | None = None) -> dict[str, str]:
+        """Return os.environ with credential-like keys stripped.
+
+        Used by code_executor and shell so LLM-generated code cannot
+        exfiltrate SECRET_KEY, DB connection strings, etc.
+        """
+        import os
+        env: dict[str, str] = {}
+        for key, value in os.environ.items():
+            upper = key.upper()
+            if upper.rsplit("_", 1)[-1] in self._ENV_DENY_SUFFIXES:
+                continue
+            if any(upper.startswith(p) for p in self._ENV_DENY_PREFIXES):
+                continue
+            env[key] = value
+        if extra:
+            env.update(extra)
+        return env
+
     @property
     def conversation_media_dir(self) -> str:
         from pathlib import Path

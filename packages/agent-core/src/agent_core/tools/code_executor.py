@@ -72,6 +72,8 @@ class CodeExecutorTool(Tool):
 
             # Run with the project root as cwd so code can access project files.
             # The temp dir is still used for the script file and image outputs.
+            # Use safe_env() so SECRET_KEY, DB connection strings, etc. are not
+            # exposed to LLM-generated code.
             project_cwd = context.project_fs_path
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -79,13 +81,12 @@ class CodeExecutorTool(Tool):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=project_cwd,
-                    env={
-                        **os.environ,
+                    env=context.safe_env(extra={
                         "HOME": tmpdir,
                         "TMPDIR": tmpdir,
                         "OUTPUT_DIR": output_dir,
                         "PROJECT_DIR": project_cwd,
-                    },
+                    }),
                 )
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_TIMEOUT)
             except asyncio.TimeoutError:
@@ -93,6 +94,9 @@ class CodeExecutorTool(Tool):
                 await proc.wait()
                 _log.warning("code_executor timed out after %ds (language=%s)", _TIMEOUT, language)
                 return {"error": f"Execution timed out after {_TIMEOUT}s", "exit_code": -1}
+            except OSError as exc:
+                _log.warning("code_executor failed to start subprocess: %s", exc)
+                return {"error": f"Failed to start code execution: {exc}"}
 
             stdout_text = stdout.decode(errors="replace")[:_MAX_OUTPUT]
             stderr_text = stderr.decode(errors="replace")[:_MAX_OUTPUT]

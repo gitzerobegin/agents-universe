@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .base import Tool, ToolContext
+from ._http import validate_outbound_url
+from ._ssrf import SSRFError
 
 _log = logging.getLogger(__name__)
 
@@ -66,6 +68,11 @@ class BrowserPlaywrightTool(Tool):
         try:
             if operation == "goto":
                 url = params.get("url", "")
+                # SSRF validation: block navigation to internal/cloud-metadata URLs
+                try:
+                    validate_outbound_url(url)
+                except SSRFError as e:
+                    return {"error": f"URL blocked by SSRF protection: {e}"}
                 failed_requests: list[str] = []
 
                 def _on_request_failed(req):

@@ -20,6 +20,13 @@ _FORBIDDEN_KEYWORDS = re.compile(
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 
+# Tables that contain encrypted credentials or sensitive user data.
+# Queries referencing these are blocked to prevent token/secret exfiltration.
+_BLOCKED_TABLES = re.compile(
+    r"\b(user_tokens|user_api_keys|project_secrets|personal_memories)\b",
+    re.IGNORECASE,
+)
+
 
 def _validate_readonly_select(query: str) -> str | None:
     """Return an error message if the query is not a single read-only SELECT."""
@@ -36,6 +43,9 @@ def _validate_readonly_select(query: str) -> str | None:
     match = _FORBIDDEN_KEYWORDS.search(stripped)
     if match:
         return f"Forbidden keyword in read-only query: {match.group(0)}"
+    table_match = _BLOCKED_TABLES.search(stripped)
+    if table_match:
+        return f"Access to credential table is blocked: {table_match.group(0)}"
     return None
 
 
