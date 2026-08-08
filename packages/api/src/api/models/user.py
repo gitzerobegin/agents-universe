@@ -76,6 +76,7 @@ class UserModelConfig(Base):
     encrypted_key: Mapped[str | None] = mapped_column(String(4000))
     key_hint: Mapped[str | None] = mapped_column(String(10))
     base_url: Mapped[str | None] = mapped_column(String(500))
+    url_mode: Mapped[str] = mapped_column(String(20), default="base_url", server_default="base_url")
     sort_order: Mapped[int] = mapped_column(default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime)

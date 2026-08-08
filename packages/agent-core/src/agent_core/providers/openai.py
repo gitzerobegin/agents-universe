@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import AsyncIterator
 from urllib.parse import urlsplit
 
@@ -34,13 +35,19 @@ def _context_window(model: str) -> int:
 class OpenAIProvider(LLMProvider):
     """OpenAI via the openai SDK."""
 
-    def __init__(self, api_key: str, model: str = "gpt-4o", base_url: str | None = None, ssl_verify: bool = False) -> None:
+    def __init__(self, api_key: str, model: str = "gpt-4o", base_url: str | None = None, ssl_verify: bool = False, url_mode: str = "base_url") -> None:
         kwargs: dict = {"api_key": api_key}
         if base_url:
-            # OpenAI SDK appends /chat/completions to base_url directly,
-            # so base_url must end with /v1 for the full path to be correct.
             b = base_url.rstrip("/")
-            kwargs["base_url"] = b if b.endswith("/v1") else f"{b}/v1"
+            if url_mode == "full_url":
+                # User provided the complete endpoint URL.
+                # Strip /chat/completions suffix if present (SDK re-appends it).
+                if b.endswith("/chat/completions"):
+                    b = b[: -len("/chat/completions")]
+                kwargs["base_url"] = b
+            else:
+                # Base URL mode: auto-append /v1 if no version segment detected.
+                kwargs["base_url"] = b if re.search(r"/v\d+$", b) else f"{b}/v1"
         kwargs["http_client"] = httpx.AsyncClient(verify=ssl_verify, timeout=60.0)
         self._client = AsyncOpenAI(**kwargs)
         self._model = model

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -34,8 +35,14 @@ def _normalize_base_url(value: str | None) -> str | None:
         return None
     parsed = urlsplit(normalized)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("base_url must be an HTTP or HTTPS URL with a hostname")
+        raise ValueError("URL must be an HTTP or HTTPS URL with a hostname")
     return normalized.rstrip("/")
+
+
+def _validate_url_mode(value: str | None) -> str | None:
+    if value is not None and value not in ("base_url", "full_url"):
+        raise ValueError("url_mode must be 'base_url' or 'full_url'")
+    return value
 
 
 class ModelConfigCreate(BaseModel):
@@ -43,22 +50,34 @@ class ModelConfigCreate(BaseModel):
     model_id: str
     api_key: str | None = None
     base_url: str | None = None
+    url_mode: str | None = None
 
     @field_validator("base_url")
     @classmethod
     def trim_base_url(cls, value: str | None) -> str | None:
         return _normalize_base_url(value)
+
+    @field_validator("url_mode")
+    @classmethod
+    def validate_url_mode(cls, value: str | None) -> str | None:
+        return _validate_url_mode(value)
 
 
 class ModelConfigUpdate(BaseModel):
     model_id: str | None = None
     api_key: str | None = None
     base_url: str | None = None
+    url_mode: str | None = None
 
     @field_validator("base_url")
     @classmethod
     def trim_base_url(cls, value: str | None) -> str | None:
         return _normalize_base_url(value)
+
+    @field_validator("url_mode")
+    @classmethod
+    def validate_url_mode(cls, value: str | None) -> str | None:
+        return _validate_url_mode(value)
 
 
 def _system_default_entry() -> dict | None:
@@ -71,6 +90,7 @@ def _system_default_entry() -> dict | None:
         "model_id": settings.system_default_model_id,
         "key_hint": None,
         "base_url": settings.system_default_base_url or None,
+        "url_mode": "base_url",
         "is_system": True,
     }
 
@@ -94,6 +114,7 @@ async def list_model_configs(
             "model_id": r.model_id,
             "key_hint": r.key_hint,
             "base_url": r.base_url,
+            "url_mode": r.url_mode,
             "is_system": False,
         }
         for r in rows
@@ -142,6 +163,7 @@ async def create_model_config(
         encrypted_key=encrypted,
         key_hint=hint,
         base_url=body.base_url or None,
+        url_mode=body.url_mode or "base_url",
         sort_order=next_order,
     )
     db.add(row)
@@ -154,6 +176,7 @@ async def create_model_config(
         "model_id": row.model_id,
         "key_hint": row.key_hint,
         "base_url": row.base_url,
+        "url_mode": row.url_mode,
         "is_system": False,
     }
 
@@ -186,6 +209,8 @@ async def update_model_config(
 
     if "base_url" in body.model_fields_set:
         row.base_url = body.base_url
+    if "url_mode" in body.model_fields_set and body.url_mode:
+        row.url_mode = body.url_mode
     if row.provider == "azure_openai" and not row.base_url:
         raise HTTPException(status_code=400, detail="Azure OpenAI requires a base URL")
 
@@ -198,6 +223,7 @@ async def update_model_config(
         "model_id": row.model_id,
         "key_hint": row.key_hint,
         "base_url": row.base_url,
+        "url_mode": row.url_mode,
         "is_system": False,
     }
 
@@ -228,11 +254,17 @@ class TestConnectionBody(BaseModel):
     model_id: str
     api_key: str
     base_url: str | None = None
+    url_mode: str | None = None
 
     @field_validator("base_url")
     @classmethod
     def trim_base_url(cls, value: str | None) -> str | None:
         return _normalize_base_url(value)
+
+    @field_validator("url_mode")
+    @classmethod
+    def validate_url_mode(cls, value: str | None) -> str | None:
+        return _validate_url_mode(value)
 
 
 @router.post("/test-connection")
@@ -248,7 +280,7 @@ async def test_connection(
     if body.provider == "azure_openai" and not body.base_url:
         return {"ok": False, "error": "Azure OpenAI requires a base URL"}
 
-    return await _do_test(body.provider, body.model_id, body.api_key, body.base_url)
+    return await _do_test(body.provider, body.model_id, body.api_key, body.base_url, body.url_mode or "base_url")
 
 
 @router.post("/{config_id}/test")
@@ -266,6 +298,7 @@ async def test_model_config(
         base_url = settings.system_default_base_url
         model_id = settings.system_default_model_id
         provider = "openai"
+        url_mode = "base_url"
     else:
         result = await db.execute(
             select(UserModelConfig).where(
@@ -286,11 +319,12 @@ async def test_model_config(
         base_url = row.base_url
         model_id = row.model_id
         provider = row.provider
+        url_mode = row.url_mode
 
-    return await _do_test(provider, model_id, api_key, base_url)
+    return await _do_test(provider, model_id, api_key, base_url, url_mode)
 
 
-async def _do_test(provider: str, model_id: str, api_key: str, base_url: str | None) -> dict:
+async def _do_test(provider: str, model_id: str, api_key: str, base_url: str | None, url_mode: str = "base_url") -> dict:
     settings = get_settings()
     try:
         import httpx
@@ -300,7 +334,11 @@ async def _do_test(provider: str, model_id: str, api_key: str, base_url: str | N
         if provider == "anthropic":
             url_base = (base_url or "https://api.anthropic.com").rstrip("/")
             is_direct = "api.anthropic.com" in url_base
-            if is_direct:
+            if url_mode == "full_url":
+                url = url_base
+                headers = {"Authorization": f"Bearer {api_key}", "content-type": "application/json"}
+                payload = {"anthropic_version": "bedrock-2023-05-31", "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
+            elif is_direct:
                 url = f"{url_base}/v1/messages"
                 headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
                 payload = {"model": model_id, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}
@@ -324,9 +362,14 @@ async def _do_test(provider: str, model_id: str, api_key: str, base_url: str | N
             payload = {"contents": [{"parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 5}}
         else:
             url_base = (base_url or "https://api.openai.com").rstrip("/")
-            if not url_base.endswith("/v1"):
-                url_base = f"{url_base}/v1"
-            url = f"{url_base}/chat/completions"
+            if url_mode == "full_url":
+                if not url_base.endswith("/chat/completions"):
+                    url_base = f"{url_base}/chat/completions"
+                url = url_base
+            else:
+                if not re.search(r"/v\d+$", url_base):
+                    url_base = f"{url_base}/v1"
+                url = f"{url_base}/chat/completions"
             headers = {"Authorization": f"Bearer {api_key}", "content-type": "application/json"}
             payload = {"model": model_id, "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
 

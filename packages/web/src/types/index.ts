@@ -30,6 +30,7 @@ export interface ModelConfig {
   model_id: string
   key_hint: string | null
   base_url: string | null
+  url_mode: 'base_url' | 'full_url'
   is_system: boolean
 }
 

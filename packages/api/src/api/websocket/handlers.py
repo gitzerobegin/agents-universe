@@ -252,12 +252,13 @@ async def _handle_message(
             tier_models: dict[str, dict] = {}
             azure_configs_missing_endpoint: set[str] = set()
 
-            def _build_cred(provider: str, plain: str, base_url: str | None = None, model_id: str | None = None) -> dict:
+            def _build_cred(provider: str, plain: str, base_url: str | None = None, model_id: str | None = None, url_mode: str = "base_url") -> dict:
                 cred: dict = {"api_key": plain, "ssl_verify": _ssl_verify}
                 if provider == "azure_openai":
                     cred["endpoint"] = (base_url or "").strip()
                 elif base_url:
                     cred["base_url"] = base_url.strip()
+                    cred["url_mode"] = url_mode
                 if model_id:
                     cred["model"] = model_id
                 return cred
@@ -275,7 +276,7 @@ async def _handle_message(
                         if mc.provider == "azure_openai" and not (mc.base_url or "").strip():
                             azure_configs_missing_endpoint.add(mc.config_id)
                             continue
-                        credentials[mc.config_id] = _build_cred(mc.provider, plain, base_url=mc.base_url, model_id=mc.model_id)
+                        credentials[mc.config_id] = _build_cred(mc.provider, plain, base_url=mc.base_url, model_id=mc.model_id, url_mode=mc.url_mode)
                         tier_models[mc.config_id] = {"provider": mc.provider, "model": mc.model_id}
                     except Exception:
                         _log.warning("Failed to decrypt model config %s for user %s", mc.config_id, user_id, exc_info=True)

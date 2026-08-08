@@ -39,8 +39,9 @@ class AnthropicClaudeProvider(LLMProvider):
     and base_url pointing to the gateway — uses raw httpx (no botocore).
     """
 
-    def __init__(self, api_key: str, model: str = "claude-sonnet-4-6", base_url: str | None = None, ssl_verify: bool = False) -> None:
+    def __init__(self, api_key: str, model: str = "claude-sonnet-4-6", base_url: str | None = None, ssl_verify: bool = False, url_mode: str = "base_url") -> None:
         self._model = model
+        self._url_mode = url_mode
         self._is_gateway = bool(base_url and "api.anthropic.com" not in base_url)
         self._api_key = api_key
         self._base_url = (base_url or "").rstrip("/")
@@ -238,7 +239,10 @@ class AnthropicClaudeProvider(LLMProvider):
         self, messages: list[Message], tools: list[ToolDefinition] | None,
         max_tokens: int, temperature: float,
     ) -> CompletionResult:
-        url = f"{self._base_url}/model/{self._model}/invoke"
+        if self._url_mode == "full_url":
+            url = self._base_url
+        else:
+            url = f"{self._base_url}/model/{self._model}/invoke"
         payload = self._gateway_payload(messages, tools, max_tokens, temperature)
         resp = await self._http.post(url, headers=self._gateway_headers(), json=payload)
         resp.raise_for_status()
@@ -249,8 +253,13 @@ class AnthropicClaudeProvider(LLMProvider):
         max_tokens: int, temperature: float,
     ) -> AsyncIterator[StreamChunk]:
         """Stream from the gateway. Tries SSE streaming first, falls back to non-streaming."""
-        url = f"{self._base_url}/model/{self._model}/invoke-with-response-stream"
-        payload = self._gateway_payload(messages, tools, max_tokens, temperature)
+        if self._url_mode == "full_url":
+            url = self._base_url
+            payload = self._gateway_payload(messages, tools, max_tokens, temperature)
+            payload["stream"] = True
+        else:
+            url = f"{self._base_url}/model/{self._model}/invoke-with-response-stream"
+            payload = self._gateway_payload(messages, tools, max_tokens, temperature)
         headers = self._gateway_headers()
 
         try:
