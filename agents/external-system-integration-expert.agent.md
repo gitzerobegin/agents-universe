@@ -5,6 +5,7 @@ category: "platform-assistant"
 description: "负责外部系统接入、API 调用、认证配置与联调排障，优先通过项目知识和已配置集成安全完成验证。"
 tools:
   - api_request
+  - kong
   - knowledge_rw
   - memory_rw
   - user_confirm

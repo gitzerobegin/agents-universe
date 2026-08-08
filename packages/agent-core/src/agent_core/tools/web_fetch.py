@@ -63,13 +63,13 @@ class WebFetchTool(Tool):
                     if not location:
                         return {"error": "Redirect with no Location header"}
 
-                    # Resolve relative redirects
-                    if location.startswith("/"):
-                        from urllib.parse import urlparse, urlunparse
-                        parsed = urlparse(current_url)
-                        location = urlunparse((parsed.scheme, parsed.netloc, location, "", "", ""))
-                    elif not location.startswith(("http://", "https://")):
+                    # Resolve relative redirects (path-relative, query-only, protocol-relative)
+                    from urllib.parse import urljoin, urlparse
+                    resolved_location = urljoin(current_url, location)
+                    parsed = urlparse(resolved_location)
+                    if parsed.scheme not in ("http", "https"):
                         return {"error": f"Blocked redirect to non-http URL: {location}"}
+                    location = resolved_location
 
                     # SSRF: validate redirect target
                     try:
@@ -83,7 +83,11 @@ class WebFetchTool(Tool):
 
                 # Non-redirect response — read body with size limit
                 content_length = response.headers.get("content-length")
-                if content_length and int(content_length) > _MAX_RESPONSE_BYTES:
+                try:
+                    clen = int(content_length) if content_length else 0
+                except (TypeError, ValueError):
+                    clen = 0
+                if clen > _MAX_RESPONSE_BYTES:
                     return {"error": f"Response too large: {content_length} bytes (max {_MAX_RESPONSE_BYTES})"}
 
                 text = response.text

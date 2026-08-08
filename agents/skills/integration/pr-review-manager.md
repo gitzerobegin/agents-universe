@@ -58,7 +58,7 @@ If the user does not provide a specific PR anchor and instead says `review ä»“åº
 2. If the user explicitly asks for PRs that need their review, first resolve the current login with `github(operation="get_user")`.
 3. If the user asks for the current user's open / opening PRs or PRs that need their review, first resolve the current login with `github(operation="get_user")`, then prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` using the resolved login.
 4. Only use the author queue when the user explicitly says PRs created/authored by the current user; then prefer `github(operation="list_prs", author="<login>", state="open", all_repos=true)`.
-5. If the reviewer wrapper is unavailable, fall back to GitHub search with `is:open is:pr review-requested:<login> archived:false` (substituting the resolved login). If the explicit author wrapper is unavailable, fall back to GitHub search with `is:open is:pr author:<login> archived:false`.
+5. If `list_prs` with the reviewer filter errors or is unsupported by the server, fall back to GitHub search with `is:open is:pr review-requested:<login> archived:false` (substituting the resolved login). If `list_prs` with the author filter errors, fall back to GitHub search with `is:open is:pr author:<login> archived:false`.
 6. Run this skill on each PR in the queue one by one rather than only returning the PR list.
 7. If no PR matches, explicitly return `No findings; no open PRs in the current remote repository.`, `No findings; no pending review PRs for the current reviewer.`, or `No findings; no open PRs authored by the current user.` according to the requested queue.
 
@@ -90,7 +90,6 @@ When the input is not a single PR but a repo-level review:
 3. Then use `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` so the queue result is already executable for later detail, approval, and merge commands.
 4. If the target is the current user's open / opening PRs across repositories, treat it as the review-requested queue: resolve the current login via `github(operation="get_user")` first, then use `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)`. Only filter by author when the user explicitly asks for PRs authored/created by the current user.
 5. Run the subsequent review steps only on the matched PRs.
-4. Run the subsequent review steps only on the matched PRs.
 
 ### Step 1: Inventory the PR Basics
 

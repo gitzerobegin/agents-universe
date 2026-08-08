@@ -86,6 +86,8 @@ class JiraTool(Tool):
         token = await get_token(context, "jira")
         email = await get_token_optional(context, "jira:email") or ""
         base_url = context.cfg("ATLASSIAN_BASE_URL")
+        if not base_url:
+            raise ToolAuthError("jira", "ATLASSIAN_BASE_URL is not configured — set it in Settings → Integrations → Jira")
         jira_path = context.cfg("JIRA_BASE_PATH")
         auth_type = context.cfg("ATLASSIAN_AUTH_TYPE", "basic")
         http = ensure_http_client(context, target_url=base_url)

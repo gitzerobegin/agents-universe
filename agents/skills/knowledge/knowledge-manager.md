@@ -245,6 +245,8 @@ When a project needs third-party system access (issue tracker, source control, A
 2. Save to project-scoped personal memory: `memory_rw(operation="save", memory_type="project_setting", key="...", value="...", domain="...")`.
 3. Do NOT write customer-specific config into `knowledge/environment/environment.md` or any framework template.
 
+**Exception — Kong base URL:** the `kong` tool parses its base URL from the env block of `knowledge/environment/environment.md` (keys like `KONG_BASE_URL_DEV`, `KONG_BASE_URL_UAT`). It does not read personal memory or env vars. So for Kong only, write those keys into `knowledge/environment/environment.md` with `knowledge_rw` — do not store them in personal memory.
+
 ### Third-party API endpoint catalogs
 
 For stable integration definitions (base URLs, allowed hosts, auth types, endpoint catalogs), update `integrations/custom-api.md` using `knowledge_rw`. This is shared project knowledge that helps all agents understand how to call the system.

@@ -125,7 +125,7 @@ class ConfluenceTool(Tool):
         email = await get_token_optional(context, "jira:email") or ""
         base_url = context.cfg("CONFLUENCE_BASE_URL") or context.cfg("ATLASSIAN_BASE_URL")
         if not base_url:
-            raise ToolAuthError("confluence", "ATLASSIAN_BASE_URL is not configured — set it in .env")
+            raise ToolAuthError("confluence", "ATLASSIAN_BASE_URL is not configured — set it in Settings → Integrations → Jira/Confluence")
         conf_path = context.cfg("CONFLUENCE_BASE_PATH")
         auth_type = context.cfg("ATLASSIAN_AUTH_TYPE", "basic")
         http = ensure_http_client(context, target_url=base_url)

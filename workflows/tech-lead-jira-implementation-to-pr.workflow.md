@@ -27,10 +27,8 @@ Use this workflow when the Tech Lead implements a Jira issue and delivers a pull
 
 For each repository, in this order:
 
-1. Run `git_repo(operation="status")` as the clean gate.
-2. Check out `main`.
-3. Pull exactly with `git pull --ff-only origin main`. A non-fast-forward result blocks the repository.
-4. Create or reuse exactly `feature/{JIRA}` from the updated `main`.
+1. Run `git_repo(operation="status", repository="<owner/repo>")` as the clean gate.
+2. Prepare the feature branch with `git_repo(operation="branch_prepare", repository="<owner/repo>", branch="feature/{JIRA}")`. This tool fetches latest `main`, creates or reuses the feature branch, and handles the fast-forward update automatically. A non-fast-forward result blocks the repository.
 
 Never use a user-name branch. Never force-update `main`.
 
@@ -51,11 +49,10 @@ Never use a user-name branch. Never force-update `main`.
 
 Before opening a PR:
 
-1. Fetch the latest `origin/main` and remote `feature/{JIRA}`.
-2. Merge the latest main and remote feature normally into the local feature branch. Resolve conflicts explicitly. Never rebase.
-3. Run the final applicable tests with the same failure classification. `environment-blocked` must be disclosed; compilation, assertion, and unknown failures block the PR.
-4. Push with an ordinary non-force push. Never use `--force`, `--force-with-lease`, or rebase on `main` or a shared branch. If push is rejected, stop and report divergence.
-5. Call `github(operation="create_pr", head_branch="feature/{JIRA}", base_branch="main")` only after a successful push.
+1. Synchronize the feature branch with `git_repo(operation="sync_branch", repository="<owner/repo>", branch="feature/{JIRA}")`. This tool fetches `origin/main` and `origin/feature/{JIRA}`, merges them into the local feature branch, and reports conflicts explicitly. Resolve conflicts manually if reported, then re-run sync. Never rebase.
+2. Run the final applicable tests with the same failure classification. `environment-blocked` must be disclosed; compilation, assertion, and unknown failures block the PR.
+3. Push with `git_repo(operation="push", repository="<owner/repo>", branch="feature/{JIRA}")`. Never use `--force`, `--force-with-lease`, or rebase on `main` or a shared branch. If push is rejected, run sync_branch again and retry.
+4. Call `github(operation="create_pr", head_branch="feature/{JIRA}", base_branch="main")` only after a successful push.
 
 If create_pr returns HTTP 422, the GitHub tool must query open PRs by exact `owner:head` and `base`. Return `already_exists` only for one match; return an explicit error for zero or multiple matches.
 

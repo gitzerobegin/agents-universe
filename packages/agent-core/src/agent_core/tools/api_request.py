@@ -183,6 +183,7 @@ class ApiRequestTool(Tool):
                 "type": "string",
                 "enum": ["project", "user"],
                 "default": "project",
+                "description": "Secret lookup scope: 'project' checks project secrets then user tokens; 'user' checks user tokens only",
             },
             "auth_header_name": {
                 "type": "string",
@@ -292,7 +293,7 @@ class ApiRequestTool(Tool):
             resolved_path = resolved_path.replace(f"{{{key}}}", str(value))
         try:
             resolved_path = resolved_path.format(**path_params)
-        except (KeyError, IndexError):
+        except (KeyError, IndexError, ValueError):
             pass
 
         full_url = base_url.rstrip("/") + "/" + resolved_path.lstrip("/")
@@ -335,7 +336,11 @@ class ApiRequestTool(Tool):
         secret: str | None = None
         if auth_type != "none" and secret_ref:
             from ._auth import get_secret_optional
-            secret = await get_secret_optional(context, secret_ref, environment=environment)
+            if params.get("secret_scope", "project") == "user":
+                from ._auth import get_token_optional
+                secret = await get_token_optional(context, secret_ref)
+            else:
+                secret = await get_secret_optional(context, secret_ref, environment=environment)
             if secret is None:
                 session = getattr(context, "session", None)
                 if session:

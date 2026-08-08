@@ -79,10 +79,19 @@ class ImageAnnotatorTool(Tool):
     }
 
     async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
-        image_path = params["image_path"]
+        project_root = Path(context.project_fs_path).resolve()
 
-        if not Path(image_path).is_absolute():
-            image_path = str(Path(context.project_fs_path) / image_path)
+        # Resolve the source image and enforce it stays inside the project workspace
+        image_path = params["image_path"]
+        raw_path = Path(image_path)
+        if not raw_path.is_absolute():
+            raw_path = project_root / raw_path
+        try:
+            resolved = raw_path.resolve()
+            resolved.relative_to(project_root)
+        except (OSError, ValueError):
+            return {"error": f"Image path must be inside the project workspace: {image_path}"}
+        image_path = str(resolved)
 
         if not Path(image_path).exists():
             return {"error": f"Image not found: {image_path}"}
@@ -212,11 +221,24 @@ class ImageAnnotatorTool(Tool):
 
         result_img = Image.alpha_composite(canvas, overlay).convert("RGB")
 
-        # Determine output path
+        # Determine output path — default to the conversation media dir so the
+        # returned /api/media URL actually resolves. Any explicit output path
+        # must stay inside the project workspace.
         output_path = params.get("output_path")
         if not output_path:
-            stem = Path(image_path).stem
-            output_path = str(Path(image_path).parent / f"{stem}-annotated.png")
+            media_dir = Path(context.conversation_media_dir)
+            media_dir.mkdir(parents=True, exist_ok=True)
+            output_path = str(media_dir / f"{Path(image_path).stem}-annotated.png")
+        else:
+            out = Path(output_path)
+            if not out.is_absolute():
+                out = project_root / out
+            try:
+                out = out.resolve()
+                out.relative_to(project_root)
+            except (OSError, ValueError):
+                return {"error": f"Output path must be inside the project workspace: {output_path}"}
+            output_path = str(out)
 
         try:
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)

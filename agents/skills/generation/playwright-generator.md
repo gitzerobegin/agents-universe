@@ -1,6 +1,6 @@
 ---
 slug: "generation/playwright-generator"
-description: "Convert structured test cases into executable Playwright scripts"
+description: "Convert structured test cases into executable Playwright scripts via the test_generator tool"
 ---
 
 # Skill: Playwright Generator
@@ -10,17 +10,35 @@ Ensure `workflows/test-artifact-and-jira-conventions.workflow.md` is loaded. If 
 ## Triggers
 
 - The orchestration flow enters the `generate-spec` stage.
-- A `TestDesignResult` already exists.
+- A structured test design (test cases with title, steps, expected results) already exists.
+
+## Generation
+
+Call the `test_generator` tool — it generates executable Playwright specs directly:
+
+```json
+test_generator(
+  operation="generate_spec",
+  issue_key="PROJ-456",
+  test_cases=[{"title": "...", "steps": ["..."], "expected_results": ["..."]}, ...]
+)
+```
+
+The tool performs the following automatically:
+
+1. Writes one spec file at `tests/generated/{slug}.spec.ts`, where `{slug}` is the issue key lowercased with non-alphanumeric characters replaced by `-` (e.g. `PROJ-456` → `proj-456.spec.ts`).
+2. Creates the `tests/` scaffold if missing (`package.json` with `@playwright/test`, `playwright.config.ts`, `tsconfig.json`).
+3. Adds a focused npm script `test:{slug}` to `tests/package.json` (e.g. `test:proj-456`).
+4. Generates a **self-contained** spec: it imports only `@playwright/test`, embeds a login helper (unless `include_login=false`), groups cases with `test.describe('{issue_key}')`, and renders each case as a `test(...)` block with step actions and assertions. There is no framework runtime wrapper — do not import anything from `src/orchestration` or call functions like `runGeneratedCase`; they do not exist.
 
 ## Generation Principles
 
-1. Each case maps to one `test()` block.
-2. The generated spec filename under `tests/**` must append a concise English suffix after the issue key: `{issue-key}-{case.fileNameEnglishDescription}.spec.ts`. This rule is for test case filenames only, not Jira card titles or Playwright `test(...)` titles.
-3. Use `test.describe()` to group by issue key.
-4. Import the framework runtime wrapper (`runGeneratedCase`) by default.
-5. Use Playwright annotations to record the Jira key and case id.
-6. Wrap page operations from the steps in `test.step()`.
-7. Prefer selectors based on role, label, or text, and avoid CSS classes.
+1. Each test case in `test_cases` maps to one `test()` block.
+2. The tool derives the filename from `issue_key` — no manual filename suffix.
+3. Provide `steps` as natural-language actions ("navigate to ...", "click ...", "fill ...", "select ..."). The tool converts them into best-effort Playwright actions; review the generated spec and tighten selectors where the heuristic falls short.
+4. Provide `expected_results` as expectations ("... is visible", "URL contains ...", "text contains ...") so the tool can emit assertions.
+5. Set `output_dir` only when the project convention differs from `tests/generated`.
+6. If the product login flow is exercised inside each case instead, pass `include_login=false`.
 
 ## Selector Strategy (Reference Knowledge)
 
@@ -38,50 +56,17 @@ If knowledge does not contain the selector yet, generate a TODO comment:
 await page.locator('[data-testid="???"]').click();
 ```
 
-## Output Location
-
-- File path: `tests/generated/{issue-key}.spec.ts`
-- Filenames must be lowercase and joined with `-`.
-- Evidence filenames should include `case-id + scenario slug` by default. Do not generate generic names such as `page`, `step`, or `video`.
-
 ## Local Execution Command
 
-When validating generated tests, use the `shell` tool to run Playwright:
-
-```json
-shell(command="npm run test:<issue-slug> -- --project <project-key> --timeout <milliseconds>", cwd="tests")
-```
-
-Run from `tests`, where the project's local `package.json`, `package-lock.json`, and
-`playwright.config.ts` are authoritative. The project must declare and install the
-local `@playwright/test` package; generated specs import it directly.
+Run from the project `tests/` directory, where the local `package.json`, `package-lock.json`, and `playwright.config.ts` are authoritative. The project must declare and install the local `@playwright/test` package; generated specs import it directly.
 
 Command priority (use the first that applies):
-1. `npm run test:<issue-slug>` — preferred; uses the focused script the generator wrote.
-2. `npm test -- generated/<spec>.spec.ts` — for any spec without a dedicated script.
-3. `npm run typecheck` — verify TypeScript before running.
 
-Do **not** use bare `npx playwright test`: `playwright` (no `/test`) is a different
-package that lacks the `test` subcommand. Do not call `./node_modules/.bin/playwright`
-directly; the shell tool restricts commands to `npm` and `npx` prefixes.
+1. `shell(command="npm run test:{slug}", cwd="tests")` — preferred; uses the focused script the generator wrote.
+2. `shell(command="npm test -- generated/{slug}.spec.ts", cwd="tests")` — for any spec without a dedicated script.
+3. `shell(command="npm run typecheck", cwd="tests")` — verify TypeScript before running.
 
-For focused Playwright debugging, use the project's own Playwright config from the project directory.
-
-## Template Structure
-
-```typescript
-import { expect, test } from '@playwright/test';
-import { runGeneratedCase, writeLocatorFocusTemplate } from '../../src/orchestration/playwrightRuntime.js';
-
-test.describe('{ISSUE-KEY} {summary}', () => {
-  test('{case.title}', async ({ page }, testInfo) => {
-    await runGeneratedCase({ page, testInfo, issueKey: '{issue.key}', testCase: generatedCase });
-    // expected results / optional evidence helper...
-  });
-});
-```
-
-Runtime helper functions must not be embedded inside `tests/generated`. Generated specs should keep only a thin wrapper and the case steps, while shared runtime logic stays in `src/orchestration`.
+Do **not** use bare `npx playwright test`: `playwright` (no `/test`) is a different package that lacks the `test` subcommand.
 
 ## Learning Feedback
 

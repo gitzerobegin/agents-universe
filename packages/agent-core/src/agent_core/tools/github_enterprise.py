@@ -65,7 +65,14 @@ class GitHubEnterpriseTool(Tool):
             return {"error": str(e)}
 
         base_url = context.cfg("GIT_BASE_URL").rstrip("/")
+        if not base_url:
+            return {"error": "GIT_BASE_URL is not configured — set it in Settings → Integrations → Git"}
         api_path = context.cfg("GIT_API_BASE_PATH", "/api/v3")
+        if base_url in ("https://github.com", "http://github.com", "www.github.com", "github.com"):
+            # Public GitHub: the API lives at api.github.com and paths are
+            # relative to it — no /api/v3 prefix, unlike GitHub Enterprise.
+            base_url = "https://api.github.com"
+            api_path = ""
         api_url = f"{base_url}{api_path}"
         http = ensure_http_client(context, target_url=base_url)
         headers = {"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}

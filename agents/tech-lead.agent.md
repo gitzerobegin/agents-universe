@@ -91,7 +91,7 @@ When the task involves review, approval, merge, batch-processing an author's PRs
 
 #### GitHub API Pattern
 
-- Host: configured via `GIT_BASE_URL` in project settings or environment config (e.g. `https://github.com` for public GitHub, or a GitHub Enterprise Server host). The Git host comes from project settings or environment config — never hardcode it here.
+- Host: injected automatically into the `github` tool from Settings → Integrations → Git (e.g. `https://github.com` for public GitHub, or a GitHub Enterprise Server host). Never read it from knowledge files or environment variables, and never hardcode it here.
 - API base: `/api/v3` for GitHub Enterprise Server; omit for public GitHub (uses `https://api.github.com`).
 - Authentication is handled automatically by the `github` tool via the project's `git` secret (Settings → Integrations). Never call `git credential-manager` via shell — it blocks on interactive prompts on Windows.
 - Auth header format: `Authorization: token <redacted>`

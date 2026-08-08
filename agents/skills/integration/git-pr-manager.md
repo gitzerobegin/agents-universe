@@ -1,6 +1,6 @@
 ---
 slug: "integration/git-pr-manager"
-description: "Discover, inspect, approve, and merge GitHub Enterprise pull requests with local wrapper commands and API-backed metadata. Use when the task asks to list PRs, inspect a PR diff, find PRs for a person or reviewer, check open PR queues, approve a PR, merge a PR, or gather PR evidence before review, approve, or merge."
+description: "Discover, inspect, approve, and merge GitHub Enterprise pull requests via the github tool with API-backed metadata. Use when the task asks to list PRs, inspect a PR diff, find PRs for a person or reviewer, check open PR queues, approve a PR, merge a PR, or gather PR evidence before review, approve, or merge."
 ---
 
 # Skill: Git PR Manager
@@ -77,7 +77,7 @@ Tool behavior:
 
 2. **`git_repo` tool for local repository state**
   - Use `git_repo(operation="status", repository="<repo>")` to get current branch
-  - Use `github(operation="get_repo_info", repository="<owner/repo>")` to get default branch and remote URL
+  - Use `github(operation="get_repo_info", repository="<owner/repo>")` to get the default branch and repository metadata
   - Never use `shell(command="git remote get-url origin")` — the clone URL contains an embedded token and will leak credentials in shell output.
 
 3. **Enterprise Git platform as a supplement**
@@ -168,8 +168,7 @@ Before merge, confirm at least:
 - the user explicitly requested merge
 - `state == open`
 - `draft == false`
-- `mergeable == true` when the detail endpoint exposes it
-- `mergeable_state` is recorded
+- `mergeable == true` when the detail endpoint exposes it (may be `null` while the mergeability check is still pending)
 - repository permissions and strategy constraints have been checked when merge permission is uncertain
 
 Use the PR detail result as the main pre-merge source, then select `merge`, `squash`, or `rebase` according to the user's request or repository policy.
