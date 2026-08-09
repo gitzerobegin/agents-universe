@@ -8,31 +8,35 @@ title: Project Background
 
 # Project Background
 
+> This template applies to any project type, not limited to software development.
+> Fill the sections below with your project's specific information.
+
 ## Business Goals
 
-(to be filled)
+(What does this project aim to achieve? What problem does it solve?)
 
-## User Roles
+## Participants & Roles
 
-(to be filled)
+(Who is involved? What are their responsibilities and collaboration relationships?)
 
-## System Boundaries
+## Scope & Boundaries
 
-(to be filled)
+(What is in scope and out of scope? This could be system boundaries for software
+projects, or project/responsibility boundaries for any other domain.)
 
-## Main Business Flows
+## Key Processes
 
-### Flow A
+### Process A
 
-- Entry:
-- Key states:
-- External deps:
-- Outcome:
+- Trigger / Entry:
+- Key steps / states:
+- External dependencies:
+- Output / Outcome:
 
 ## Special Scenarios
 
-(configuration-driven branches, multi-tenant differences, special rules)
+(configuration-driven branches, regional differences, special rules, edge cases)
 
-## External Outputs
+## Outputs & Deliverables
 
-(report dirs, shared drives, notifications, third-party callbacks)
+(reports, files, products, documents, notifications, third-party callbacks - whatever the project produces)

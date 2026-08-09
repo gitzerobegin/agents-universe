@@ -41,6 +41,7 @@ For routine knowledge updates, use the `knowledge_rw` tool to read and write Mar
 2. **Execution feedback**: extracted from diffs after the user corrects generated code
 3. **Design insights**: taken from `designInsights` output by `test-designer`
 4. **Manual additions**: the user edits knowledge files directly
+5. **Guided acquisition**: collected through structured interviews by the `project-customization-expert` agent, who asks the user questions and writes structured knowledge files based on the answers
 
 ## Update Rules
 
@@ -63,6 +64,13 @@ Scoping reminder:
 ### Retirement
 - Mark entries that have not been referenced for more than 90 days as `[stale]`.
 - Delete them only after user confirmation.
+
+### Template Pruning
+When a project is not a software/testing project, some template files may be irrelevant.
+- Do NOT delete them silently. Instead, add `status: not_applicable` to frontmatter and note the reason in the body.
+- Use `user_confirm` before marking any file as not_applicable.
+- If a template can be repurposed (e.g., `test-patterns` -> `quality-checklist`), rewrite its content while keeping the slug.
+- Always record pruning decisions in `system/history`.
 
 ## Hierarchy Management
 
@@ -109,10 +117,11 @@ tags: [api, users]
 
 ### When to Create an Index (Trigger Conditions)
 
-1. **File size exceeds ~2000 words**: A flat file has grown too large. Split into an index summary + detail files per sub-topic.
+1. **Primary file exceeds ~500 words**: A main (non-detail) file is loaded into context every turn. Keep it concise - split into an index summary + detail files when it grows beyond 500 words.
 2. **4+ distinct sub-topics in one file**: Sections that could be independently referenced warrant their own detail files.
-3. **5+ related files in a category**: A directory accumulates many related flat files — introduce an index for navigation.
+3. **5+ related files in a category**: A directory accumulates many related flat files - introduce an index for navigation.
 4. **Selective loading is needed**: Agents frequently load a file but only use a subset of its content.
+5. **Total primary files exceed 12**: When a project has more than 12 non-detail files, consider merging related files or demoting low-frequency files to `knowledge_level: detail` with a parent index.
 
 Do NOT create hierarchy preemptively. Prefer flat files until a trigger condition is met.
 
