@@ -36,11 +36,27 @@ def _get_shell() -> list[str] | None:
 _SHELL_ARGS = _get_shell()
 
 
-def _build_env(context: ToolContext) -> dict[str, str]:
+def redact_secrets(text: str, secrets: dict[str, str]) -> str:
+    """Replace each resolved secret value with '[REDACTED:<ENV_NAME>]'.
+
+    Exact substring match only. Applied AFTER decode and BEFORE truncation so
+    a secret straddling the _MAX_OUTPUT boundary is fully masked. There is no
+    minimum-length guard: over-redaction garbles output but never leaks,
+    under-redaction is a leak. Base64/escaped variants are out of scope.
+    """
+    for name, value in secrets.items():
+        if value:
+            text = text.replace(value, f"[REDACTED:{name}]")
+    return text
+
+
+def _build_env(context: ToolContext, *, extra: dict[str, str] | None = None) -> dict[str, str]:
     """Build subprocess environment with JAVA_HOME/bin on PATH.
 
     Uses safe_env() to strip credential-like keys (SECRET_KEY, DB URLs,
-    etc.) so LLM-generated commands cannot exfiltrate secrets.
+    etc.) so LLM-generated commands cannot exfiltrate secrets. `extra` is
+    merged AFTER the strip — it carries vault-resolved secrets whose plaintext
+    never enters the LLM context (injected only into the subprocess env).
     """
     env = context.safe_env()
     java_home = env.get("JAVA_HOME", "")
@@ -49,7 +65,43 @@ def _build_env(context: ToolContext) -> dict[str, str]:
         path = env.get("PATH", "")
         if java_bin not in path.split(os.pathsep):
             env["PATH"] = java_bin + os.pathsep + path
+    if extra:
+        env.update(extra)
     return env
+
+
+async def _resolve_env_refs(
+    context: ToolContext, env_refs: dict[str, dict]
+) -> tuple[dict[str, str] | None, list[str], str | None]:
+    """Resolve env_refs (env name -> {ref, scope, environment}) against the vault.
+
+    Returns (resolved, missing, error). scope='user' reads user_tokens only;
+    scope='project' reads project_secrets with user_tokens fallback (parity
+    with api_request). Fail-fast: any missing ref blocks the command — a
+    partial credential-free run would produce misleading results. A missing
+    db_session degrades naturally to a missing ref (get_*_optional -> None).
+    """
+    from ._auth import get_secret_optional, get_token_optional
+
+    resolved: dict[str, str] = {}
+    missing: list[str] = []
+    for env_name, spec in env_refs.items():
+        if not isinstance(spec, dict) or not isinstance(spec.get("ref"), str) or not spec["ref"]:
+            return None, [], f"env_refs[{env_name!r}] must be an object with a string 'ref'"
+        scope = spec.get("scope", "user")
+        if scope not in ("user", "project"):
+            return None, [], f"env_refs[{env_name!r}].scope must be 'user' or 'project'"
+        if scope == "user":
+            value = await get_token_optional(context, spec["ref"])
+        else:
+            value = await get_secret_optional(context, spec["ref"], environment=spec.get("environment"))
+        if value is None:
+            missing.append(spec["ref"])
+        else:
+            resolved[env_name] = value
+    if missing:
+        return None, missing, None
+    return resolved, [], None
 
 
 # Allowlist of safe commands
@@ -69,7 +121,9 @@ class ShellTool(Tool):
     description = (
         "Run shell commands (bash) in a restricted environment. "
         "Allowed: git, ls, cat, grep, find, jq, echo, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
-        "Blocked: rm -rf, sudo, curl, wget, pip install."
+        "Blocked: rm -rf, sudo, curl, wget, pip install. "
+        "Secrets injected via env_refs are resolved server-side and never appear in returned output; "
+        "the command fails without running if any referenced secret is missing."
     )
     parameters = {
         "type": "object",
@@ -79,6 +133,30 @@ class ShellTool(Tool):
             "timeout_seconds": {
                 "type": "integer", "default": 30, "minimum": 1, "maximum": 300,
                 "description": "Command timeout in seconds (capped at 300)",
+            },
+            "env_refs": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "ref": {"type": "string", "description": "Vault service_key to resolve (e.g. 'qa:login:password')"},
+                        "scope": {
+                            "type": "string", "enum": ["user", "project"], "default": "user",
+                            "description": "'user' = user key vault (user_tokens); 'project' = project secrets with user_tokens fallback",
+                        },
+                        "environment": {
+                            "type": "string",
+                            "description": "Environment qualifier, used with scope='project'",
+                        },
+                    },
+                    "required": ["ref"],
+                },
+                "description": (
+                    "Resolve vault secrets into subprocess env vars, e.g. "
+                    '{"APP_PASSWORD": {"scope": "user", "ref": "qa:login:password"}}. '
+                    "Resolved plaintext values are redacted from all returned output. "
+                    "The command fails without running if any ref is missing."
+                ),
             },
         },
         "required": ["command"],
@@ -125,11 +203,30 @@ class ShellTool(Tool):
                 return {"error": "Working directory must be within project scope"}
             cwd = str(cwd_path)
 
+        # Resolve vault secrets into the subprocess env BEFORE any side effects
+        # (npm install) — a command with missing refs must never run, even
+        # partially. Resolved values never enter the LLM context.
+        env_refs = params.get("env_refs")
+        resolved_env: dict[str, str] = {}
+        if env_refs:
+            resolved_env, missing, ref_error = await _resolve_env_refs(context, env_refs)
+            if ref_error:
+                return {"error": ref_error}
+            if missing:
+                return {
+                    "error": (
+                        "env_refs unresolved — missing vault secrets: "
+                        f"{missing}. Ask the user to save them (user_confirm "
+                        "secret mode or secret_vault save), then retry the command."
+                    ),
+                    "missing_service_keys": missing,
+                }
+
         # Auto-install Node.js dependencies when running npx/npm commands
         # in a directory that has package.json but no usable node_modules.
-        install_error = await self._ensure_node_deps(command, cwd)
+        install_error = await self._ensure_node_deps(command, cwd, context)
         if install_error:
-            return {"error": install_error}
+            return {"error": redact_secrets(install_error, resolved_env)}
 
         # Inject npm cache env to avoid /.npm permission errors in containers.
         try:
@@ -137,7 +234,7 @@ class ShellTool(Tool):
         except OSError as exc:
             return {"error": f"Failed to prepare npm cache: {exc}"}
 
-        env = _build_env(context)
+        env = _build_env(context, extra=resolved_env or None)
         try:
             if _SHELL_ARGS:
                 proc = await asyncio.create_subprocess_exec(
@@ -164,8 +261,12 @@ class ShellTool(Tool):
             await proc.wait()
             return {"error": f"Command timed out after {timeout_value}s"}
 
-        stdout_str = stdout.decode(errors="replace")[:_MAX_OUTPUT]
-        stderr_str = stderr.decode(errors="replace")[:_MAX_OUTPUT]
+        stdout_text = stdout.decode(errors="replace")
+        stderr_text = stderr.decode(errors="replace")
+        # Redact BEFORE truncation so a secret straddling the _MAX_OUTPUT
+        # boundary is fully masked, then truncate.
+        stdout_str = redact_secrets(stdout_text, resolved_env)[:_MAX_OUTPUT]
+        stderr_str = redact_secrets(stderr_text, resolved_env)[:_MAX_OUTPUT]
         if proc.returncode != 0:
             _log.warning("shell command failed (exit=%d): %r\nstderr: %s", proc.returncode, command, stderr_str[:500])
         return {
@@ -189,7 +290,7 @@ class ShellTool(Tool):
                 command = f"npm_config_cache={cache_dir} {command}"
         return command
 
-    async def _ensure_node_deps(self, command: str, cwd: str) -> str | None:
+    async def _ensure_node_deps(self, command: str, cwd: str, context: ToolContext) -> str | None:
         """Install and validate local Node dependencies before running a command.
 
         npm's bin links are intentionally left enabled in Linux containers.  The
