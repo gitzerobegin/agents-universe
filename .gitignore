@@ -67,3 +67,6 @@ Thumbs.db
 
 # Alembic compiled
 packages/api/alembic/__pycache__/
+
+# Local dev startup script (machine-specific overrides)
+/dev-start.ps1

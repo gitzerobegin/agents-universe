@@ -151,7 +151,7 @@ async def sync_agents_dir(
 
     # Remove managed rows whose definition files no longer exist.
     scope_q = select(Agent).where(
-        Agent.project_id == project_id if project_id is not None else Agent.is_system.is_(True)
+        Agent.project_id == project_id if project_id is not None else Agent.is_system == True  # noqa: E712
     )
     if synced:
         scope_q = scope_q.where(Agent.slug.notin_(synced))
