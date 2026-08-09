@@ -54,7 +54,7 @@ PR review can accept any of the following anchors:
 
 If the user does not provide a specific PR anchor and instead says `review 仓库里的 PR` or `看哪些 PR 需要我 review`, enter `review-queue` mode:
 
-1. If the user asks for all open PRs in the current repository, or says `review 仓库里的 PR`, first fetch all open PRs from the current remote repository.
+1. If the user asks for all open PRs in the current repository, or says `review 仓库里的 PR`, first check the local workspace with `git_repo(operation="list_repos")` and `git_repo(operation="status", repository="<repo>")` to establish the repository anchor and local checkout state, then fetch all open PRs from the current remote repository.
 2. If the user explicitly asks for PRs that need their review, first resolve the current login with `github(operation="get_user")`.
 3. If the user asks for the current user's open / opening PRs or PRs that need their review, first resolve the current login with `github(operation="get_user")`, then prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` using the resolved login.
 4. Only use the author queue when the user explicitly says PRs created/authored by the current user; then prefer `github(operation="list_prs", author="<login>", state="open", all_repos=true)`.

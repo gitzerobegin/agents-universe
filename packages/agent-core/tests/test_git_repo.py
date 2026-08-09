@@ -135,6 +135,44 @@ async def test_both_repository_and_repository_path_rejected(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_status_without_repository_lists_clones(tmp_path):
+    workspace = tmp_path / "ws"
+    bare = _make_bare_remote(tmp_path)
+    _clone_from(bare, workspace / "repos" / "alpha")
+    _clone_from(bare, workspace / "repos" / "beta")
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+    result = await tool.execute({"operation": "status"}, ctx)
+    assert "error" in result
+    assert result["available_repos"] == ["alpha", "beta"]
+    assert "alpha" in result["hint"] and "beta" in result["hint"]
+
+
+@pytest.mark.asyncio
+async def test_status_without_repository_uses_single_clone(tmp_path):
+    workspace = tmp_path / "ws"
+    bare = _make_bare_remote(tmp_path)
+    _clone_from(bare, workspace / "repos" / "solo")
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+    result = await tool.execute({"operation": "status"}, ctx)
+    assert "error" not in result
+    assert result["path"] == "repos/solo"
+
+
+@pytest.mark.asyncio
+async def test_status_without_repository_no_clones(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+    result = await tool.execute({"operation": "status"}, ctx)
+    assert "error" in result
+    assert result["available_repos"] == []
+    assert "list_repos" in result["hint"]
+
+
+@pytest.mark.asyncio
 async def test_clone_rejects_repository_path(tmp_path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
@@ -318,6 +356,75 @@ async def test_branch_prepare_reuses_existing_local_branch(tmp_path):
     )
     assert result.get("status") == "prepared"
     assert result["action"] in {"reused_local", "tracked_remote"}
+
+
+# ---------------------------------------------------------------------------
+# checkout
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_checkout_switches_to_existing_branch(tmp_path):
+    bare = _make_bare_remote(tmp_path)
+    checkout = _clone_from(bare, tmp_path / "ws" / "repos" / "repo")
+    _run("checkout", "-b", "feature/ABC-789", cwd=checkout)
+    _run("checkout", "main", cwd=checkout)
+    workspace = tmp_path / "ws"
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+    result = await tool.execute(
+        {"operation": "checkout", "repository_path": "repos/repo", "branch": "feature/ABC-789"},
+        ctx,
+    )
+    assert result.get("status") == "checked_out"
+    assert result["branch"] == "feature/ABC-789"
+    assert result["path"] == "repos/repo"
+    assert result["head"]
+    assert _run("symbolic-ref", "--short", "HEAD", cwd=checkout) == "feature/ABC-789"
+
+
+@pytest.mark.asyncio
+async def test_checkout_blocks_on_dirty_tree(tmp_path):
+    bare = _make_bare_remote(tmp_path)
+    checkout = _clone_from(bare, tmp_path / "ws" / "repos" / "repo")
+    (checkout / "README.md").write_text("dirty")
+    workspace = tmp_path / "ws"
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+    result = await tool.execute(
+        {"operation": "checkout", "repository_path": "repos/repo", "branch": "main"},
+        ctx,
+    )
+    assert "error" in result
+    assert "dirty" in result.get("error", "").lower() or result.get("status") == "dirty"
+
+
+@pytest.mark.asyncio
+async def test_checkout_requires_branch(tmp_path):
+    bare = _make_bare_remote(tmp_path)
+    _clone_from(bare, tmp_path / "ws" / "repos" / "repo")
+    workspace = tmp_path / "ws"
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+    result = await tool.execute(
+        {"operation": "checkout", "repository_path": "repos/repo"},
+        ctx,
+    )
+    assert "error" in result
+    assert "branch" in result["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_checkout_unknown_branch_fails(tmp_path):
+    bare = _make_bare_remote(tmp_path)
+    _clone_from(bare, tmp_path / "ws" / "repos" / "repo")
+    workspace = tmp_path / "ws"
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+    result = await tool.execute(
+        {"operation": "checkout", "repository_path": "repos/repo", "branch": "no-such-branch"},
+        ctx,
+    )
+    assert "error" in result
 
 
 # ---------------------------------------------------------------------------

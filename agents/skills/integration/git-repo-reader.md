@@ -37,6 +37,7 @@ All local repository operations use the `git_repo` tool. This tool handles token
 ```json
 git_repo(operation="clone", repository="org/repo-name")
 git_repo(operation="clone", repository="org/repo-name", branch="develop")
+git_repo(operation="checkout", repository="repo-name", branch="main")
 git_repo(operation="pull", repository="repo-name")
 git_repo(operation="search", repository="repo-name", query="keyword")
 git_repo(operation="log", repository="repo-name", path="src/module/")
@@ -86,19 +87,21 @@ When you learn about a git repository URL for the first time:
 
 ### Updating an Existing Repository
 
-Before querying history, ensure the local clone is current:
+Before querying history, ensure the local clone is current and on the default branch:
 
 1. Check if the repo exists:
    ```json
    git_repo(operation="list_repos")
    ```
 
-2. If exists, pull latest:
+2. If it exists, switch to `main` and pull latest so local evidence matches the latest remote state:
    ```json
+   git_repo(operation="checkout", repository="repo-name", branch="main")
    git_repo(operation="pull", repository="repo-name")
    ```
+   Checkout and pull require a clean working tree; if either reports a dirty-tree blocker, report it and do not reset, stash, or overwrite user changes.
 
-3. If not exists but URL is known from knowledge, clone it:
+3. If it does not exist but the URL is known from knowledge, clone it:
    ```json
    git_repo(operation="clone", repository="org/repo-name")
    ```

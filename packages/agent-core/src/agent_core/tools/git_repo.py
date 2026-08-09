@@ -63,9 +63,11 @@ def _sanitize_output(text: str, token: str | None) -> str:
 class GitRepoTool(Tool):
     name = "git_repo"
     description = (
-        "Manage workspace-scoped git repositories. Operations: clone, pull, status, search, log, "
-        "show, blame, list_repos, unshallow, branch_create, branch_prepare, sync_branch, commit, "
-        "push. Authentication is injected automatically; force push is not supported."
+        "Manage workspace-scoped git repositories. Operations: clone, checkout, pull, status, "
+        "search, log, show, blame, list_repos, unshallow, branch_create, branch_prepare, "
+        "sync_branch, commit, push. Authentication is injected automatically; force push is not "
+        "supported. Every operation except list_repos requires exactly one of 'repository' or "
+        "'repository_path'."
     )
     parameters = {
         "type": "object",
@@ -73,18 +75,24 @@ class GitRepoTool(Tool):
             "operation": {
                 "type": "string",
                 "enum": [
-                    "clone", "pull", "status", "search", "log", "show", "blame",
-                    "list_repos", "unshallow", "branch_create", "branch_prepare",
-                    "sync_branch", "commit", "push",
+                    "clone", "checkout", "pull", "status", "search", "log", "show",
+                    "blame", "list_repos", "unshallow", "branch_create",
+                    "branch_prepare", "sync_branch", "commit", "push",
                 ],
             },
             "repository": {
                 "type": "string",
-                "description": "Remote owner/repo or a clone name; exclusive with repository_path.",
+                "description": (
+                    "Remote owner/repo or a clone name; exclusive with repository_path. "
+                    "Required for every operation except list_repos."
+                ),
             },
             "repository_path": {
                 "type": "string",
-                "description": "Project-relative existing checkout; exclusive with repository.",
+                "description": (
+                    "Project-relative existing checkout; exclusive with repository. "
+                    "Required for every operation except list_repos."
+                ),
             },
             "branch": {"type": "string"},
             "base": {"type": "string", "description": "Base branch for legacy branch_create."},
@@ -105,6 +113,7 @@ class GitRepoTool(Tool):
     async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         handlers = {
             "clone": self._op_clone,
+            "checkout": self._op_checkout,
             "pull": self._op_pull,
             "status": self._op_status,
             "search": self._op_search,
@@ -127,13 +136,46 @@ class GitRepoTool(Tool):
     def _repos_dir(self, context: ToolContext) -> Path:
         return Path(context.project_fs_path).resolve() / "repos"
 
+    def _cloned_repo_names(self, context: ToolContext) -> list[str]:
+        directory = self._repos_dir(context)
+        if not directory.is_dir():
+            return []
+        return sorted(
+            entry.name
+            for entry in directory.iterdir()
+            if entry.is_dir() and (entry / ".git").exists()
+        )
+
     def _resolve_repo_path(
         self, params: dict[str, Any], context: ToolContext
     ) -> tuple[Path | None, dict[str, Any] | None]:
         repository = params.get("repository")
         repository_path = params.get("repository_path")
         if bool(repository) == bool(repository_path):
-            return None, {"error": "Exactly one of 'repository' or 'repository_path' is required"}
+            if repository_path:
+                return None, {
+                    "error": "Exactly one of 'repository' or 'repository_path' is required"
+                }
+            # The model usually forgot to name the repo. If there is exactly one
+            # clone, use it (no ambiguity); otherwise list the options so it can
+            # retry in one step instead of guessing.
+            available = self._cloned_repo_names(context)
+            if len(available) == 1:
+                return (self._repos_dir(context) / available[0]).resolve(), None
+            error: dict[str, Any] = {
+                "error": "Exactly one of 'repository' or 'repository_path' is required"
+            }
+            error["available_repos"] = available
+            if available:
+                error["hint"] = (
+                    "Retry with 'repository' set to one of: "
+                    + ", ".join(available) + "."
+                )
+            else:
+                error["hint"] = (
+                    "Clone a repository first, or call list_repos to enumerate clones."
+                )
+            return None, error
 
         base = Path(context.project_fs_path).resolve()
         if repository_path:
@@ -342,6 +384,29 @@ class GitRepoTool(Tool):
             "before_sha": before["stdout"].strip(),
             "after_sha": after["stdout"].strip(),
             "output": result["stdout"],
+        }
+
+    async def _op_checkout(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        repo, error = await self._require_repo(params, context)
+        if error:
+            return error
+        branch = params.get("branch", "")
+        if not self._valid_branch(branch):
+            return {"error": "Parameter 'branch' is required for checkout"}
+        clean, status_error = await self._is_clean(repo)
+        if status_error:
+            return status_error
+        if not clean:
+            return {"error": "Checkout blocked: working tree is dirty", "status": "dirty"}
+        result = await self._run_git(["checkout", branch], repo)
+        if "error" in result:
+            return result
+        head = await self._run_git(["rev-parse", "HEAD"], repo)
+        return {
+            "status": "checked_out",
+            "branch": branch,
+            "head": head.get("stdout", "").strip() if "error" not in head else "",
+            "path": self._display(repo, context),
         }
 
     async def _op_status(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:

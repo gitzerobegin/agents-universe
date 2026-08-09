@@ -107,10 +107,10 @@ Increase `timeout_seconds` (up to 300) for Maven/Gradle builds. Shell returns ex
 
 ## git_repo
 
-Clone, pull, branch, commit, push, search, and inspect local repository checkouts scoped to the project workspace. Authentication is injected automatically; force push is not supported.
+Clone, checkout, pull, branch, commit, push, search, and inspect local repository checkouts scoped to the project workspace. Authentication is injected automatically; force push is not supported.
 
 ```
-Operations: clone, pull, status, search, log, show, blame, list_repos, unshallow,
+Operations: clone, checkout, pull, status, search, log, show, blame, list_repos, unshallow,
             branch_create, branch_prepare, sync_branch, commit, push
 
 Inputs (choose one per call):
@@ -120,6 +120,7 @@ Inputs (choose one per call):
 
 Key operations:
   status          — returns branch, head SHA, clean/dirty flag, staged/unstaged/untracked/unmerged file lists
+  checkout        — switch to an existing local branch; requires a clean tree; returns branch and head SHA
   pull            — requires clean tree; uses --ff-only; returns before/after SHA
   branch_prepare  — safe branch creation for Jira delivery:
                     1. dirty-tree gate (stops if uncommitted changes exist)

@@ -186,6 +186,7 @@ When the task is purely review/approve/merge (no implementation), skip this sect
 
 ### Step 1: Define Scope
 
+- **Check the local workspace first**: run `git_repo(operation="list_repos")` to see which repositories are cloned locally, and `git_repo(operation="status", repository="<repo>")` for each relevant checkout to read its current branch and cleanliness. **Update the local code before analysis**: `git_repo(operation="checkout", repository="<repo>", branch="main")` then `git_repo(operation="pull", repository="<repo>")` so local evidence is the latest main. Checkout and pull refuse to run on a dirty tree — report the dirty state as a blocker instead of stashing or resetting.
 - Prefer the current workspace repo remote and user-provided information to locate the target repository.
 - If the current repository does not contain the target PR, escalate to organization-level search.
 - If the user only says "review PRs in the repository," default to checking all open PRs in the remote organization first.
@@ -199,8 +200,9 @@ When the task is purely review/approve/merge (no implementation), skip this sect
 
 ### Step 3: Read Git and Jira Context
 
-- First use `git-pr-manager` to resolve the target PR set, normalize author / branch anchors, and pull the PR's commits, changed files, reviews, comments, and check anchors.
-- Then use `git-repo-reader` when you still need Jira-linked historical changes, linked modules, or regression patterns beyond the live PR diff.
+- **Read the local checkout first** via `git-repo-reader`: `git_repo(operation="list_repos")` + `status` to confirm what is cloned, then `log`/`show`/`search` on the local clone for code evidence. Only what the local clone cannot provide — live PR diff, reviews, comments, checks — comes from the remote.
+- Then use `git-pr-manager` to resolve the target PR set, normalize author / branch anchors, and pull the PR's commits, changed files, reviews, comments, and check anchors from the remote platform.
+- Use `git-repo-reader` again when you still need Jira-linked historical changes, linked modules, or regression patterns beyond the live PR diff.
 - If a Jira key can be identified in the PR, branch, or commits, use `jira-analyzer` to extract the summary, AC, business rules, and requirement boundaries.
 - During review, the Git change surface and Jira requirement must both be present; you must not conclude based on only one side.
 
@@ -242,7 +244,7 @@ When the task is purely review/approve/merge (no implementation), skip this sect
 
 ## Guardrails
 
-1. API first, not pages.
+1. Local checkout first, remote API second, pages never. Before any `github` call, run `git_repo(operation="list_repos")` and read the local clone state; use remote data only for what the local clone cannot provide.
 2. Do not leak credentials.
 3. All remote calls must have timeouts.
 4. Do not perform remote changes such as approval or merge without explicit user authorization.
