@@ -195,6 +195,38 @@ Path: can be absolute or relative to project root.
 - [[system/framework-overview]]
 - [[system/skill-authoring-guide]]
 
+## api_request
+
+Call a customer-configured third-party HTTP API. Authentication is injected server-side from encrypted secrets — plaintext never reaches the LLM.
+
+```
+Inputs:
+  integration_key (required) — integration identifier from integrations/custom-api
+  endpoint_key     — named endpoint in the catalog; resolved server-side:
+                     supplies method default, path, per-environment base_url,
+                     allowed_hosts, response_json_path, and auth defaults.
+                     Prefer over raw path.
+  method (required) — GET | POST | PUT | PATCH | DELETE | HEAD
+  path             — relative URL path; required unless endpoint_key is used
+  environment      — dev | uat | int | prd (catalog selects per-env base_url)
+  path_params / query_params / json_body
+  auth_type        — bearer | api_key_header | basic | cookie | custom_header | body_field | none
+  secret_ref       — single secret key (e.g. third_party:crm:uat)
+  secret_refs      — multi-secret map for basic/custom_header templates
+  secret_scope     — "project" (project secrets then user tokens) | "user" (user vault)
+  response_mode    — json | text | status | headers_only
+  response_json_path — dot notation (e.g. data.items) to extract a subset
+  base_url / allowed_hosts / timeout_seconds / max_response_chars / require_confirmation
+Output: {status, body|ok|headers, truncated, secret_ref, catalog?}
+  catalog block present when endpoint_key was used:
+  {resolved_from_catalog: true, endpoint_key, resolved_environment}
+```
+
+- **Auth rule**: never place auth values in `headers`, `query_params`, or `json_body` — auth-named headers are rejected.
+- **Confirmation**: POST/PUT/PATCH/DELETE, `prd*` environments, `require_confirmation`, or catalog `side_effect: true` trigger a user-confirm gate before sending.
+- **Missing secrets**: the tool opens a secure input prompt (project secrets or user vault) — do not ask the user for plaintext tokens.
+- **Catalog**: per-project at `knowledge/integrations/custom-api.md`; see the template `knowledge/_template/custom-api.md` for the entry format. Related skills: `integration/custom-api-onboarding`, `integration/custom-api-consumer`.
+
 ## github
 
 GitHub Enterprise pull-request operations through the configured Git integration.

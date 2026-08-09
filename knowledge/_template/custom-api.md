@@ -55,13 +55,15 @@ endpoints:
     side_effect: false
     required_params:
       - resource_id
-    response_json_path: $.data
+    response_json_path: data
 ```
+
+`response_json_path` uses plain dot notation (`data`, `data.items`) — the tool does not understand the `$.` JSONPath prefix. Set `side_effect: true` on endpoints that change state; it forces a user confirmation even for GET requests.
 
 ## Usage Rules
 
 1. **Use `api_request` for authenticated APIs** — never use `web_fetch` for APIs requiring credentials.
-2. **Prefer `endpoint_key`** from the catalog above. Only use raw `path` when the catalog does not cover the needed endpoint.
+2. **Prefer `endpoint_key`** from the catalog above. The `api_request` tool resolves it **server-side from this file**: the endpoint's method default, path, per-environment base_url, allowed_hosts, response_json_path, and auth defaults are applied automatically. Only use a raw `path` when the catalog does not cover the needed endpoint.
 3. **Never pass auth in headers/body** — the tool injects authentication server-side from `secret_ref`.
 4. **Missing non-secret config** (base URL, allowed hosts) — ask the user with `user_confirm(kind="text")` and save to project-scoped personal memory via `memory_rw`.
 5. **Missing secrets** — let `api_request` handle it; the tool will trigger a secure prompt and save to project secrets automatically.

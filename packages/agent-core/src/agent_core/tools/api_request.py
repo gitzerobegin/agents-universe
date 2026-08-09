@@ -2,6 +2,11 @@
 
 Allows agents to call customer-configured HTTP APIs using secret_ref for
 authentication. Secrets are resolved server-side; plaintext never reaches the LLM.
+
+When endpoint_key is provided, method default, path, per-environment base_url,
+allowed_hosts, response_json_path, and auth defaults are resolved server-side
+from the project's integrations/custom-api catalog; raw path + base_url remain
+the fallback when no endpoint_key is given.
 """
 from __future__ import annotations
 
@@ -129,11 +134,14 @@ class ApiRequestTool(Tool):
     description = (
         "Call a customer-configured third-party HTTP API. "
         "Authentication is handled server-side via secret_ref — "
-        "plaintext secrets never appear in tool results."
+        "plaintext secrets never appear in tool results. "
+        "When endpoint_key is provided, method default, path, per-environment "
+        "base_url, allowed_hosts, response_json_path, and auth defaults are "
+        "resolved server-side from the project's integrations/custom-api catalog."
     )
     parameters = {
         "type": "object",
-        "required": ["integration_key", "method", "path"],
+        "required": ["integration_key", "method"],
         "properties": {
             "integration_key": {
                 "type": "string",
@@ -141,7 +149,7 @@ class ApiRequestTool(Tool):
             },
             "endpoint_key": {
                 "type": "string",
-                "description": "Named endpoint from the integration catalog (preferred over raw path)",
+                "description": "Named endpoint from the project's integrations/custom-api catalog. Resolved server-side: the catalog supplies the method default, path, per-environment base_url, allowed_hosts, response_json_path, and auth defaults. Prefer endpoint_key over a raw path.",
             },
             "environment": {
                 "type": "string",
@@ -153,7 +161,7 @@ class ApiRequestTool(Tool):
             },
             "path": {
                 "type": "string",
-                "description": "Relative URL path (e.g. /api/v1/customers/{id}). Must not be a full URL.",
+                "description": "Relative URL path (e.g. /api/v1/customers/{id}). Required unless endpoint_key is provided; must not be a full URL.",
             },
             "path_params": {
                 "type": "object",
@@ -208,7 +216,7 @@ class ApiRequestTool(Tool):
             },
             "response_json_path": {
                 "type": "string",
-                "description": "JSONPath-like dot notation to extract response subset (e.g. 'data.items')",
+                "description": "JSONPath-like dot notation to extract response subset (e.g. 'data.items'); defaults to the catalog endpoint's response_json_path when endpoint_key is used",
             },
             "max_response_chars": {
                 "type": "integer",
@@ -217,7 +225,7 @@ class ApiRequestTool(Tool):
             },
             "base_url": {
                 "type": "string",
-                "description": "Override base URL (must match allowed_hosts). Normally resolved from integration config.",
+                "description": "Override base URL (must match allowed_hosts). Normally resolved from integration config; overrides the catalog's per-environment base_url when endpoint_key is used",
             },
             "allowed_hosts": {
                 "type": "array",
@@ -237,11 +245,150 @@ class ApiRequestTool(Tool):
         },
     }
 
+    async def _apply_catalog_resolution(
+        self,
+        params: dict[str, Any],
+        context: ToolContext,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Resolve endpoint_key against the project's integration catalog.
+
+        Returns (effective_params, resolution_info). effective_params is a
+        copy of params with catalog-supplied defaults filled in; when no
+        endpoint_key is given, params is returned untouched (raw-path
+        behavior preserved). On resolution failure an error dict is returned
+        as the first element with resolution_info None. Never raises.
+        """
+        endpoint_key = params.get("endpoint_key")
+        if not endpoint_key:
+            return params, None
+
+        integration_key = params["integration_key"]
+        environment: str | None = params.get("environment")
+
+        from ._catalog import (
+            load_integration_catalog,
+            resolve_catalog_endpoint,
+            strip_jsonpath_prefix,
+        )
+
+        catalog = await load_integration_catalog(context)
+        if not catalog:
+            return (
+                {
+                    "error": (
+                        "integration catalog not found at knowledge/integrations/custom-api.md. "
+                        "Read it with knowledge_rw or onboard the system first "
+                        "(see skill integration/custom-api-onboarding)."
+                    ),
+                    "integration_key": integration_key,
+                    "endpoint_key": endpoint_key,
+                },
+                None,
+            )
+
+        resolved = resolve_catalog_endpoint(
+            catalog, integration_key, endpoint_key, environment
+        )
+        if resolved is None:
+            return (
+                {
+                    "error": (
+                        f"Endpoint {endpoint_key!r} not found in catalog for "
+                        f"integration {integration_key!r}. Check "
+                        "knowledge/integrations/custom-api.md or onboard the "
+                        "integration first (see skill "
+                        "integration/custom-api-onboarding)."
+                    ),
+                    "integration_key": integration_key,
+                    "endpoint_key": endpoint_key,
+                },
+                None,
+            )
+
+        endpoint = resolved["endpoint"]
+        environments = resolved["environments"]
+        auth = resolved["auth"]
+        defaults = resolved["defaults"]
+
+        if not endpoint.get("path"):
+            return (
+                {
+                    "error": (
+                        f"Catalog endpoint {endpoint_key!r} for integration "
+                        f"{integration_key!r} has no path"
+                    ),
+                    "integration_key": integration_key,
+                    "endpoint_key": endpoint_key,
+                },
+                None,
+            )
+
+        effective = dict(params)
+
+        # Environment selection: explicit wins; otherwise the first catalog
+        # environment (YAML order) is used and echoed to the LLM.
+        if environment is None and environments:
+            environment = next(iter(environments))
+            effective["environment"] = environment
+
+        env_entry = environments.get(environment) if environment else None
+        if not isinstance(env_entry, dict):
+            env_entry = None
+
+        # method: catalog is a default only — an explicit agent method wins.
+        effective.setdefault("method", str(endpoint["method"]).upper())
+        # path: the catalog is authoritative (it is the verified contract).
+        effective["path"] = endpoint["path"]
+        # base_url: explicit param wins; else the catalog env entry; the
+        # existing env-var fallback below still applies when neither exists.
+        if not effective.get("base_url") and env_entry and env_entry.get("base_url"):
+            effective["base_url"] = env_entry["base_url"]
+        # allowed_hosts: an explicit param replaces the catalog allowlist.
+        if not effective.get("allowed_hosts") and env_entry and env_entry.get("allowed_hosts"):
+            effective["allowed_hosts"] = env_entry["allowed_hosts"]
+        # response_json_path: default from catalog, normalized to dot notation.
+        if not effective.get("response_json_path") and endpoint.get("response_json_path"):
+            effective["response_json_path"] = strip_jsonpath_prefix(
+                str(endpoint["response_json_path"])
+            )
+        # Auth defaults from the catalog block. secret_ref may be a pattern
+        # like "third_party:{ik}:{environment}"; substitution is lenient — a
+        # missing stored key falls through to the tool's secure-prompt flow.
+        if auth.get("type"):
+            effective.setdefault("auth_type", auth["type"])
+        if auth.get("secret_ref"):
+            pattern = str(auth["secret_ref"])
+            if environment:
+                pattern = pattern.replace("{environment}", environment)
+            effective.setdefault("secret_ref", pattern)
+        if auth.get("header_name"):
+            effective.setdefault("auth_header_name", auth["header_name"])
+        # Per-integration defaults.
+        if defaults.get("timeout_seconds"):
+            effective.setdefault("timeout_seconds", defaults["timeout_seconds"])
+        if defaults.get("max_response_chars"):
+            effective.setdefault("max_response_chars", defaults["max_response_chars"])
+        # side_effect: true forces the user-confirmation gate even for GET.
+        # false never disables the tool's existing write/prod confirmation.
+        if endpoint.get("side_effect") is True:
+            effective["require_confirmation"] = True
+
+        return effective, {
+            "resolved_from_catalog": True,
+            "endpoint_key": endpoint_key,
+            "resolved_environment": environment,
+        }
+
     async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         integration_key: str = params["integration_key"]
+        effective, catalog_info = await self._apply_catalog_resolution(params, context)
+        if "error" in effective:
+            return effective
+        params = effective
         method: str = params["method"].upper()
-        path: str = params["path"]
+        path: str = params.get("path", "")
         environment: str | None = params.get("environment")
+        endpoint_key: str | None = params.get("endpoint_key")
         auth_type: str = params.get("auth_type", "bearer")
         secret_ref: str | None = params.get("secret_ref")
         response_mode: str = params.get("response_mode", "json")
@@ -268,14 +415,24 @@ class ApiRequestTool(Tool):
                     "forbidden_header": header_name,
                 }
 
-        # 2. Validate path is relative
+        # 2. Runtime guard: path is required unless endpoint_key supplied one
+        if not path:
+            return {
+                "error": (
+                    "path is required unless endpoint_key is provided "
+                    "(then the path is resolved from the integration catalog)"
+                ),
+                "integration_key": integration_key,
+            }
+
+        # 3. Validate path is relative
         if path.lower().startswith(("http://", "https://")):
             return {
                 "error": "path must be a relative URL path, not a full URL. Use base_url for the base.",
                 "path": path,
             }
 
-        # 3. Resolve base_url
+        # 4. Resolve base_url
         base_url: str | None = params.get("base_url")
         if not base_url:
             env_suffix = f"_{environment.upper()}" if environment else ""
@@ -295,7 +452,7 @@ class ApiRequestTool(Tool):
                 "integration_key": integration_key,
             }
 
-        # 4. Substitute path params and build full URL
+        # 5. Substitute path params and build full URL
         resolved_path = path
         for key, value in path_params.items():
             resolved_path = resolved_path.replace(f"{{{key}}}", str(value))
@@ -306,12 +463,12 @@ class ApiRequestTool(Tool):
 
         full_url = base_url.rstrip("/") + "/" + resolved_path.lstrip("/")
 
-        # 5. SSRF / allowlist validation
+        # 6. SSRF / allowlist validation
         safety_error = _validate_url_safety(full_url, allowed_hosts)
         if safety_error:
             return {"error": f"URL safety check failed: {safety_error}", "url": full_url}
 
-        # 6. Write-operation or prod confirmation
+        # 7. Write-operation or prod confirmation
         needs_confirmation = (
             require_confirmation
             or method in ("POST", "PUT", "PATCH", "DELETE")
@@ -340,7 +497,7 @@ class ApiRequestTool(Tool):
                 if confirm_result != "allow":
                     return {"error": "Request denied by user", "cancelled": True}
 
-        # 7. Secret resolution - supports single secret_ref or multi secret_refs
+        # 8. Secret resolution - supports single secret_ref or multi secret_refs
         secrets: dict[str, str] = {}  # placeholder -> plaintext value
 
         if auth_type != "none":
@@ -401,7 +558,7 @@ class ApiRequestTool(Tool):
         # Single-secret convenience (for single secret_ref backward compat)
         _secret = secrets.get("_default")
 
-        # 8. Build request headers with auth injection
+        # 9. Build request headers with auth injection
         request_headers: dict[str, str] = dict(extra_headers)
 
         def _first_secret() -> str | None:
@@ -446,13 +603,14 @@ class ApiRequestTool(Tool):
                     json_body = {}
                 json_body[field_name] = _first_secret()
 
-        # 9. Send request
+        # 10. Send request
         http = ensure_http_client(context, target_url=full_url)
         parsed_host = urlparse(full_url).hostname or full_url
 
         _log.warning(
-            "api_request: %s %s | integration=%r env=%r status=pending",
+            "api_request: %s %s | integration=%r env=%r endpoint=%r status=pending",
             method, f"{parsed_host}{resolved_path}", integration_key, environment,
+            endpoint_key,
         )
 
         t0 = time.monotonic()
@@ -469,14 +627,14 @@ class ApiRequestTool(Tool):
             response = await http.request(method, full_url, **request_kwargs)
         except httpx.TimeoutException:
             _log.warning(
-                "api_request timeout: %s %s | integration=%r env=%r",
-                method, parsed_host, integration_key, environment,
+                "api_request timeout: %s %s | integration=%r env=%r endpoint=%r",
+                method, parsed_host, integration_key, environment, endpoint_key,
             )
             return {"error": f"Request timed out after {timeout_seconds}s", "integration_key": integration_key}
         except httpx.RequestError as exc:
             _log.warning(
-                "api_request network error: %s %s | integration=%r env=%r | %s",
-                method, parsed_host, integration_key, environment, exc,
+                "api_request network error: %s %s | integration=%r env=%r endpoint=%r | %s",
+                method, parsed_host, integration_key, environment, endpoint_key, exc,
             )
             return {"error": f"Network error: {exc}", "integration_key": integration_key}
 
@@ -485,19 +643,21 @@ class ApiRequestTool(Tool):
         response_size = len(response_text)
 
         _log.warning(
-            "api_request: %s %s | integration=%r env=%r status=%d duration_ms=%d response_bytes=%d",
+            "api_request: %s %s | integration=%r env=%r endpoint=%r status=%d duration_ms=%d response_bytes=%d",
             method, f"{parsed_host}{resolved_path}",
-            integration_key, environment,
+            integration_key, environment, endpoint_key,
             response.status_code, duration_ms, response_size,
         )
 
-        # 10. Process response
+        # 11. Process response
         content_type = response.headers.get("content-type", "")
         result: dict[str, Any] = {
             "status": response.status_code,
             "content_type": content_type,
             "truncated": False,
         }
+        if catalog_info:
+            result["catalog"] = catalog_info
         if secret_ref:
             result["secret_ref"] = secret_ref
 
