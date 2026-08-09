@@ -5,6 +5,7 @@ import { modelConfigsApi } from '@/api/modelConfigs'
 import type { AgentInfo, ModelConfig } from '@/types'
 
 const STORAGE_KEY = 'agents-universe:currentAgentSlug'
+const STORAGE_KEY_CONFIG_ID = 'agents-universe:selectedConfigId'
 
 export const useAgentStore = defineStore('agent', () => {
   const agents = ref<AgentInfo[]>([])
@@ -26,6 +27,11 @@ export const useAgentStore = defineStore('agent', () => {
 
   function setSelectedConfigId(configId: string | null) {
     selectedConfigId.value = configId
+    if (configId) {
+      localStorage.setItem(STORAGE_KEY_CONFIG_ID, configId)
+    } else {
+      localStorage.removeItem(STORAGE_KEY_CONFIG_ID)
+    }
   }
 
   async function fetchAgents() {
@@ -54,6 +60,13 @@ export const useAgentStore = defineStore('agent', () => {
     modelConfigsError.value = null
     try {
       modelConfigs.value = await agentsApi.getModelConfigs()
+      const savedConfigId = localStorage.getItem(STORAGE_KEY_CONFIG_ID)
+      if (savedConfigId && modelConfigs.value.some(c => c.config_id === savedConfigId)) {
+        selectedConfigId.value = savedConfigId
+      } else if (savedConfigId) {
+        // The saved model config no longer exists; clear the stale cache entry.
+        localStorage.removeItem(STORAGE_KEY_CONFIG_ID)
+      }
     } catch (e) {
       modelConfigsError.value = e instanceof Error ? e.message : String(e)
     } finally {
@@ -81,7 +94,7 @@ export const useAgentStore = defineStore('agent', () => {
     await modelConfigsApi.remove(configId)
     modelConfigs.value = modelConfigs.value.filter(c => c.config_id !== configId)
     if (selectedConfigId.value === configId) {
-      selectedConfigId.value = modelConfigs.value[0]?.config_id ?? null
+      setSelectedConfigId(modelConfigs.value[0]?.config_id ?? null)
     }
   }
 
