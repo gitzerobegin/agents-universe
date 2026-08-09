@@ -475,6 +475,11 @@ class Agent:
             for iteration in range(max_iterations):
                 if session.is_aborted():
                     await session.emit("abort_ack", message_id=message_id)
+                    # Persist whatever accumulated so an interrupted run stays
+                    # visible in history after a reload — the hard-cancel path
+                    # already finalizes via the finally below; the graceful
+                    # abort must too, or the partial message vanishes.
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="aborted")
                     emitted_end = True
                     break
 
@@ -650,7 +655,25 @@ class Agent:
                             result = {"error": "Tool execution interrupted"}
                             await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id, status="error")
                             raise
-                        await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id)
+                        # Attach the final plan snapshot to the tool output so
+                        # finished messages can render the plan in history. The
+                        # LLM-facing result below stays lean (no context bloat).
+                        plan_snapshot = [
+                            {
+                                "id": t["id"],
+                                "title": t["title"],
+                                "status": t["status"],
+                                **({"summary": t["summary"]} if t.get("summary") else {}),
+                                **({"error": t["error"]} if t.get("error") else {}),
+                            }
+                            for t in getattr(self, "_task_plan", None) or []
+                        ]
+                        await session.emit(
+                            "tool_call_end",
+                            tool=tool_name,
+                            output={**result, "tasks": plan_snapshot},
+                            call_id=tool_id,
+                        )
                         messages.append(Message(
                             role="tool",
                             content=_dumps(result),
@@ -820,19 +843,23 @@ class Agent:
                     )
             except TimeoutError:
                 tasks_failed += 1
-                await session.emit("task_failed", task_id=task_id, error="Task timed out (5 min)")
+                error_text = "Task timed out (5 min)"
+                await session.emit("task_failed", task_id=task_id, error=error_text)
                 task_summaries.append(f"[TIMEOUT] {task['title']}")
                 for tp in self._task_plan:
                     if tp["id"] == task_id:
                         tp["status"] = "failed"
+                        tp["error"] = error_text
                         break
             except Exception as e:
                 tasks_failed += 1
-                await session.emit("task_failed", task_id=task_id, error=str(e)[:500])
+                error_text = str(e)[:500]
+                await session.emit("task_failed", task_id=task_id, error=error_text)
                 task_summaries.append(f"[ERROR] {task['title']}: {e}")
                 for tp in self._task_plan:
                     if tp["id"] == task_id:
                         tp["status"] = "failed"
+                        tp["error"] = error_text
                         break
             else:
                 await session.emit("task_completed", task_id=task_id, summary=full_text[:500])
@@ -840,6 +867,7 @@ class Agent:
                 for tp in self._task_plan:
                     if tp["id"] == task_id:
                         tp["status"] = "completed"
+                        tp["summary"] = full_text[:500]
                         break
             self._prompt_dirty = True
 

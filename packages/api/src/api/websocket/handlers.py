@@ -180,7 +180,15 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
 
     except WebSocketDisconnect:
         if active_task and not active_task.done():
-            active_task.cancel()
+            # Hard-cancelling the agent task here tears down forward_events mid-
+            # persist: CancelledError is a BaseException, the DB guard doesn't
+            # catch it, and the whole assistant message silently rolls back.
+            # Instead stop sending (forward_events degrades to persist-only) and
+            # ask the agent to finish gracefully — the background task drains
+            # the event queue and persists before it exits on its own.
+            sess = manager.get_session(conversation_id)
+            if sess:
+                sess.abort()
         asyncio.create_task(_maybe_generate_episode(conversation_id, user_id))
         await manager.disconnect(conversation_id, ws)
     except Exception as e:
@@ -619,51 +627,60 @@ async def _handle_message(
                     await session.close()
 
             event_db = AsyncSessionLocal()
+            # Set by the stream_end persist below; the handler tail waits on it
+            # after a drain timeout so event_db isn't closed under the persist.
+            _persist_guard: asyncio.Task | None = None
 
             async def forward_events():
+                nonlocal _persist_guard
                 _text_buf: str = ""
                 _tool_calls_buf: list[dict] = []
                 _images_buf: list[dict] = []
+                _ws_closed = False
 
                 async for event in session.events():
-                    try:
-                        await ws.send_text(json.dumps({"type": event.type, **event.data}, default=_json_default))
-                    except WebSocketDisconnect:
-                        _log.debug(
-                            "WebSocket closed while forwarding event %s for %s",
-                            event.type, conversation_id,
-                        )
-                        session.abort()
-                        break
-                    except RuntimeError as forward_exc:
-                        # Starlette may surface a peer close during send as a
-                        # RuntimeError rather than WebSocketDisconnect.
-                        if "websocket" in str(forward_exc).lower() and "clos" in str(forward_exc).lower():
+                    # Forward to the client while it's connected. A closed socket
+                    # must NOT stop the DB drain below — once the agent is done
+                    # emitting, the stream_end persist is the last thing standing
+                    # between the user and a silently lost message.
+                    if not _ws_closed:
+                        try:
+                            await ws.send_text(json.dumps({"type": event.type, **event.data}, default=_json_default))
+                        except WebSocketDisconnect:
+                            _ws_closed = True
                             _log.debug(
-                                "WebSocket closed while forwarding event %s for %s (%s)",
+                                "WebSocket closed while forwarding event %s for %s — continuing to persist",
+                                event.type, conversation_id,
+                            )
+                        except RuntimeError as forward_exc:
+                            # Starlette may surface a peer close during send as a
+                            # RuntimeError rather than WebSocketDisconnect.
+                            if "websocket" in str(forward_exc).lower() and "clos" in str(forward_exc).lower():
+                                _ws_closed = True
+                                _log.debug(
+                                    "WebSocket closed while forwarding event %s for %s (%s) — continuing to persist",
+                                    event.type, conversation_id, type(forward_exc).__name__,
+                                )
+                            else:
+                                _log.exception(
+                                    "Failed to forward event %s for %s (%s)",
+                                    event.type, conversation_id, type(forward_exc).__name__,
+                                )
+                                session.abort()
+                                break
+                        except (ConnectionError, BrokenPipeError, ConnectionResetError) as forward_exc:
+                            _ws_closed = True
+                            _log.debug(
+                                "WebSocket closed while forwarding event %s for %s (%s) — continuing to persist",
                                 event.type, conversation_id, type(forward_exc).__name__,
                             )
-                        else:
+                        except Exception as forward_exc:
                             _log.exception(
                                 "Failed to forward event %s for %s (%s)",
                                 event.type, conversation_id, type(forward_exc).__name__,
                             )
-                        session.abort()
-                        break
-                    except (ConnectionError, BrokenPipeError, ConnectionResetError) as forward_exc:
-                        _log.debug(
-                            "WebSocket closed while forwarding event %s for %s (%s)",
-                            event.type, conversation_id, type(forward_exc).__name__,
-                        )
-                        session.abort()
-                        break
-                    except Exception as forward_exc:
-                        _log.exception(
-                            "Failed to forward event %s for %s (%s)",
-                            event.type, conversation_id, type(forward_exc).__name__,
-                        )
-                        session.abort()
-                        break
+                            session.abort()
+                            break
 
                     # Persist events to DB alongside forwarding
                     try:
@@ -717,10 +734,23 @@ async def _handle_message(
                                     sum(tc.get("tool") == "plan_task" for tc in _tool_calls_buf),
                                     len(_images_buf),
                                 )
-                                await _persist_assistant_message(
-                                    event_db, conversation_id, _text_buf, _tool_calls_buf, msg_id,
-                                    images=_images_buf if _images_buf else None,
+                                # Shield the persist: a teardown cancel (drain
+                                # timeout, handler cancellation) landing mid-commit
+                                # would silently roll back the whole assistant
+                                # message. The shielded task runs to completion.
+                                _persist_guard = asyncio.create_task(
+                                    _persist_assistant_message(
+                                        event_db, conversation_id, _text_buf, _tool_calls_buf, msg_id,
+                                        images=_images_buf if _images_buf else None,
+                                    )
                                 )
+                                try:
+                                    await asyncio.shield(_persist_guard)
+                                except asyncio.CancelledError:
+                                    # forward_task is being torn down; let the
+                                    # persist finish before unwinding.
+                                    await _persist_guard
+                                    raise
                             _text_buf = ""
                             _tool_calls_buf = []
                             _images_buf = []
@@ -769,6 +799,15 @@ async def _handle_message(
                                 event_db, conversation_id, event.type,
                                 event.data.get("task_id"), event.data,
                             )
+                    except asyncio.CancelledError:
+                        # CancelledError is a BaseException — it must be surfaced
+                        # (the previous silent catchless unwind dropped the
+                        # assistant message with no log at all).
+                        logging.getLogger("agents_universe.ws").warning(
+                            "Persist of event %s cancelled for conversation=%s — DB task status may be stale",
+                            event.type, conversation_id,
+                        )
+                        raise
                     except Exception:
                         await event_db.rollback()
                         import logging
@@ -830,6 +869,17 @@ async def _handle_message(
                 await asyncio.wait_for(forward_task, timeout=5.0)
             except asyncio.TimeoutError:
                 forward_task.cancel()
+                # The stream_end persist is shielded, so cancelling forward_task
+                # can't roll it back — but wait for it before closing event_db.
+                if _persist_guard and not _persist_guard.done():
+                    try:
+                        await asyncio.wait_for(_persist_guard, timeout=60.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        _persist_guard.cancel()
+                        _log.error(
+                            "Assistant message persist did not complete for %s — message may be lost",
+                            conversation_id,
+                        )
             except Exception:
                 _log.debug("forward_task cleanup exception for %s", conversation_id, exc_info=True)
 

@@ -109,12 +109,19 @@ const historicTasks = computed<AgentTask[]>(() => {
   if (!planCall?.output) return []
   const rawTasks = (planCall.output as Record<string, unknown>).tasks
   if (!Array.isArray(rawTasks)) return []
-  return rawTasks.map((t: Record<string, unknown>) => ({
-    id: String(t.id ?? ''),
-    title: String(t.title ?? ''),
-    status: 'completed' as AgentTask['status'],
-    modelTier: t.estimated_complexity ? String(t.estimated_complexity) : undefined,
-  }))
+  return rawTasks.map((t: Record<string, unknown>) => {
+    const status = (t.status as AgentTask['status']) ?? 'completed'
+    return {
+      id: String(t.id ?? t.task_id ?? ''),
+      title: String(t.title ?? ''),
+      // A settled message can't have a live running task — a straggler here
+      // means the run was interrupted, so show it as pending.
+      status: status === 'running' ? 'pending' : status,
+      modelTier: t.estimated_complexity ? String(t.estimated_complexity) : undefined,
+      summary: t.summary ? String(t.summary) : undefined,
+      error: t.error ? String(t.error) : undefined,
+    }
+  })
 })
 
 const roleLabel = computed(() => {

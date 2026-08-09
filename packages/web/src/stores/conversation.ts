@@ -11,18 +11,27 @@ import type {
   DbTask,
 } from '@/types'
 
+/**
+ * Map tasks to the UI shape. Accepts both the DB row shape (`task_id`,
+ * snake_case fields) and the live websocket event shape (`id`, camelCase)
+ * emitted by `task_plan_created` — the live path previously lost every id,
+ * so `updateTask` never matched and statuses never updated.
+ */
 export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
-  return tasks.map((t) => ({
-    id: t.task_id,
-    title: t.title,
-    status: (t.status as AgentTask['status']) ?? 'pending',
-    modelTier: t.estimated_complexity ?? undefined,
-    summary: t.result_summary ?? undefined,
-    currentStep: t.current_step ?? undefined,
-    nextStep: t.next_step ?? undefined,
-    progressCompleted: t.progress_completed ?? undefined,
-    progressTotal: t.progress_total ?? undefined,
-  }))
+  return tasks.map((t) => {
+    const raw = t as DbTask & { id?: string }
+    return {
+      id: raw.task_id ?? raw.id ?? '',
+      title: raw.title ?? '',
+      status: (raw.status as AgentTask['status']) ?? 'pending',
+      modelTier: raw.estimated_complexity ?? undefined,
+      summary: raw.result_summary ?? undefined,
+      currentStep: raw.current_step ?? undefined,
+      nextStep: raw.next_step ?? undefined,
+      progressCompleted: raw.progress_completed ?? undefined,
+      progressTotal: raw.progress_total ?? undefined,
+    }
+  })
 }
 
 export const useConversationStore = defineStore('conversation', () => {
