@@ -69,3 +69,50 @@ def test_task_message_history_preserves_other_pending_tool_calls():
     )
 
     assert pending_tool_ids == ["call_other"]
+
+
+def _tool_message(call_id: str | None = None) -> Message:
+    return Message(
+        role="tool",
+        content="{}",
+        tool_call_id=call_id,
+        name="some_tool",
+    )
+
+
+def test_drop_orphan_tool_messages_keeps_well_formed_history():
+    messages = [
+        Message(role="user", content="hi"),
+        _plan_call("call_a"),
+        _tool_message("call_a"),
+        Message(role="user", content="next"),
+        _plan_call("call_b"),
+        _tool_message("call_b"),
+    ]
+    cleaned = Agent._drop_orphan_tool_messages(messages)
+    assert cleaned == messages
+
+
+def test_drop_orphan_tool_messages_removes_unpaired_tool_results():
+    # Interrupted/compressed histories can lead with a tool message whose
+    # assistant tool_calls partner was lost — providers reject that with 400.
+    messages = [
+        _tool_message("call_lost"),          # orphan: no preceding assistant call
+        Message(role="user", content="hi"),
+        _plan_call("call_a"),
+        _tool_message("call_a"),             # paired — kept
+        _tool_message("call_again"),         # duplicate of call_a's id without new assistant call
+    ]
+    cleaned = Agent._drop_orphan_tool_messages(messages)
+    assert [m.role for m in cleaned] == ["user", "assistant", "tool"]
+    assert cleaned[-1].tool_call_id == "call_a"
+
+
+def test_drop_orphan_tool_messages_removes_tool_without_call_id():
+    messages = [
+        _plan_call("call_a"),
+        _tool_message(),  # no tool_call_id — invalid for the API
+    ]
+    cleaned = Agent._drop_orphan_tool_messages(messages)
+    assert len(cleaned) == 1
+    assert cleaned[0].role == "assistant"

@@ -149,6 +149,32 @@ class Agent:
         tc["function"]["arguments"] = tc["function"].get("arguments", "") + fn.get("arguments", "")
 
     @staticmethod
+    def _drop_orphan_tool_messages(messages: list[Message]) -> list[Message]:
+        """Remove tool messages whose assistant tool_calls partner is missing.
+
+        Interrupted runs or history slicing can leave a tool result without its
+        preceding assistant tool_calls message; OpenAI-compatible providers
+        reject that combination with a 400. Assistant messages are kept intact.
+        """
+        pending: set[str] = set()
+        cleaned: list[Message] = []
+        for message in messages:
+            if message.role == "assistant":
+                for call in message.tool_calls or []:
+                    call_id = str(call.get("id") or "")
+                    if call_id:
+                        pending.add(call_id)
+            elif message.role == "tool":
+                if message.tool_call_id not in pending:
+                    _log.warning(
+                        "Dropping orphan tool message (tool_call_id=%s)", message.tool_call_id
+                    )
+                    continue
+                pending.discard(message.tool_call_id)
+            cleaned.append(message)
+        return cleaned
+
+    @staticmethod
     def _history_tool_call_summary(messages: list[Message]) -> tuple[str, list[str]]:
         """Return a compact, secret-safe summary of tool-call history."""
         pending: set[str] = set()
@@ -435,6 +461,10 @@ class Agent:
         provider_key: str,
     ) -> None:
         """Tool-call loop with stop_reason state machine."""
+        # Defense in depth: resumed history (interrupted runs, compressed
+        # slices) can contain tool messages without their assistant partner;
+        # sanitize once here so every provider call in this turn is well-formed.
+        messages = self._drop_orphan_tool_messages(messages)
         message_id = session.new_message()
         max_iterations = 20
         max_pause_continuations = 3

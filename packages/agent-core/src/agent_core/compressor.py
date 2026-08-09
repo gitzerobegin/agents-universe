@@ -91,6 +91,13 @@ async def compress_history(
     early = messages[:-RECENT_TURNS_KEEP]
     recent = messages[-RECENT_TURNS_KEEP:]
 
+    # The slice boundary can land between an assistant tool_calls message and
+    # its tool results. Tool messages must never lead the request — the API
+    # rejects a tool message without a preceding assistant tool_calls message.
+    # Their content is already preserved in the summary of `early`.
+    while recent and recent[0].role == "tool":
+        recent.pop(0)
+
     # Build the early conversation text for summarization
     early_text_parts = []
     for m in early:
