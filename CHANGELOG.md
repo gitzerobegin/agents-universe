@@ -2,6 +2,12 @@
 
 本项目的所有重要变更都会记录在此文件，格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.1] - 2026-08-09
+
+### 文档
+
+- 贡献指南新增「零代码共建」章节 — 通过 [agents-universe.com](https://agents-universe.com) 配置模型与 Git Token，与 Product Owner / Tech Lead 对话即可让智能体写代码并提交贡献；欢迎修复 bug 与提交小修改
+
 ## [0.1.0] - 2026-08-08
 
 首个公开版本。全栈企业级 AI Agent 平台，让智能体像人一样学习和工作。
