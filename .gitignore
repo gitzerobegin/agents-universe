@@ -22,6 +22,9 @@ deploy-local.ps1
 # Generated analysis output
 graphify-out/
 
+# Test runner artifacts
+test-results/
+
 # Sub-project workspaces (user data, not application code)
 dev-projects/
 
