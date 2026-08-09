@@ -120,6 +120,7 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                 prompt_id = msg.get("prompt_id") or msg.get("request_id", "")
                 is_secret = msg.get("secret", False)
                 save_to_project = msg.get("save_to_project_secrets", False)
+                save_to_user = msg.get("save_to_user_tokens", False)
 
                 # Always persist secrets even if the agent session has ended
                 # (e.g. task timed out while waiting for user input).
@@ -136,6 +137,18 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                     else:
                         # Agent already finished; secret is saved for next invocation
                         await ws.send_json({"type": "info", "message": "密钥已保存。下次调用时将自动使用。"})
+                elif is_secret and save_to_user:
+                    saved = await _save_user_token_from_response(
+                        user_id, msg
+                    )
+                    _log.info("user_selection_response: saved user token=%s prompt_id=%s", saved, prompt_id)
+                    if saved:
+                        await ws.send_json({"type": "user_tokens_updated"})
+                    sess = manager.get_session(conversation_id)
+                    if sess:
+                        sess.resolve_user_selection_secret(prompt_id, saved=saved)
+                    else:
+                        await ws.send_json({"type": "info", "message": "密钥已保存到用户仓库。下次调用时将自动使用。"})
                 else:
                     sess = manager.get_session(conversation_id)
                     if sess:
@@ -1280,6 +1293,57 @@ async def _save_secret_from_response(
             return True
     except Exception:
         _log.warning("Failed to save secret from user response", exc_info=True)
+        return False
+
+
+async def _save_user_token_from_response(
+    user_id: str, msg: dict
+) -> bool:
+    """Save a secret value from user_selection_response to user_tokens.
+
+    Returns True on success, False on failure.
+    The plaintext is never forwarded to the agent session.
+    """
+    from api.database import AsyncSessionLocal
+    from api.models.user import UserToken
+    from api.services.token_vault import encrypt, key_hint
+    from sqlalchemy import select
+
+    service_key = msg.get("service_key", "")
+    value = msg.get("value", "")
+    if not service_key or not value:
+        return False
+
+    try:
+        async with AsyncSessionLocal() as db:
+            from datetime import datetime, timezone
+
+            existing = await db.execute(
+                select(UserToken).where(
+                    UserToken.user_id == user_id,
+                    UserToken.service_key == service_key,
+                ).with_for_update()
+            )
+            token = existing.scalar_one_or_none()
+            encrypted = encrypt(value, user_id)
+            hint = key_hint(value)
+
+            if token:
+                token.encrypted_value = encrypted
+                token.key_hint = hint
+                token.updated_at = datetime.now(timezone.utc)
+            else:
+                token = UserToken(
+                    user_id=user_id,
+                    service_key=service_key,
+                    encrypted_value=encrypted,
+                    key_hint=hint,
+                )
+                db.add(token)
+            await db.commit()
+            return True
+    except Exception:
+        _log.warning("Failed to save user token from user response", exc_info=True)
         return False
 
 

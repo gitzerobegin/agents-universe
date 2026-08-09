@@ -23,7 +23,7 @@ class UserConfirmTool(Tool):
         return (
             "Pause and show the user an inline prompt. Supports selection cards, free-text input, "
             "and secure secret collection. For secrets, plaintext is never returned — the value "
-            "is saved server-side to project secrets and only an opaque status is returned."
+            "is saved server-side to project secrets or user tokens and only an opaque status is returned."
         )
 
     @property
@@ -83,7 +83,11 @@ class UserConfirmTool(Tool):
                 },
                 "save_to_project_secrets": {
                     "type": "boolean",
-                    "description": "If true, save the collected secret to project secrets. Required when secret=true.",
+                    "description": "If true, save the collected secret to project secrets. Mutually exclusive with save_to_user_tokens.",
+                },
+                "save_to_user_tokens": {
+                    "type": "boolean",
+                    "description": "If true, save the collected secret to the user's personal key vault (user_tokens). Mutually exclusive with save_to_project_secrets.",
                 },
             },
             "required": ["question"],
@@ -99,11 +103,14 @@ class UserConfirmTool(Tool):
         is_secret = params.get("secret", False)
         service_key = params.get("service_key", "")
         save_to_project = params.get("save_to_project_secrets", False)
+        save_to_user = params.get("save_to_user_tokens", False)
 
         if is_secret and not service_key:
             return {"error": "service_key is required when secret=true"}
-        if is_secret and not save_to_project:
-            return {"error": "save_to_project_secrets must be true when secret=true"}
+        if is_secret and not save_to_project and not save_to_user:
+            return {"error": "Either save_to_project_secrets or save_to_user_tokens must be true when secret=true"}
+        if is_secret and save_to_project and save_to_user:
+            return {"error": "save_to_project_secrets and save_to_user_tokens are mutually exclusive"}
 
         question = params["question"]
         options = params.get("options", [])
@@ -129,7 +136,10 @@ class UserConfirmTool(Tool):
         if is_secret:
             kwargs["secret"] = True
             kwargs["service_key"] = service_key
-            kwargs["save_to_project_secrets"] = True
+            if save_to_user:
+                kwargs["save_to_user_tokens"] = True
+            else:
+                kwargs["save_to_project_secrets"] = True
         if params.get("environment"):
             kwargs["environment"] = params["environment"]
 
@@ -142,7 +152,7 @@ class UserConfirmTool(Tool):
             return {
                 "field_key": field_key,
                 "secret_ref": service_key,
-                "secret_scope": "project",
+                "secret_scope": "user" if save_to_user else "project",
                 "status": selected_value if selected_value in ("secret_saved", "secret_save_failed") else "secret_saved",
             }
 

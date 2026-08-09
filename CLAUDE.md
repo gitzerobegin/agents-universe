@@ -50,6 +50,7 @@ docker compose up --build
 8. **Skill types** — `guidance` (LLM instructions), `template` (code templates), `executable` (runnable code blocks), `composite` (chains other skills).
 9. **Workflow definitions** — Same format as skills. Files end in `.workflow.md`. No YAML engine — the agent reads and executes.
 10. **Image outputs** — Stored in `{PROJECTS_ROOT}/{slug}/.tmp/media/{conversation_id}/`. Served via `/api/media/` endpoint with JWT auth. Never stored as DB blobs.
+11. **Secret management** - Two-tier encrypted storage: `user_tokens` (per-user, cross-project) and `project_secrets` (per-project). Both use AES-256-GCM in `token_vault.py`. The `secret_vault` agent tool manages the user vault (list/save/delete); `api_request` resolves secrets via `secret_ref`/`secret_refs` + `secret_scope` (project->user fallback). Secret prompts (`user_confirm` / `api_request`) use `save_to_project_secrets` or `save_to_user_tokens` (mutually exclusive) - plaintext never reaches the LLM. Secrets are never stored in `personal_memories` (`memory_rw` rejects them). Keys are never put in URL query parameters.
 
 ## Sub-project Workspace Structure
 

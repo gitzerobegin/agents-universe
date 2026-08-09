@@ -133,6 +133,7 @@ class ConversationSession:
         service_key: str | None = None,
         environment: str | None = None,
         save_to_project_secrets: bool = False,
+        save_to_user_tokens: bool = False,
     ) -> str:
         """Emit a selection/input prompt event and wait for the user to respond.
 
@@ -151,8 +152,13 @@ class ConversationSession:
         save_to_project_secrets : bool
             When secret=True, instructs the WS handler to persist the value as a
             project-scoped secret before resolving the Future.
+        save_to_user_tokens : bool
+            When secret=True, instructs the WS handler to persist the value as a
+            user-scoped token (user_tokens table) before resolving the Future.
+            Mutually exclusive with save_to_project_secrets.
         service_key / environment : str | None
-            Used together with save_to_project_secrets to identify the secret slot.
+            Used together with save_to_project_secrets / save_to_user_tokens to
+            identify the secret slot.
         task_id : str | None
             Associates this prompt with a running task for UI display.
         title / message : str | None
@@ -187,6 +193,8 @@ class ConversationSession:
             event_data["environment"] = environment
         if save_to_project_secrets:
             event_data["save_to_project_secrets"] = True
+        if save_to_user_tokens:
+            event_data["save_to_user_tokens"] = True
 
         await self.emit("user_selection_required", **event_data)
         try:

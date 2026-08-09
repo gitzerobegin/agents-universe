@@ -38,6 +38,7 @@ _OPTIONAL_TOOL_MODULES = {
     "github":             ("agent_core.tools.github_enterprise",  "GitHubEnterpriseTool"),
     "kong":               ("agent_core.tools.kong",               "KongTool"),
     "api_request":        ("agent_core.tools.api_request",        "ApiRequestTool"),
+    "secret_vault":       ("agent_core.tools.secret_vault",       "SecretVaultTool"),
     "test_generator":     ("agent_core.tools.test_generator",     "TestGeneratorTool"),
     "git_repo":           ("agent_core.tools.git_repo",           "GitRepoTool"),
 }

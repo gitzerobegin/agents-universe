@@ -5,6 +5,7 @@
     <p v-if="secret" class="secret-notice">
       该值不会发送给大模型，将直接加密保存到数据库，由服务端工具内部使用。
       <span v-if="saveToProjectSecrets">项目内有访问权限的用户也可通过对应工具间接使用。</span>
+      <span v-if="saveToUserTokens">密钥将保存到你的用户仓库，跨项目可用。</span>
     </p>
 
     <!-- Selection mode (radio options) -->
@@ -76,15 +77,17 @@ const props = withDefaults(defineProps<{
   serviceKey?: string
   environment?: string
   saveToProjectSecrets?: boolean
+  saveToUserTokens?: boolean
 }>(), {
   allowOther: true,
   kind: 'selection',
   secret: false,
   saveToProjectSecrets: false,
+  saveToUserTokens: false,
 })
 
 const emit = defineEmits<{
-  resolve: [promptId: string, value: string, meta: { secret?: boolean; serviceKey?: string; environment?: string; saveToProjectSecrets?: boolean }]
+  resolve: [promptId: string, value: string, meta: { secret?: boolean; serviceKey?: string; environment?: string; saveToProjectSecrets?: boolean; saveToUserTokens?: boolean }]
   cancel: [promptId: string]
 }>()
 
@@ -121,6 +124,7 @@ function submit() {
     serviceKey: props.serviceKey,
     environment: props.environment,
     saveToProjectSecrets: props.saveToProjectSecrets || undefined,
+    saveToUserTokens: props.saveToUserTokens || undefined,
   })
   textValue.value = ''
 }

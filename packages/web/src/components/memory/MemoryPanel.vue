@@ -1,5 +1,6 @@
 <template>
   <div class="memory-panel">
+    <UserKeyVaultPanel />
     <ProjectSecretsPanel />
     <SessionMemoryList />
     <PersonalMemoryList />
@@ -13,6 +14,7 @@ import ProjectSecretsPanel from './ProjectSecretsPanel.vue'
 import SessionMemoryList from './SessionMemoryList.vue'
 import PersonalMemoryList from './PersonalMemoryList.vue'
 import EpisodicTimeline from './EpisodicTimeline.vue'
+import UserKeyVaultPanel from './UserKeyVaultPanel.vue'
 import { useMemoryData } from '@/composables/useMemoryData'
 import { useProjectStore } from '@/stores/project'
 

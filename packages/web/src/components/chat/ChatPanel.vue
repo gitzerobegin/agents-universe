@@ -137,7 +137,7 @@ function handleAbort() {
 function handleResolve(
   promptId: string,
   value: string,
-  meta?: { secret?: boolean; serviceKey?: string; environment?: string; saveToProjectSecrets?: boolean },
+  meta?: { secret?: boolean; serviceKey?: string; environment?: string; saveToProjectSecrets?: boolean; saveToUserTokens?: boolean },
 ) {
   send({
     type: 'user_selection_response',
@@ -147,6 +147,7 @@ function handleResolve(
     ...(meta?.serviceKey && { service_key: meta.serviceKey }),
     ...(meta?.environment && { environment: meta.environment }),
     ...(meta?.saveToProjectSecrets && { save_to_project_secrets: true }),
+    ...(meta?.saveToUserTokens && { save_to_user_tokens: true }),
   })
   convStore.resolvePrompt(promptId)
 }

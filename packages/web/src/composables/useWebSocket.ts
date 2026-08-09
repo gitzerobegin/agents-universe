@@ -222,6 +222,7 @@ export function useWebSocket(conversationId: Ref<string | null>) {
           serviceKey: msg.service_key as string | undefined,
           environment: msg.environment as string | undefined,
           saveToProjectSecrets: msg.save_to_project_secrets as boolean | undefined,
+          saveToUserTokens: msg.save_to_user_tokens as boolean | undefined,
         })
         // Mark the running user_confirm tool call as done so UI stops showing "工具运行中"
         for (const tc of conv.activeToolCalls) {
@@ -254,6 +255,11 @@ export function useWebSocket(conversationId: Ref<string | null>) {
         ]).then(([{ useProjectSecretsStore }, { useProjectStore }]) => {
           const pid = useProjectStore().currentProject?.project_id
           if (pid) useProjectSecretsStore().load(pid)
+        })
+        break
+      case 'user_tokens_updated':
+        import('@/stores/userTokens').then(({ useUserTokensStore }) => {
+          useUserTokensStore().load()
         })
         break
       case 'budget_exceeded':

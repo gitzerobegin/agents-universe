@@ -105,6 +105,7 @@ export interface SelectionPrompt {
   serviceKey?: string
   environment?: string
   saveToProjectSecrets?: boolean
+  saveToUserTokens?: boolean
 }
 
 export interface AgentTask {
@@ -260,4 +261,14 @@ export interface ProjectSecret {
   key_hint: string | null
   created_by: string
   updated_at: string | null
+}
+
+// ── User Key Vault ────────────────────────────────────────────────────────────
+
+export interface UserTokenEntry {
+  service_key: string
+  display_name: string | null
+  key_hint: string | null
+  base_url: string | null
+  model_id: string | null
 }

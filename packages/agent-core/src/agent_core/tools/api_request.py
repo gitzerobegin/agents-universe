@@ -172,12 +172,16 @@ class ApiRequestTool(Tool):
             },
             "auth_type": {
                 "type": "string",
-                "enum": ["bearer", "api_key_header", "basic", "cookie", "custom_header", "none"],
+                "enum": ["bearer", "api_key_header", "basic", "cookie", "custom_header", "body_field", "none"],
                 "default": "bearer",
             },
             "secret_ref": {
                 "type": "string",
-                "description": "Secret reference key (e.g. third_party:crm:uat). Resolved server-side.",
+                "description": "Secret reference key (e.g. third_party:crm:uat). Resolved server-side. Used for single-secret auth.",
+            },
+            "secret_refs": {
+                "type": "object",
+                "description": "Multi-secret references for auth types needing multiple values (e.g. basic auth). Keys are placeholder names, values are secret_ref keys. e.g. {\"username\": \"svc:user\", \"password\": \"svc:pass\"}.",
             },
             "secret_scope": {
                 "type": "string",
@@ -191,7 +195,11 @@ class ApiRequestTool(Tool):
             },
             "auth_prefix": {
                 "type": "string",
-                "description": "Value prefix for custom_header (e.g. 'Token ')",
+                "description": "Value prefix for custom_header (e.g. 'Token '). Supports placeholders for multi-secret: '{username}:{password}'",
+            },
+            "auth_field_name": {
+                "type": "string",
+                "description": "JSON body field name for body_field auth type (e.g. 'apiKey')",
             },
             "response_mode": {
                 "type": "string",
@@ -332,68 +340,111 @@ class ApiRequestTool(Tool):
                 if confirm_result != "allow":
                     return {"error": "Request denied by user", "cancelled": True}
 
-        # 7. Secret resolution
-        secret: str | None = None
-        if auth_type != "none" and secret_ref:
-            from ._auth import get_secret_optional
-            if params.get("secret_scope", "project") == "user":
-                from ._auth import get_token_optional
-                secret = await get_token_optional(context, secret_ref)
-            else:
-                secret = await get_secret_optional(context, secret_ref, environment=environment)
-            if secret is None:
-                session = getattr(context, "session", None)
-                if session:
-                    prompt_id = str(uuid.uuid4())
-                    try:
-                        prompt_result = await session.request_user_selection(
-                            prompt_id=prompt_id,
-                            field_key=secret_ref,
-                            question=f"API token required for {integration_key} ({environment or 'default'})",
-                            kind="text",
-                            secret=True,
-                            task_id=context.current_task_id,
-                            service_key=secret_ref,
-                            environment=environment,
-                            save_to_project_secrets=True,
-                            options=[],
-                            timeout=300.0,
-                        )
-                    except RuntimeError:
+        # 7. Secret resolution - supports single secret_ref or multi secret_refs
+        secrets: dict[str, str] = {}  # placeholder -> plaintext value
+
+        if auth_type != "none":
+            secret_refs_map: dict[str, str] = {}
+            if params.get("secret_refs"):
+                secret_refs_map = dict(params["secret_refs"])
+            elif secret_ref:
+                secret_refs_map = {"_default": secret_ref}
+
+            secret_scope = params.get("secret_scope", "project")
+            save_to_user = secret_scope == "user"
+
+            from ._auth import get_secret_optional, get_token_optional
+
+            for placeholder, skey in secret_refs_map.items():
+                if save_to_user:
+                    val = await get_token_optional(context, skey)
+                else:
+                    val = await get_secret_optional(context, skey, environment=environment)
+                if val is None:
+                    session = getattr(context, "session", None)
+                    if session:
+                        prompt_id = str(uuid.uuid4())
+                        try:
+                            prompt_result = await session.request_user_selection(
+                                prompt_id=prompt_id,
+                                field_key=skey,
+                                question=f"API token required for {integration_key} ({environment or 'default'}): {skey}",
+                                kind="text",
+                                secret=True,
+                                task_id=context.current_task_id,
+                                service_key=skey,
+                                environment=environment,
+                                save_to_user_tokens=save_to_user,
+                                save_to_project_secrets=not save_to_user,
+                                options=[],
+                                timeout=300.0,
+                            )
+                        except RuntimeError:
+                            return {
+                                "error": f"Secret prompt for {skey!r} timed out",
+                                "secret_ref": skey,
+                            }
+                        if prompt_result == "secret_saved":
+                            if context.db_session:
+                                await context.db_session.commit()
+                            if save_to_user:
+                                val = await get_token_optional(context, skey)
+                            else:
+                                val = await get_secret_optional(context, skey, environment=environment)
+                    if not val:
                         return {
-                            "error": f"Secret prompt for {secret_ref!r} timed out",
-                            "secret_ref": secret_ref,
+                            "error": f"Secret {skey!r} not available after prompt",
+                            "secret_ref": skey,
                         }
-                    if prompt_result == "secret_saved":
-                        if context.db_session:
-                            await context.db_session.commit()
-                        secret = await get_secret_optional(context, secret_ref, environment=environment)
-                if not secret:
-                    return {
-                        "error": f"Secret {secret_ref!r} not available after prompt",
-                        "secret_ref": secret_ref,
-                    }
+                secrets[placeholder] = val
+
+        # Single-secret convenience (for single secret_ref backward compat)
+        _secret = secrets.get("_default")
 
         # 8. Build request headers with auth injection
         request_headers: dict[str, str] = dict(extra_headers)
 
-        if auth_type != "none" and secret:
+        def _first_secret() -> str | None:
+            """Return the single secret value for single-secret auth types."""
+            return _secret or next(iter(secrets.values()), None)
+
+        if auth_type != "none" and secrets:
             if auth_type == "bearer":
-                request_headers["Authorization"] = f"Bearer {secret}"
+                request_headers["Authorization"] = f"Bearer {_first_secret()}"
             elif auth_type == "api_key_header":
                 header = auth_header_name or "X-API-Key"
-                request_headers[header] = secret
+                request_headers[header] = _first_secret()
             elif auth_type == "basic":
-                encoded = base64.b64encode(f":{secret}".encode()).decode()
+                user = secrets.get("username", "")
+                pwd = secrets.get("password", _secret or "")
+                encoded = base64.b64encode(f"{user}:{pwd}".encode()).decode()
                 request_headers["Authorization"] = f"Basic {encoded}"
             elif auth_type == "cookie":
-                request_headers["Cookie"] = secret
+                request_headers["Cookie"] = _first_secret()
             elif auth_type == "custom_header":
                 if not auth_header_name:
                     return {
                         "error": "auth_header_name is required when auth_type is 'custom_header'",
                     }
-                request_headers[auth_header_name] = f"{auth_prefix or ''}{secret}"
+                if auth_prefix and "{" in auth_prefix:
+                    # Multi-secret template: e.g. "{username}:{password}"
+                    try:
+                        request_headers[auth_header_name] = auth_prefix.format(**secrets)
+                    except KeyError as exc:
+                        return {
+                            "error": f"auth_prefix placeholder {exc} not found in secret_refs",
+                        }
+                else:
+                    request_headers[auth_header_name] = f"{auth_prefix or ''}{_first_secret()}"
+            elif auth_type == "body_field":
+                field_name = params.get("auth_field_name")
+                if not field_name:
+                    return {
+                        "error": "auth_field_name is required when auth_type is 'body_field'",
+                    }
+                if json_body is None:
+                    json_body = {}
+                json_body[field_name] = _first_secret()
 
         # 9. Send request
         http = ensure_http_client(context, target_url=full_url)
