@@ -7,12 +7,12 @@ title: Custom Third-Party API Integrations
 
 # Custom Third-Party API Integrations
 
-This file defines how agents call customer-owned or third-party APIs through the `api_request` tool.
+Defines how agents call customer-owned/third-party APIs via the `api_request` tool.
 
 **Security rules:**
-- Never store plaintext secrets in this file or any knowledge/memory. Use only `secret_ref` values.
-- Secrets are stored in project secrets and resolved server-side by the tool.
-- Never pass authentication values in `headers` or `json_body` parameters.
+- Never store plaintext secrets here or in any knowledge/memory — use only `secret_ref` values.
+- Secrets are stored as project secrets, resolved server-side by the tool.
+- Never pass auth values in `headers` or `json_body`.
 
 ## Integration Catalog
 
@@ -22,7 +22,7 @@ This file defines how agents call customer-owned or third-party APIs through the
 
 ## Integration Template
 
-Copy the block below for each third-party system this project integrates with:
+Copy this block per third-party system:
 
 ```yaml
 integration_key: <unique-key>
@@ -58,14 +58,14 @@ endpoints:
     response_json_path: data
 ```
 
-`response_json_path` uses plain dot notation (`data`, `data.items`) — the tool does not understand the `$.` JSONPath prefix. Set `side_effect: true` on endpoints that change state; it forces a user confirmation even for GET requests.
+`response_json_path` uses plain dot notation (`data`, `data.items`) — the `$.` JSONPath prefix is not supported. Set `side_effect: true` on state-changing endpoints; it forces user confirmation even for GET.
 
 ## Usage Rules
 
-1. **Use `api_request` for authenticated APIs** — never use `web_fetch` for APIs requiring credentials.
-2. **Prefer `endpoint_key`** from the catalog above. The `api_request` tool resolves it **server-side from this file**: the endpoint's method default, path, per-environment base_url, allowed_hosts, response_json_path, and auth defaults are applied automatically. Only use a raw `path` when the catalog does not cover the needed endpoint.
-3. **Never pass auth in headers/body** — the tool injects authentication server-side from `secret_ref`.
-4. **Missing non-secret config** (base URL, allowed hosts) — ask the user with `user_confirm(kind="text")` and save to project-scoped personal memory via `memory_rw`.
-5. **Missing secrets** — let `api_request` handle it; the tool will trigger a secure prompt and save to project secrets automatically.
-6. **Write operations** — always confirm with the user before POST/PUT/PATCH/DELETE, especially in production environments.
-7. **Response handling** — use `response_json_path` to extract only needed data and keep context window usage minimal.
+1. **Authenticated APIs: use `api_request`**, never `web_fetch`.
+2. **Prefer `endpoint_key`** from the catalog; `api_request` resolves it **server-side from this file** — method, path, per-environment base_url, allowed_hosts, response_json_path, auth defaults applied automatically. Use a raw `path` only when the catalog lacks the endpoint.
+3. **Never pass auth in headers/body** — the tool injects it server-side from `secret_ref`.
+4. **Missing non-secret config** (base URL, allowed hosts) — ask via `user_confirm(kind="text")`, save to project-scoped personal memory via `memory_rw`.
+5. **Missing secrets** — let `api_request` handle it: it triggers a secure prompt and saves to project secrets automatically.
+6. **Write operations** — confirm with the user before POST/PUT/PATCH/DELETE, especially in production.
+7. **Response handling** — use `response_json_path` to extract only needed data, minimizing context usage.

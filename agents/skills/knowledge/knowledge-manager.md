@@ -12,63 +12,56 @@ tools:
 
 Maintain the knowledge files under `knowledge/` so the agent keeps getting smarter across repeated runs.
 
-Use `knowledge/_template/` as the baseline file set. If a project knowledge directory contains additional established files, keep this reference table in sync instead of treating those files as ad hoc notes.
+Use `knowledge/_template/` as the baseline file set. If a project knowledge directory contains additional established files, keep this reference table in sync rather than treating them as ad hoc notes.
 
-When a project knowledge directory must be initialized, use `filesystem(operation="create_dir", path="knowledge")` followed by creating the template files via `knowledge_rw(operation="write", ...)`.
-
-For routine knowledge updates, use the `knowledge_rw` tool to read and write Markdown files directly, and append to `history.md`.
+To initialize a project knowledge directory, use `filesystem(operation="create_dir", path="knowledge")` then create the template files via `knowledge_rw(operation="write", ...)`. For routine updates, read/write Markdown files directly with `knowledge_rw` and append to `history.md`.
 
 ## Knowledge File Reference
 
 | File | Contents | Update Frequency |
 |------|----------|------------------|
-| `context.md` | Overall project background, business goals, architecture summary | Establish early in the project, update infrequently |
-| `glossary.md` | Domain terms, abbreviations, glossary entries | Append when new terms appear |
-| `login-and-user-switch.md` | Login entry points, user or company or tenant switching modes, verified account combinations | Update after login-flow or permission-exploration corrections |
-| `page-map.md` | Page routes -> functional module mapping | Update when requirements change |
-| `ui-patterns.md` | Verified UI selectors and interaction patterns | Update after each testing correction |
-| `api-map.md` | Product-owned APIs and API entry structure (index only — detail schemas in `technical/api/*.md`) | Update after OpenAPI or service-level API discovery; **MUST also create/update detail files** |
-| `kong-map.md` | Kong / API gateway relative paths, accessName fallback (index only — detail in `technical/kong/*.md`) | Update when new routes are added; **MUST also create/update detail files** |
-| `integrations/custom-api.md` | Customer-owned and third-party API integration catalog: base URLs, allowed hosts, auth secret refs, endpoint catalog, and usage rules | Establish during onboarding; update when API systems/endpoints change |
-| `permission-matrix.md` | Entitlement -> menu, page action, API, data-scope, or masking behavior mappings | Update after permission documents, UI observation, API/code discovery, or role-difference checks |
-| `role-matrix.md` | Executable role archetypes, observed accounts, capability bundles, and minimum entitlement combinations | Update after account discovery, role exploration, or permission-baseline corrections |
+| `context.md` | Overall background, business goals, architecture summary | Establish early, update infrequently |
+| `glossary.md` | Domain terms and abbreviations | Append when new terms appear |
+| `login-and-user-switch.md` | Login entry points, user/company/tenant switching modes, verified accounts | After login-flow or permission corrections |
+| `page-map.md` | Page routes -> functional module mapping | When requirements change |
+| `ui-patterns.md` | Verified UI selectors and interaction patterns | After each testing correction |
+| `api-map.md` | Product-owned APIs, entry structure (index only — detail schemas in `technical/api/*.md`) | After OpenAPI/service discovery; **MUST also create/update detail files** |
+| `kong-map.md` | Kong/gateway relative paths, accessName fallback (index only — detail in `technical/kong/*.md`) | When new routes are added; **MUST also create/update detail files** |
+| `integrations/custom-api.md` | Customer-owned and third-party API integration catalog: base URLs, allowed hosts, auth secret refs, endpoint catalog, usage rules | During onboarding; when API systems/endpoints change |
+| `permission-matrix.md` | Entitlement -> menu, page action, API, data-scope, or masking mappings | After permission docs, UI observation, API/code discovery, or role-difference checks |
+| `role-matrix.md` | Executable role archetypes, observed accounts, capability bundles, minimum entitlements | After account discovery, role exploration, or permission-baseline corrections |
 | `test-patterns.md` | Reusable testing strategies and patterns | Extract after design is completed |
 | `history.md` | Knowledge update log | Append on every change |
 
 ## Knowledge Sources
 
-1. **Pulled from Confluence**: transformed from documents through the `confluence-reader` skill
+1. **Pulled from Confluence**: transformed from documents via the `confluence-reader` skill
 2. **Execution feedback**: extracted from diffs after the user corrects generated code
-3. **Design insights**: taken from `designInsights` output by `test-designer`
+3. **Design insights**: from `designInsights` output by `test-designer`
 4. **Manual additions**: the user edits knowledge files directly
-5. **Guided acquisition**: collected through structured interviews by the `project-customization-expert` agent, who asks the user questions and writes structured knowledge files based on the answers
+5. **Guided acquisition**: structured interviews by the `project-customization-expert` agent, who asks the user questions and writes structured knowledge files from the answers
 
 ## Update Rules
 
 Scoping reminder:
 
-- When adding a new durable knowledge file to `knowledge/_template/` or the project's `knowledge/` directory, also update this reference table with its ownership and update trigger.
+- When adding a new durable knowledge file to `knowledge/_template/` or a project's `knowledge/` directory, also update this reference table (ownership + update trigger).
 - Do not expand knowledge into a full schema catalog by default.
-- For self-adapt DB access or other Kong-backed DB fallback routes, record only the tables that automation actually touches and only when their purpose matters for test design, traceability, or Jira explanation.
-- If table meaning is still unknown, keep a short placeholder note instead of inventing a full purpose description.
+- For self-adapt DB or other Kong-backed DB fallback routes, record only the tables automation actually touches, and only when their purpose matters for test design, traceability, or Jira explanation.
+- If table meaning is still unknown, keep a short placeholder note instead of inventing a purpose.
 
 ### Additions
-- Append new entries at the end of the file.
-- Use second-level headings `##` for categorization.
-- Add a source marker to each entry: `<!-- source: {confluence-page-id | issue-key | manual} -->`
+- Append new entries at the end of the file; use `##` headings for categorization; add a source marker to each entry: `<!-- source: {confluence-page-id | issue-key | manual} -->`
 
 ### Merges
-- Keep only one entry for the same term or concept and retain the latest explanation.
-- Preserve the old version as a comment: `<!-- deprecated: ... -->`
+- Keep only one entry per term or concept, retaining the latest explanation; preserve the old version as a comment: `<!-- deprecated: ... -->`
 
 ### Retirement
-- Mark entries that have not been referenced for more than 90 days as `[stale]`.
-- Delete them only after user confirmation.
+- Mark entries not referenced for more than 90 days as `[stale]`; delete only after user confirmation.
 
 ### Template Pruning
 When a project is not a software/testing project, some template files may be irrelevant.
-- Do NOT delete them silently. Instead, add `status: not_applicable` to frontmatter and note the reason in the body.
-- Use `user_confirm` before marking any file as not_applicable.
+- Do NOT delete them silently. Add `status: not_applicable` to frontmatter, note the reason in the body, and use `user_confirm` first.
 - If a template can be repurposed (e.g., `test-patterns` -> `quality-checklist`), rewrite its content while keeping the slug.
 - Always record pruning decisions in `system/history`.
 
@@ -78,9 +71,9 @@ When a project is not a software/testing project, some template files may be irr
 
 Knowledge files can be organized into a parent/child tree with three levels:
 
-- **Index files** (`knowledge_level: index`): Always loaded at project start. Serve as navigational maps pointing to detail files. Keep body concise (<500 words).
-- **Detail files** (`knowledge_level: detail`): Deferred — only loaded on-demand when the agent calls `knowledge_rw(operation="load", slug="...")`. Contain in-depth content.
-- **Auto files** (`knowledge_level: auto`): Default level. Loaded if at depth 0 (no parent); deferred if they have a parent at depth > 0.
+- **Index files** (`knowledge_level: index`): Always loaded at project start. Navigational maps pointing to detail files. Body stays under the 500-word limit (Maintenance Rules).
+- **Detail files** (`knowledge_level: detail`): Deferred — loaded on-demand via `knowledge_rw(operation="load", slug="...")`. In-depth content.
+- **Auto files** (`knowledge_level: auto`): Default. Loaded at depth 0 (no parent); deferred with a parent at depth > 0.
 
 Maximum hierarchy depth: 5 levels.
 
@@ -117,20 +110,20 @@ tags: [api, users]
 
 ### When to Create an Index (Trigger Conditions)
 
-1. **Primary file exceeds ~500 words**: A main (non-detail) file is loaded into context every turn. Keep it concise - split into an index summary + detail files when it grows beyond 500 words.
+1. **Primary file grows large**: A main (non-detail) file is loaded into context every turn — keep it under the 500-word limit (Maintenance Rules below); split into an index summary + detail files when it grows beyond that.
 2. **4+ distinct sub-topics in one file**: Sections that could be independently referenced warrant their own detail files.
-3. **5+ related files in a category**: A directory accumulates many related flat files - introduce an index for navigation.
-4. **Selective loading is needed**: Agents frequently load a file but only use a subset of its content.
-5. **Total primary files exceed 12**: When a project has more than 12 non-detail files, consider merging related files or demoting low-frequency files to `knowledge_level: detail` with a parent index.
+3. **5+ related files in a category**: A directory accumulates many related flat files — introduce an index for navigation.
+4. **Selective loading needed**: Agents frequently load a file but only use a subset of its content.
+5. **Total primary files exceed 12**: Consider merging related files or demoting low-frequency files to `knowledge_level: detail` with a parent index.
 
 Do NOT create hierarchy preemptively. Prefer flat files until a trigger condition is met.
 
 ### How to Split a Flat File into Hierarchy
 
 1. **Assess**: Identify logical sub-sections that form independent knowledge units.
-2. **Create the index file**: Write with `knowledge_level: index` at the original slug. Body = summary table/list with one-line descriptions of each child.
-3. **Create detail files**: For each sub-section, write with `knowledge_level: detail` and `parent` pointing to the index slug.
-4. **Update the index's `children` list**: Ensure it lists all child slugs.
+2. **Create the index file**: `knowledge_level: index` at the original slug. Body = summary table/list with one-line descriptions of each child.
+3. **Create detail files**: Per sub-section, `knowledge_level: detail` with `parent` pointing to the index slug.
+4. **Update the index's `children` list** to list all child slugs.
 5. **Verify symmetry**: Every child's `parent` must match the index; the index's `children` must list every child.
 6. **Append to `history.md`**: Record the hierarchy creation.
 
@@ -207,15 +200,15 @@ The same pattern applies to `kong-map.md` — if Kong route details (full reques
 When the user asks to refresh, relearn, or re-fetch Swagger/API docs, you MUST:
 
 1. **Update `api-map.md`** — refresh the service catalog, endpoint list, counts
-2. **Update each existing detail file** — re-fetch the OpenAPI spec for that service and update the request/response schemas in `technical/api/{service-slug}.md`
-3. **Create NEW detail files** — if new services appeared that don't have a detail file yet, create them
-4. **Remove stale entries** — if a service no longer exists, mark its detail file as `[stale]` and remove from `api-map.md` children
+2. **Update each existing detail file** — re-fetch that service's OpenAPI spec and update the request/response schemas in `technical/api/{service-slug}.md`
+3. **Create NEW detail files** — for new services without one yet
+4. **Remove stale entries** — mark defunct services' detail files `[stale]` and drop them from `api-map.md` children
 
-A refresh that only updates `api-map.md` without touching detail files is INCOMPLETE. The detail files contain the actual schema definitions that the agent uses for test generation and API interaction — they must stay in sync.
+A refresh that only updates `api-map.md` without touching detail files is INCOMPLETE — the detail files hold the actual schemas used for test generation and API interaction; they must stay in sync.
 
 **Quick check after refresh:**
 - `ls knowledge/technical/api/` should have one `.md` file per service listed in `api-map.md`
-- Each detail file's content should reflect the latest OpenAPI spec
+- Each detail file reflects the latest OpenAPI spec
 - `api-map.md` `children` list matches the actual files
 
 ### Navigating Hierarchy at Runtime
@@ -229,7 +222,7 @@ A refresh that only updates `api-map.md` without touching detail files is INCOMP
 ### Maintenance Rules
 
 - An index file body MUST NOT exceed 500 words. If it grows larger, it is trying to be a detail file.
-- A detail file's `parent` MUST reference an existing index file.
+- A detail file's `parent` MUST reference an existing index file (symmetry rules in the split steps above).
 - If a child file is retired, remove it from the parent's `children` list.
 - If an index file is retired, promote or flatten its children first.
 - When a detail file is loaded, prefer also reading the parent index for context orientation.
@@ -254,11 +247,11 @@ When a project needs third-party system access (issue tracker, source control, A
 2. Save to project-scoped personal memory: `memory_rw(operation="save", memory_type="project_setting", key="...", value="...", domain="...")`.
 3. Do NOT write customer-specific config into `knowledge/environment/environment.md` or any framework template.
 
-**Exception — Kong base URL:** the `kong` tool parses its base URL from the env block of `knowledge/environment/environment.md` (keys like `KONG_BASE_URL_DEV`, `KONG_BASE_URL_UAT`). It does not read personal memory or env vars. So for Kong only, write those keys into `knowledge/environment/environment.md` with `knowledge_rw` — do not store them in personal memory.
+**Exception — Kong base URL:** the `kong` tool parses its base URL from the env block of `knowledge/environment/environment.md` (keys like `KONG_BASE_URL_DEV`, `KONG_BASE_URL_UAT`), not from personal memory or env vars. For Kong only, write those keys into that file with `knowledge_rw`.
 
 ### Third-party API endpoint catalogs
 
-For stable integration definitions (base URLs, allowed hosts, auth types, endpoint catalogs), update `integrations/custom-api.md` using `knowledge_rw`. This is shared project knowledge that helps all agents understand how to call the system.
+For stable integration definitions (base URLs, allowed hosts, auth types, endpoint catalogs), update `integrations/custom-api.md` via `knowledge_rw` — shared project knowledge all agents use to call the system.
 
 ### Secrets (tokens, passwords, API keys)
 
@@ -268,7 +261,7 @@ Never collect or store secrets in knowledge files or personal memory. Use:
 
 ### Legacy environment.md
 
-If `knowledge/environment/environment.md` already contains non-secret config from a previous setup, you may read it for backward compatibility. But all new config should go to project-scoped personal memory. If you find secrets in environment.md, warn the user and suggest migrating to project secrets.
+If `knowledge/environment/environment.md` already holds non-secret config from a previous setup, you may read it for backward compatibility; all new config goes to project-scoped personal memory. If you find secrets in environment.md, warn the user and suggest migrating to project secrets.
 
 ## Triggers
 

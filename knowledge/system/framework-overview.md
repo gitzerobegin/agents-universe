@@ -9,7 +9,7 @@ tags: ["architecture", "overview", "getting-started"]
 
 ## What This Framework Does
 
-Agents Universe is an enterprise AI agent framework that:
+An enterprise AI agent framework that:
 - Runs AI agents inside Linux containers
 - Connects to multiple LLM providers (Azure OpenAI, OpenAI, Google Gemini, Anthropic Claude)
 - Lets each user configure their own models (Settings → AI Models) and pick one per conversation
@@ -19,16 +19,16 @@ Agents Universe is an enterprise AI agent framework that:
 ## Core Components
 
 ### Agent (agent.py)
-The orchestrator. Runs in two modes:
+The orchestrator. Two modes:
 - **Chat mode**: Single LLM call, streams response
-- **Task mode**: Calls `plan_task` tool to generate task list, then executes each task sequentially
+- **Task mode**: Calls `plan_task` to generate a task list, then executes each task sequentially
 
 ### LLM Provider (providers/)
 Abstract interface with lazy-loaded adapters: `anthropic`, `openai`, `azure_openai`, `google_gemini`.
 Models are configured per user in Settings → AI Models (`user_model_configs` table, API keys
 AES-256-GCM encrypted) and selected per conversation in the UI — the first usable config is the
-fallback. There is no automatic complexity-based routing: `complexity.py` and the `model_low/mid/high`
-columns on the `agents` table are legacy and not used at runtime. History compression summarizes
+fallback. No automatic complexity-based routing: `complexity.py` and the `model_low/mid/high`
+columns on the `agents` table are legacy, unused at runtime. History compression summarizes
 with the same model as the current conversation.
 
 ### Knowledge Loader (knowledge/loader.py)
@@ -36,9 +36,9 @@ Two-tier loading when a project is selected. No embedding model, no vector searc
 1. **Primary files** (no `knowledge_level: detail` in frontmatter): read in full from disk,
    injected into context
 2. **Detail files** (`knowledge_level: detail`): indexed in DB — only metadata + summary exposed;
-   the agent loads content on demand via `knowledge_rw load` and it is released when the
-   associated task completes or on explicit unload
-Cross-references use `[[slug]]` syntax, resolved to `knowledge_id` at index time.
+   content loads on demand via `knowledge_rw load`, released when the associated task
+   completes or on explicit unload
+Cross-references use `[[slug]]`, resolved to `knowledge_id` at index time.
 
 ### Tool Registry (tools/)
 Core tools (always available): `filesystem`, `knowledge_rw`, `memory_rw`, `web_fetch`,

@@ -2,7 +2,7 @@
 category: skills
 slug: skills/test-patterns
 tags: [testing, patterns, qa]
-template_words: 83
+template_words: 93
 title: Test Pattern Library
 ---
 
@@ -11,6 +11,8 @@ title: Test Pattern Library
 ## File Naming
 
 `{issue-key}-{concise-english-description}.spec.ts` (e.g. `dm-3825-inventory-sync.spec.ts`)
+
+Whole-system plans: fixed name `tests/test-plan.md`, case IDs `SYS-{3-digit}` (see `testing/system-test-planner`).
 
 ## Validation Patterns
 

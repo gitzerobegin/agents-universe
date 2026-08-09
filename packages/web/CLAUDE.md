@@ -4,18 +4,16 @@ Vue 3 + TypeScript + Vite. Codex-style three-panel layout.
 
 ## Stack
 
-| 层 | 选型 |
-|---|---|
-| 框架 | Vue 3.5 + `<script setup>` + TypeScript |
-| 状态管理 | Pinia 2 (`stores/`) |
-| 路由 | Vue Router 4 (`router/`) |
-| 构建 | Vite 5 + @vitejs/plugin-vue |
-| 样式 | Tailwind CSS 3 + 手写 CSS（`index.css` + `styles/layout.css`） |
-| Markdown | markdown-it + markdown-it-highlightjs |
-| 图标 | lucide-vue-next |
-| 编辑器 | CodeMirror 6（`Composer.vue`） |
-| 图表 | mermaid + dompurify（`MermaidBlock.vue`） |
-| HTTP | 原生 fetch 封装（`api/client.ts`） |
+- 框架: Vue 3.5 + `<script setup>` + TypeScript
+- 状态管理: Pinia 2 (`stores/`)
+- 路由: Vue Router 4 (`router/`)
+- 构建: Vite 5 + @vitejs/plugin-vue
+- 样式: Tailwind CSS 3 + 手写 CSS（`index.css` + `styles/layout.css`）
+- Markdown: markdown-it + markdown-it-highlightjs
+- 图标: lucide-vue-next
+- 编辑器: CodeMirror 6（`Composer.vue`）
+- 图表: mermaid + dompurify（`MermaidBlock.vue`）
+- HTTP: 原生 fetch 封装（`api/client.ts`）
 
 ## Layout
 
@@ -41,16 +39,14 @@ AppLayout.vue
 
 Pinia stores in `stores/`. **不要用 Vue provide/inject** 做跨面板状态。
 
-| Store | 内容 |
-|---|---|
-| `project.ts` | 当前工作区、项目、项目列表；切换项目时 reset 其他 stores |
-| `conversation.ts` | 消息、流式内容、Token 用量、任务列表、工具调用 |
-| `knowledge.ts` | 知识文件、完整度、本轮加载、动态加载 |
-| `agent.ts` | 智能体列表、当前智能体、模型配置 |
-| `memory.ts` | 会话笔记、个人记忆、情节记忆 |
-| `auth.ts` | 用户信息、认证状态 |
+- `project.ts` — 当前工作区、项目、项目列表；切换项目时 reset 其他 stores
+- `conversation.ts` — 消息、流式内容、Token 用量、任务列表、工具调用
+- `knowledge.ts` — 知识文件、完整度、本轮加载、动态加载
+- `agent.ts` — 智能体列表、当前智能体、模型配置
+- `memory.ts` — 会话笔记、个人记忆、情节记忆
+- `auth.ts` — 用户信息、认证状态
 
-**项目切换**时 `projectStore.setCurrentProject()` 会自动 reset conversation/knowledge/memory stores。
+**项目切换**时 `projectStore.setCurrentProject()` 自动 reset conversation/knowledge/memory stores。
 
 ## WebSocket
 
@@ -69,7 +65,7 @@ Pinia stores in `stores/`. **不要用 Vue provide/inject** 做跨面板状态�
 
 ## API Layer
 
-`api/` 目录包含类型化的 fetch 封装函数，统一使用 `apiFetch<T>` 基础函数（带 `credentials: include`）。
+`api/` 为类型化 fetch 封装，统一使用 `apiFetch<T>`（`credentials: include`）。
 
 ## Token Meter
 
@@ -80,7 +76,7 @@ Pinia stores in `stores/`. **不要用 Vue provide/inject** 做跨面板状态�
 
 ## 独立运行
 
-项目完全自包含在 `packages/web/`，不依赖 monorepo 其他包：
+完全自包含在 `packages/web/`，不依赖 monorepo 其他包：
 ```bash
 cd packages/web
 npm install

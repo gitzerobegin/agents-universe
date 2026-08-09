@@ -1,6 +1,6 @@
 ---
 slug: "integration/git-pr-manager"
-description: "Discover, inspect, approve, and merge GitHub Enterprise pull requests via the github tool with API-backed metadata. Use when the task asks to list PRs, inspect a PR diff, find PRs for a person or reviewer, check open PR queues, approve a PR, merge a PR, or gather PR evidence before review, approve, or merge."
+description: "Discover, inspect, approve, and merge GitHub Enterprise pull requests via the github tool. Use when the task asks to list PRs, inspect a PR diff, find PRs for a person or reviewer, check open PR queues, approve or merge a PR, or gather PR evidence before review, approve, or merge."
 ---
 
 # Skill: Git PR Manager
@@ -63,7 +63,7 @@ Tool behavior:
 - `get_pr_detail` reads one PR and returns metadata, changed files, commits, reviews, and head-SHA check status.
 - `approve_pr` submits an `APPROVE` review with an optional body comment.
 - `merge_pr` merges a PR with `merge`, `squash`, or `rebase`, and can pin the expected head SHA.
-- `add_pr_comment` posts an issue comment (visible in the PR conversation timeline). Use this to leave review feedback, status updates, or summaries on the PR without submitting a formal review. Requires `body`.
+- `add_pr_comment` posts an issue comment (visible in the PR conversation timeline) — for review feedback, status updates, or summaries without submitting a formal review. Requires `body`.
 
 ## Data Source Priority
 
@@ -73,13 +73,8 @@ Tool behavior:
   - Use the local checkout for code evidence: `git_repo(operation="show"/"search"/"log")` before fetching remote-only content.
 
 2. **`github` tool for all PR operations (remote, only what the local clone cannot provide)**
-  - PR inventory, diff, commits, reviews, comments, checks, approval, and merge live on the remote platform — use `github` for these.
-  - Use `github(operation="get_repo_info", repository="<owner/repo>")`
-  - Use `github(operation="get_user")`
-  - Use `github(operation="list_prs", ...)`
-  - Use `github(operation="get_pr_detail", ...)`
-  - Use `github(operation="approve_pr", ...)` only after the user explicitly requests approval
-  - Use `github(operation="merge_pr", ...)` only after the user explicitly requests merge
+  - PR inventory, diff, commits, reviews, comments, checks, approval, and merge live on the remote platform — use the `github` operations in Tool Calls above.
+  - Call `approve_pr` only after the user explicitly requests approval; call `merge_pr` only after the user explicitly requests merge.
   - Never use `shell(command="git remote get-url origin")` — the clone URL contains an embedded token and will leak credentials in shell output.
 
 3. **Enterprise Git platform as a supplement**
@@ -108,15 +103,14 @@ When the task is to query PRs, review repository PRs, or find PRs for a person, 
 - requested reviewers when the task is reviewer-oriented
 - candidate matches for ambiguous natural-language names such as `fan` or `qiang`
 
-Use the `github` tool:
+Use the `github` tool (operation forms in Tool Calls above):
 
-1. **Before any remote call**, run `git_repo(operation="list_repos")` once and check the local clone's state with `git_repo(operation="status", repository="<repo>")`. Then update the local code and switch to the default branch: `git_repo(operation="checkout", repository="<repo>", branch="main")` followed by `git_repo(operation="pull", repository="<repo>")`, so local evidence reflects the latest main. The open PR list itself only exists on the remote, but the repository anchor, current branch, and checkout cleanliness come from the local workspace first.
+1. **Before any remote call**, run `git_repo(operation="list_repos")` once and check the local clone's state with `git_repo(operation="status", repository="<repo>")`. Then `git_repo(operation="checkout", repository="<repo>", branch="main")` and `git_repo(operation="pull", repository="<repo>")` so local evidence reflects the latest main. The open PR list itself only exists on the remote; the repository anchor, current branch, and checkout cleanliness come from the local workspace first.
 2. `github(operation="get_repo_info", repository="<owner/repo>")` to resolve the current repository when the repo is not explicitly given.
 3. `github(operation="list_prs", repository="<owner/repo>", state="open")` to read the repository queue.
 4. `github(operation="get_user")` when the task is reviewer-oriented and the current login must be resolved.
-5. `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` for the current user's cross-repository review queue.
-6. `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` when the user asks for the current user's open / opening PRs, meaning PRs waiting for the current user's review across repositories.
-7. `github(operation="list_prs", repository="<owner/repo>", state="open", reviewer="<login>")` or `github(operation="list_prs", repository="<owner/repo>", state="open", author="<login>")` when the scope is explicitly one repository.
+5. `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` for the current user's cross-repository review queue — whether the user asks for PRs needing their review or for their own open / opening PRs.
+6. `github(operation="list_prs", repository="<owner/repo>", state="open", reviewer="<login>")` or `github(operation="list_prs", repository="<owner/repo>", state="open", author="<login>")` when the scope is explicitly one repository.
 
 Queue wording rule: `PRs that need my review`, `review-requested`, `my open/opening PRs`, `current user's opening PRs`, `当前用户下的所有 opening PR`, or equivalent reviewer wording means the reviewer queue. Only use the author queue when the user explicitly says PRs created/authored by the current user.
 
@@ -152,12 +146,7 @@ Use an English approval comment that reflects the actual review context.
 
 ### Step 5: Submit Approval
 
-When the prechecks pass, use the `github` tool:
-
-- `github(operation="approve_pr", repository="<owner/repo>", number=<N>, body="<comment>")`
-- `github(operation="approve_pr", url="<PR-URL>", body="<comment>")`
-
-Record at least:
+When the prechecks pass, call `approve_pr` with either repository+number or URL form (see Tool Calls above). Record at least:
 
 - repo
 - PR number
@@ -178,13 +167,7 @@ Use the PR detail result as the main pre-merge source, then select `merge`, `squ
 
 ### Step 7: Merge And Validate
 
-When the prechecks pass, use the `github` tool:
-
-- `github(operation="merge_pr", repository="<owner/repo>", number=<N>, merge_method="merge")`
-- `github(operation="merge_pr", repository="<owner/repo>", number=<N>, merge_method="squash", sha="<HEAD-SHA>")`
-- `github(operation="merge_pr", url="<PR-URL>", merge_method="rebase", commit_title="<commit title>")`
-
-After merge, retain at least:
+When the prechecks pass, call `merge_pr` with the `merge_method` per the user's request or repository policy (see Tool Calls above). After merge, retain at least:
 
 - repo
 - PR number

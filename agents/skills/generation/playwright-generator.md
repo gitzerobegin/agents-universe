@@ -5,7 +5,7 @@ description: "Convert structured test cases into executable Playwright scripts v
 
 # Skill: Playwright Generator
 
-Ensure `workflows/test-artifact-and-jira-conventions.workflow.md` is loaded. If it is not yet loaded for the current task, read it first and follow its shared Jira writing, card-linking, and evidence rules.
+If `workflows/test-artifact-and-jira-conventions.workflow.md` is not loaded for the current task, read it first.
 
 ## Triggers
 
@@ -29,16 +29,15 @@ The tool performs the following automatically:
 1. Writes one spec file at `tests/generated/{slug}.spec.ts`, where `{slug}` is the issue key lowercased with non-alphanumeric characters replaced by `-` (e.g. `PROJ-456` → `proj-456.spec.ts`).
 2. Creates the `tests/` scaffold if missing (`package.json` with `@playwright/test`, `playwright.config.ts`, `tsconfig.json`).
 3. Adds a focused npm script `test:{slug}` to `tests/package.json` (e.g. `test:proj-456`).
-4. Generates a **self-contained** spec: it imports only `@playwright/test`, embeds a login helper (unless `include_login=false`), groups cases with `test.describe('{issue_key}')`, and renders each case as a `test(...)` block with step actions and assertions. There is no framework runtime wrapper — do not import anything from `src/orchestration` or call functions like `runGeneratedCase`; they do not exist.
+4. Generates a **self-contained** spec: imports only `@playwright/test`, embeds a login helper (unless `include_login=false`), groups cases with `test.describe('{issue_key}')`, and renders each case as a `test(...)` block with step actions and assertions. There is no framework runtime wrapper — do not import anything from `src/orchestration` or call functions like `runGeneratedCase`; they do not exist.
 
 ## Generation Principles
 
-1. Each test case in `test_cases` maps to one `test()` block.
-2. The tool derives the filename from `issue_key` — no manual filename suffix.
-3. Provide `steps` as natural-language actions ("navigate to ...", "click ...", "fill ...", "select ..."). The tool converts them into best-effort Playwright actions; review the generated spec and tighten selectors where the heuristic falls short.
-4. Provide `expected_results` as expectations ("... is visible", "URL contains ...", "text contains ...") so the tool can emit assertions.
-5. Set `output_dir` only when the project convention differs from `tests/generated`.
-6. If the product login flow is exercised inside each case instead, pass `include_login=false`.
+1. Each test case in `test_cases` maps to one `test()` block; the filename comes from `issue_key` — no manual filename suffix.
+2. Provide `steps` as natural-language actions ("navigate to ...", "click ...", "fill ...", "select ..."); the tool converts them into best-effort Playwright actions. Review the generated spec and tighten selectors where the heuristic falls short.
+3. Provide `expected_results` as expectations ("... is visible", "URL contains ...", "text contains ...") so the tool can emit assertions.
+4. Set `output_dir` only when the project convention differs from `tests/generated`.
+5. If the product login flow is exercised inside each case instead, pass `include_login=false`.
 
 ## Selector Strategy (Reference Knowledge)
 
@@ -58,7 +57,7 @@ await page.locator('[data-testid="???"]').click();
 
 ## Local Execution Command
 
-Run from the project `tests/` directory, where the local `package.json`, `package-lock.json`, and `playwright.config.ts` are authoritative. The project must declare and install the local `@playwright/test` package; generated specs import it directly.
+Run from the project `tests/` directory, where the local `package.json`, `package-lock.json`, and `playwright.config.ts` are authoritative; the project must declare and install the local `@playwright/test` package, which generated specs import directly.
 
 Command priority (use the first that applies):
 

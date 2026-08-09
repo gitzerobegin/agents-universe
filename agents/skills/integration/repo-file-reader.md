@@ -94,16 +94,16 @@ If `filesystem` fails for a specific file, try these alternatives:
 
 ## Common Mistakes to Avoid
 
-- **Do NOT** attempt to use `cat`, `head`, or `less` via `shell` as the first approach. The `filesystem` tool is always available and does not require any system binary.
+- **Do NOT** use `cat`, `head`, or `less` via `shell` as the first approach. The `filesystem` tool is always available and requires no system binary.
 - **Do NOT** use absolute paths like `/app/projects/slug/repos/...`. Always use relative paths starting with `repos/`.
 - **Do NOT** repeatedly call `git_repo(operation="show")` if it fails. Switch to `filesystem(operation="read_file")` immediately.
 - **Do NOT** guess file paths. Always `list_dir` first to discover the actual structure.
 
 ## File Size Limits
 
-The `filesystem` tool reads the entire file into memory. For very large files (>1MB), consider:
-- Using `git_repo(operation="search", query="keyword")` to find specific sections.
-- Reading only the relevant portions by path (e.g. a specific subdirectory).
+The `filesystem` tool reads the entire file into memory. For very large files (>1MB):
+- Use `git_repo(operation="search", query="keyword")` to find specific sections.
+- Read only the relevant portions by path (e.g. a specific subdirectory).
 
 ## Integration With Other Skills
 

@@ -2,7 +2,7 @@
 category: technical
 slug: technical/system-architecture
 tags: [architecture, system-design, integration]
-template_words: 88
+template_words: 229
 title: System Architecture
 children:
   - technical/technical-stack
@@ -17,8 +17,8 @@ children:
 ## Architecture Overview
 
 - (to be filled: product boundary, frontend applications, backend services, gateways, downstream systems, shared infrastructure, and tenant/project boundaries)
-- Use this file to record the high-level architecture decisions that affect testing, automation, debugging, and agent reasoning.
-- Keep implementation details in the linked technical maps when possible; this page should explain how the pieces fit together.
+- Record high-level architecture decisions affecting testing, automation, debugging, and agent reasoning.
+- Keep implementation details in the linked technical maps; this page explains how the pieces fit together.
 
 ## Component Map
 
@@ -71,8 +71,8 @@ flowchart LR
 
 - Permission source: (to be filled: identity provider, role store, entitlement source, gateway, or upstream system)
 - Permission enforcement point: (to be filled: frontend route guard, gateway, backend service, or multiple layers)
-- Backend-service expectation: record whether each backend service performs business authorization itself or trusts upstream/gateway-enforced authorization.
-- Testing implication: when permission is enforced at the gateway, permission-negative tests should enter through the gateway/UI path first; direct service calls may bypass the real authorization boundary unless the service also implements its own guard.
+- Backend-service expectation: does each backend service perform its own business authorization, or trust upstream/gateway-enforced authorization?
+- Testing implication: with gateway-enforced permission, permission-negative tests should enter via the gateway/UI path first; direct service calls may bypass the real authorization boundary unless the service also implements its own guard.
 
 ## Data Ownership
 
@@ -91,8 +91,8 @@ flowchart LR
 ## Operational Risks For Testing
 
 - Gateway bypass risk: direct backend calls may not prove user-facing permission behavior.
-- Data-source / tenant routing risk: gateway, company, tenant, region, or environment context may select different downstream behavior.
-- Contract drift risk: gateway DTOs, frontend DTOs, and backend DTOs may differ.
+- Data-source / tenant routing risk: gateway, company, tenant, region, or environment context may change downstream behavior.
+- Contract drift risk: gateway, frontend, and backend DTOs may differ.
 - Configuration branch risk: feature flags, rollout rules, customer/vendor configuration, or environment data may change the real flow.
 - Async timing risk: queues, scheduled jobs, callbacks, and report generation may require polling and observable completion anchors.
 

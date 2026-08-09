@@ -11,7 +11,7 @@ All tools are registered in `packages/agent-core/src/agent_core/tools/registry.p
 
 ## filesystem
 
-Read, write, list, delete files on the server filesystem within allowed paths.
+Read/write/list/delete files on the server filesystem within allowed paths.
 
 ```
 Operations: read_file, write_file, list_dir, delete_file, create_dir
@@ -29,7 +29,7 @@ Output: {content: str, status_code: int, content_type: str}
 
 ## browser_playwright
 
-Control a headless Chromium browser. Returns screenshots and page state.
+Controls a headless Chromium browser; returns screenshots and page state.
 
 ```
 Operations: goto, click, fill, screenshot, wait_for_selector, evaluate
@@ -45,11 +45,11 @@ Inputs: code (str), language (python|bash)
 Output: {stdout: str, stderr: str, exit_code: int, images: [...]}
 ```
 
-For image output: code must write PNG files to `/tmp/output_{n}.png`.
+For image output, code must write PNG files to `/tmp/output_{n}.png`.
 
 ## knowledge_rw
 
-Read, write, load, unload, refresh, and navigate Markdown knowledge files. Supports hierarchical organization.
+Read/write/load/unload/refresh/navigate Markdown knowledge files; hierarchical organization.
 
 ```
 Operations: read, write, load, unload, refresh, status, list, search_by_slug, children
@@ -61,10 +61,10 @@ Slug format: "{category}/{filename-without-extension}"
 
 - `list(root_only=true)` — show only top-level files (no parent)
 - `children(slug="parent/slug")` — list immediate children of an index file
-- `status` — shows static loaded, dynamically loaded, and deferred (detail files available for loading)
+- `status` — shows static-loaded, dynamically loaded, and deferred (detail files available for loading)
 - `load(slug="...")` — bring a deferred detail file into persistent context
 - `unload(slug="...")` — release a dynamically loaded file from context
-- `refresh(slug="...")` — re-read a file already in context after external update
+- `refresh(slug="...")` — re-read an in-context file after external update
 
 ### Hierarchy frontmatter fields
 
@@ -75,7 +75,7 @@ Slug format: "{category}/{filename-without-extension}"
 
 ## sql_query
 
-Run read-only SQL queries against the application database, or trigger server operations.
+Run read-only SQL queries against the app database, or trigger server operations.
 
 ```
 Inputs: query (str), params (dict), operation (str, optional)
@@ -102,12 +102,11 @@ Blocked: rm -rf, sudo, curl, wget, pip install, apt-get, xargs
 Output: {stdout: str, stderr: str, exit_code: int}
 ```
 
-For Java/Spring Boot test commands, detect in this order: `./mvnw test` → `mvn test` → `./gradlew test`. Use the first applicable one.
-Increase `timeout_seconds` (up to 300) for Maven/Gradle builds. Shell returns exit codes faithfully — environment failures must be classified by the agent, not the tool.
+Java/Spring Boot tests: detect in order `./mvnw test` → `mvn test` → `./gradlew test`; use the first applicable. Raise `timeout_seconds` (up to 300) for Maven/Gradle builds. Exit codes are faithful — environment failures must be classified by the agent, not the tool.
 
 ## git_repo
 
-Clone, checkout, pull, branch, commit, push, search, and inspect local repository checkouts scoped to the project workspace. Authentication is injected automatically; force push is not supported.
+Clone, checkout, pull, branch, commit, push, search, inspect local checkouts scoped to the project workspace. Authentication injected automatically; force push not supported.
 
 ```
 Operations: clone, checkout, pull, status, search, log, show, blame, list_repos, unshallow,
@@ -136,7 +135,7 @@ Key operations:
                     force_with_lease is not available
 ```
 
-Force push is permanently disabled. Non-fast-forward push → run sync_branch, resolve conflicts, retest, then push normally.
+Force push permanently disabled. Non-fast-forward push → run sync_branch, resolve conflicts, retest, push normally.
 
 ## planner (plan_task)
 
@@ -150,7 +149,7 @@ Called automatically by the agent when task mode is triggered.
 
 ## memory_rw
 
-Save, recall, update, or archive agent memories. Three layers: session (ephemeral), personal (persistent), episodic (past conversation summaries).
+Save/recall/update/archive agent memories. Three layers: session (ephemeral), personal (persistent), episodic (past conversation summaries).
 
 ```
 Operations: save, save_session, recall, recall_episodes, update, archive
@@ -160,7 +159,7 @@ Never store secrets, tokens, or passwords in memories.
 
 ## user_confirm
 
-Present the user with an interactive selection card and wait for their choice.
+Presents an interactive selection card and waits for the user's choice.
 
 ```
 Inputs: question (str), options: [{label, value, description?}], field_key (str, optional), allow_other (bool, default true)
@@ -170,7 +169,7 @@ When allow_other is true, the user can type a custom response instead of picking
 
 ## image_annotator
 
-Add annotation overlays (boxes, arrows, labels) to an existing image using Pillow.
+Adds annotation overlays (boxes, arrows, labels) to an existing image via Pillow.
 
 ```
 Inputs: image_path (str), annotations: [{type, x, y, w, h, label, color}]
@@ -182,7 +181,7 @@ Path: can be absolute or relative to project root.
 
 ## focus_template
 
-Generate a JSON template for screenshot annotation focus areas based on image dimensions.
+Generates a JSON template for screenshot annotation focus areas from image dimensions.
 
 ```
 Inputs: image_path (str), count (int, 1-4), units ("pixel"|"percent"), title (str), subtitle (str)
@@ -197,7 +196,7 @@ Path: can be absolute or relative to project root.
 
 ## api_request
 
-Call a customer-configured third-party HTTP API. Authentication is injected server-side from encrypted secrets — plaintext never reaches the LLM.
+Calls a customer-configured third-party HTTP API. Auth injected server-side from encrypted secrets — plaintext never reaches the LLM.
 
 ```
 Inputs:
@@ -222,10 +221,10 @@ Output: {status, body|ok|headers, truncated, secret_ref, catalog?}
   {resolved_from_catalog: true, endpoint_key, resolved_environment}
 ```
 
-- **Auth rule**: never place auth values in `headers`, `query_params`, or `json_body` — auth-named headers are rejected.
+- **Auth**: never place auth values in `headers`, `query_params`, or `json_body` — auth-named headers are rejected.
 - **Confirmation**: POST/PUT/PATCH/DELETE, `prd*` environments, `require_confirmation`, or catalog `side_effect: true` trigger a user-confirm gate before sending.
 - **Missing secrets**: the tool opens a secure input prompt (project secrets or user vault) — do not ask the user for plaintext tokens.
-- **Catalog**: per-project at `knowledge/integrations/custom-api.md`; see the template `knowledge/_template/custom-api.md` for the entry format. Related skills: `integration/custom-api-onboarding`, `integration/custom-api-consumer`.
+- **Catalog**: per-project at `knowledge/integrations/custom-api.md`; entry format in the template `knowledge/_template/custom-api.md`. Related skills: `integration/custom-api-onboarding`, `integration/custom-api-consumer`.
 
 ## github
 
@@ -237,4 +236,4 @@ Inputs for create_pr: repository (owner/repo), title, head_branch, base_branch (
 Output for create_pr: {success, number, url, title, head, base} or {status: "already_exists", ...}
 ```
 
-For `create_pr`, a 422 response is not automatically treated as a duplicate. The tool queries open PRs using the exact `owner:head_branch` and `base_branch`. It returns `already_exists` only when exactly one matching open PR is found; zero or multiple matches return an explicit error. Never approve or merge as part of implementation delivery without separate authorization.
+For `create_pr`, a 422 response is not automatically a duplicate: the tool queries open PRs with the exact `owner:head_branch` and `base_branch`, returning `already_exists` only when exactly one matching open PR is found; zero or multiple matches return an explicit error. Never approve or merge during implementation delivery without separate authorization.

@@ -19,11 +19,7 @@ description: "Review PR checks, code defects, and Jira requirement satisfaction,
 
 ## Goal
 
-Produce an actionable review conclusion for a PR, covering at least these three parts:
-
-1. Whether CI / checks passed.
-2. Whether the current changes contain bugs, regression risks, or obvious implementation defects.
-3. Whether the Jira requirements linked from the changes are satisfied correctly, or whether there are omissions, deviations, or out-of-scope implementation.
+Produce an actionable review conclusion for a PR. The required parts — CI/checks status, bugs/regressions/defects, and Jira requirement satisfaction — plus the output structure are specified in Step 5 and the output JSON below.
 
 ## Default Principles
 
@@ -55,12 +51,11 @@ PR review can accept any of the following anchors:
 If the user does not provide a specific PR anchor and instead says `review 仓库里的 PR` or `看哪些 PR 需要我 review`, enter `review-queue` mode:
 
 1. If the user asks for all open PRs in the current repository, or says `review 仓库里的 PR`, first check the local workspace with `git_repo(operation="list_repos")` and `git_repo(operation="status", repository="<repo>")` to establish the repository anchor and local checkout state, then fetch all open PRs from the current remote repository.
-2. If the user explicitly asks for PRs that need their review, first resolve the current login with `github(operation="get_user")`.
-3. If the user asks for the current user's open / opening PRs or PRs that need their review, first resolve the current login with `github(operation="get_user")`, then prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` using the resolved login.
-4. Only use the author queue when the user explicitly says PRs created/authored by the current user; then prefer `github(operation="list_prs", author="<login>", state="open", all_repos=true)`.
-5. If `list_prs` with the reviewer filter errors or is unsupported by the server, fall back to GitHub search with `is:open is:pr review-requested:<login> archived:false` (substituting the resolved login). If `list_prs` with the author filter errors, fall back to GitHub search with `is:open is:pr author:<login> archived:false`.
-6. Run this skill on each PR in the queue one by one rather than only returning the PR list.
-7. If no PR matches, explicitly return `No findings; no open PRs in the current remote repository.`, `No findings; no pending review PRs for the current reviewer.`, or `No findings; no open PRs authored by the current user.` according to the requested queue.
+2. If the user asks for PRs that need their review, or for the current user's open / opening PRs, first resolve the current login with `github(operation="get_user")`, then prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` using the resolved login.
+3. Only use the author queue when the user explicitly says PRs created/authored by the current user; then prefer `github(operation="list_prs", author="<login>", state="open", all_repos=true)`.
+4. If `list_prs` with the reviewer filter errors or is unsupported by the server, fall back to GitHub search with `is:open is:pr review-requested:<login> archived:false` (substituting the resolved login). If `list_prs` with the author filter errors, fall back to GitHub search with `is:open is:pr author:<login> archived:false`.
+5. Run this skill on each PR in the queue one by one rather than only returning the PR list.
+6. If no PR matches, explicitly return `No findings; no open PRs in the current remote repository.`, `No findings; no pending review PRs for the current reviewer.`, or `No findings; no open PRs authored by the current user.` according to the requested queue.
 
 If the user does not explicitly provide a Jira key, it must be reverse-located from the following sources:
 
@@ -81,29 +76,11 @@ If multiple Jira keys are extracted, determine the primary key using the main ti
 
 ### Step 0: Discover the Review Queue (repo-level review only)
 
-When the input is not a single PR but a repo-level review:
-
-1. If the target is all open PRs in the current repository, use `github(operation="list_prs", repository="<owner/repo>", state="open")`.
-
-2. If the target is PRs in the current repository that need the current user to review, resolve the current login with `github(operation="get_user")`.
-
-3. Then use `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)` so the queue result is already executable for later detail, approval, and merge commands.
-4. If the target is the current user's open / opening PRs across repositories, treat it as the review-requested queue: resolve the current login via `github(operation="get_user")` first, then use `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)`. Only filter by author when the user explicitly asks for PRs authored/created by the current user.
-5. Run the subsequent review steps only on the matched PRs.
+When the input is not a single PR but a repo-level review, follow the queue-discovery rules in Input Parsing above: resolve the current login via `github(operation="get_user")`, then use `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)`; filter by author only when the user explicitly asks for PRs authored/created by the current user. Run the subsequent review steps only on the matched PRs.
 
 ### Step 1: Inventory the PR Basics
 
-Fetch at least:
-
-- repo
-- PR number
-- title
-- author
-- base / head
-- state / draft
-- head SHA
-- changed files
-- commits
+Fetch at least: repo, PR number, title, author, base / head, state / draft, head SHA, changed files, commits.
 
 Use the `github` tool:
 
@@ -129,10 +106,10 @@ This returns both the combined status and check runs in a single call.
 Decision rules:
 
 - If the combined status is not `success`, treat that as not fully passed by default.
-- If any check run has `status != completed`, treat it as still running or pending, and do not conclude that everything passed.
-- If any check run has conclusion `failure`, `timed_out`, `cancelled`, `action_required`, or `startup_failure`, treat that as not fully passed.
-- `success`, `neutral`, and `skipped` can be treated as non-blocking.
-- If the repository's required checks cannot be read directly, do not fabricate a `required passed` conclusion. Only report whether the observed checks all passed or whether failures / pending checks remain.
+- If any check run has `status != completed`, treat it as still running or pending; do not conclude that everything passed.
+- Any check run with conclusion `failure`, `timed_out`, `cancelled`, `action_required`, or `startup_failure` means not fully passed.
+- `success`, `neutral`, and `skipped` are non-blocking.
+- If the repository's required checks cannot be read directly, do not fabricate a `required passed` conclusion; report only whether the observed checks all passed or whether failures / pending checks remain.
 
 The output must list at least:
 
@@ -144,14 +121,14 @@ The output must list at least:
 
 Prefer static review using the local repository and the PR diff. Focus on:
 
-1. Whether the control flow truly covers the main requirement path.
-2. Whether the new logic misses exceptions, null handling, boundary conditions, or permission checks.
-3. Whether fields are inconsistent across the changed API / DTO / UI.
-4. Whether old callers, tests, configuration, exports, and scheduled jobs on the call chain were updated together.
-5. Whether the implementation changes only the happy path and leaves negative paths uncovered.
-6. Whether timeout, retry, polling, and asynchronous waiting behavior follow repository rules.
-7. Whether there are obvious errors in logging, error handling, return values, or branch conditions.
-8. Whether necessary tests are missing, or existing tests cannot cover the new behavior.
+1. Control flow truly covers the main requirement path.
+2. Missing exceptions, null handling, boundary conditions, or permission checks.
+3. Inconsistent fields across the changed API / DTO / UI.
+4. Old callers, tests, configuration, exports, and scheduled jobs on the call chain updated together.
+5. Implementation changes only the happy path, leaving negative paths uncovered.
+6. Timeout, retry, polling, and asynchronous waiting behavior follows repository rules.
+7. Obvious errors in logging, error handling, return values, or branch conditions.
+8. Necessary tests missing, or existing tests unable to cover the new behavior.
 
 If a problem cannot be determined from the diff alone, prefer one hop to the code that directly controls that behavior rather than doing a broad search.
 
@@ -160,8 +137,8 @@ If a problem cannot be determined from the diff alone, prefer one hop to the cod
 After a Jira key is identified from the PR / commits:
 
 1. Read the Jira issue details.
-2. Extract the summary, description, acceptance criteria, labels, and key business rules.
-3. Read Jira comments when necessary to confirm whether there is additional scope or clarification.
+2. Extract summary, description, acceptance criteria, labels, and key business rules.
+3. Read Jira comments when necessary to confirm additional scope or clarification.
 4. Map the Jira requirements one by one to the files, interfaces, pages, and behaviors changed in the PR.
 
 Focus on these deviations:
@@ -204,13 +181,13 @@ The relationship between `recommendation` and the approval gate is:
 
 ### Brief Review Report
 
-At the end of every completed code review, include a concise report with these items. Keep each item short; when uncertain, list only a few high-signal uncertainty points or deviation points rather than a long inventory.
+At the end of every completed code review, include a concise `briefReport` — structure per the JSON example below. Keep each item short; when uncertain, list only a few high-signal uncertainty points or deviation points rather than a long inventory. The five items:
 
-1. `Context completeness (confidence)`: state whether the review context was complete enough to judge the PR, and give a confidence level such as high / medium / low. Base it on whether the PR diff, related local code paths, checks, Jira issue, Jira comments, and project knowledge were available.
-2. `Jira certainty`: state whether the Jira card was clearly identified and whether the card content was sufficient. If uncertain, list the small number of uncertain points, such as ambiguous Jira key, missing acceptance criteria, unclear comments, or unavailable Jira details.
-3. `Final code vs card consistency`: state whether the final code appears consistent with the Jira card. If not fully consistent, list a few possible deviations, such as missing scenario, mismatched field/state/permission behavior, API-only implementation for a UI requirement, or unexplained scope creep.
-4. `Project convention consistency`: state whether the PR follows repository and project conventions. If not fully consistent, list a few possible convention deviations, such as missing tests, wrong module boundary, missing timeout handling, inconsistent connector/orchestration layering, or non-standard naming / file placement.
-5. `Other potential issues`: list a few additional risks that do not fit the above categories, such as residual regression risk, incomplete observability, migration/configuration risk, unclear rollout behavior, or unverified edge cases.
+1. `Context completeness (confidence)`: whether the review context was complete enough to judge the PR (PR diff, related local code paths, checks, Jira issue, Jira comments, project knowledge available).
+2. `Jira certainty`: whether the Jira card was clearly identified and its content sufficient; if not, list the few uncertain points.
+3. `Final code vs card consistency`: whether the final code appears consistent with the Jira card; if not, list a few possible deviations.
+4. `Project convention consistency`: whether the PR follows repository and project conventions; if not, list a few convention deviations.
+5. `Other potential issues`: a few additional risks (regression, observability, migration/configuration, rollout, unverified edge cases).
 
 ## Suggested Findings Severity
 
@@ -271,7 +248,5 @@ If this is a review queue, it is recommended to wrap the results as:
 
 ## Verified Experience
 
-- `checks` all green only means automated validation passed; it does not mean the implementation satisfies Jira.
+- Checks all green only means automated validation passed; it does not mean the implementation satisfies Jira — report check status and requirement satisfaction separately.
 - After extracting the Jira key from the commit / branch / PR title and then aligning the requirement, it is easier to discover that the implementation is off-target or only half-finished than by looking only at the PR diff.
-- For review tasks, the check status and requirement satisfaction must be reported separately; one cannot substitute for the other.
-- For repo-level review, the default target is all open PRs in the current repository. Only when the user explicitly says they want PRs that need their review should the flow switch to reviewer-filter mode, and that mode should prefer `github(operation="list_prs", reviewer="<login>", state="open", all_repos=true)`.

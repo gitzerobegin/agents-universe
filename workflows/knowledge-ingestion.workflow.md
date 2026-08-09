@@ -26,9 +26,9 @@ If the content-type is not text/html or text/plain, inform the user and stop.
 
 ### Step 2 — Determine category and slug
 Based on the content, decide:
-- Is this business/process documentation? → `domain/`
-- Is this API/technical documentation? → `technical/`
-- Is this a how-to or procedure? → `skills/`
+- Business/process documentation → `domain/`
+- API/technical documentation → `technical/`
+- How-to or procedure → `skills/`
 
 Generate a descriptive kebab-case slug.
 
@@ -36,20 +36,11 @@ Generate a descriptive kebab-case slug.
 
 **For Swagger/OpenAPI/API documentation content:**
 
-This is NOT optional. You MUST create a two-level structure:
-1. Update `api-map.md` with the service catalog (endpoint list, one-line summaries only)
-2. Create one detail file per service at `technical/api/{service-slug}.md` with:
-   - `knowledge_level: detail` in frontmatter
-   - `parent: "technical/api-map"`
-   - Full request/response schemas, error codes, parameter details
-3. Update `api-map.md` frontmatter `children` to list all child slugs
-4. Add `[[technical/api/{service-slug}]]` cross-references in `api-map.md` body
-
-If the detail files already exist (relearn/refresh scenario), UPDATE them with fresh data.
+This is NOT optional. Follow `agents/skills/knowledge/knowledge-manager.md` "API Documentation: Mandatory Two-Level Structure" (the authority): `api-map.md` holds only the service catalog (endpoint list, one-line summaries); one detail file per service at `technical/api/{service-slug}.md` with `knowledge_level: detail` and `parent: "technical/api-map"`; `api-map.md` frontmatter `children` lists all child slugs; `[[technical/api/{service-slug}]]` cross-references in its body. If the detail files already exist (relearn/refresh), UPDATE them with fresh data.
 
 **For other content:**
 
-1. Use `knowledge_rw(operation="list", category="<determined-category>", root_only=true)` to check if an index file already exists for this topic area.
+1. `knowledge_rw(operation="list", category="<determined-category>", root_only=true)` to check for an existing index file for this topic area.
 2. If an existing index covers this content's topic:
    - Set `knowledge_level: detail` in frontmatter
    - Set `parent` to the index file's slug
@@ -60,12 +51,11 @@ If the detail files already exist (relearn/refresh scenario), UPDATE them with f
 4. Otherwise, create a flat file with `knowledge_level: auto` (default behavior).
 
 ### Step 3 — Check for duplicates
-Use `knowledge_rw` list to see if a similar file already exists.
+Use `knowledge_rw` list to check for a similar existing file.
 If yes, ask the user: "A similar file `{slug}` already exists. Update it or create new?"
 
 ### Step 4 — Structure the content
-Apply the `knowledge/knowledge-manager` skill conventions to format the raw content into
-a proper Markdown knowledge file with:
+Apply the `knowledge/knowledge-manager` skill conventions to format the raw content into a proper Markdown knowledge file with:
 - Valid frontmatter (slug, title, category, tags)
 - Hierarchy fields if applicable (knowledge_level, parent, children, summary)
 - Clear section headers

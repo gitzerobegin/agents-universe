@@ -2,27 +2,27 @@
 category: domain
 slug: domain/context
 tags: [context, overview]
-template_words: 13
+template_words: 47
 title: Project Background
 ---
 
 # Project Background
 
-> This template applies to any project type, not limited to software development.
-> Fill the sections below with your project's specific information.
+> Any project type, not just software.
+> Fill sections with project specifics.
 
 ## Business Goals
 
-(What does this project aim to achieve? What problem does it solve?)
+(goal, problem solved)
 
 ## Participants & Roles
 
-(Who is involved? What are their responsibilities and collaboration relationships?)
+(who is involved, responsibilities, collaboration)
 
 ## Scope & Boundaries
 
-(What is in scope and out of scope? This could be system boundaries for software
-projects, or project/responsibility boundaries for any other domain.)
+(in/out of scope: system boundaries for software, or project/responsibility
+boundaries otherwise)
 
 ## Key Processes
 
@@ -39,4 +39,4 @@ projects, or project/responsibility boundaries for any other domain.)
 
 ## Outputs & Deliverables
 
-(reports, files, products, documents, notifications, third-party callbacks - whatever the project produces)
+(reports, files, products, documents, notifications, third-party callbacks)

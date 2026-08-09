@@ -21,23 +21,12 @@ jira(operation="get_comments", issue_key="<JIRA-KEY>")
 jira(operation="get_transitions", issue_key="<JIRA-KEY>")
 ```
 
-1. Call `jira(operation="get_issue", issue_key="<JIRA-KEY>")` to get issue details.
-2. Parse the following from the description:
-  - feature description
-  - acceptance criteria
-  - attached business rules
-  - descriptions of related UI elements
-3. If the workflow needs existing test-design comments, execution comments, or prior AI notes, call `jira(operation="get_comments", issue_key="<JIRA-KEY>")` and use the latest structurally complete comment as evidence.
-4. If status or allowed transition matters, call `jira(operation="get_transitions", issue_key="<JIRA-KEY>")`.
-5. Infer test tags from labels and components.
-6. Cross-reference the current knowledge:
-  - match domain terms from the glossary
-  - match involved pages from `page-map`
-  - match reusable patterns from `test-patterns`
-7. If the task goal is to design test cases or write a Jira comment, also output the following supplemental information:
-  - Git commit or PR clues that need further inspection
-  - APIs, batch jobs, or downstream systems that are already known or can be inferred from the Jira description
-  - interface and module boundaries that still require Git analysis for confirmation
+1. `jira(operation="get_issue", issue_key="<JIRA-KEY>")` — parse the description for feature description, acceptance criteria, attached business rules, and related UI elements.
+2. When existing test-design comments, execution comments, or prior AI notes matter: `jira(operation="get_comments", issue_key="<JIRA-KEY>")`; use the latest structurally complete comment as evidence.
+3. When status or allowed transition matters: `jira(operation="get_transitions", issue_key="<JIRA-KEY>")`.
+4. Infer test tags from labels and components.
+5. Cross-reference knowledge: glossary domain terms, `page-map` pages, `test-patterns` patterns.
+6. For test-case design or Jira comments, also output: Git commit/PR clues to inspect; APIs / batch jobs / downstream systems known or inferable from the description; interface and module boundaries still requiring Git analysis.
 
 ## Output Structure
 
@@ -77,10 +66,10 @@ jira(operation="get_transitions", issue_key="<JIRA-KEY>")
 
 ## Relationship To Knowledge
 
-If the card contains terms or page paths that do not exist in knowledge yet, mark them as `knowledge-gap` so `knowledge-manager` can decide later whether to extend the knowledge base.
+Terms or page paths not in knowledge yet → mark as `knowledge-gap` so `knowledge-manager` can decide whether to extend the knowledge base.
 
 ## Output Constraints
 
-- If Jira text alone is not enough to produce final test cases, state clearly that Git analysis must continue.
-- If Jira does not explicitly mention APIs, still list APIs that are pending confirmation from Git or code instead of omitting that field.
-- When the result will be handed to `test-designer`, prioritize fields that fit naturally into table columns, such as module, API, risk point, and source.
+- Jira text alone insufficient for final test cases → state clearly that Git analysis must continue.
+- Jira does not explicitly mention APIs → still list APIs pending Git/code confirmation instead of omitting that field.
+- When handing results to `test-designer`, prioritize table-friendly fields: module, API, risk point, source.

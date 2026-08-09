@@ -21,14 +21,14 @@ Use this workflow when the Tech Lead implements a Jira issue and delivers a pull
 
 1. Load `agents/skills/integration/jira-analyzer.md` and identify the Jira summary, acceptance criteria, affected modules, and repositories.
 2. If a repository cannot be determined, ask the user; do not guess.
-3. For an existing checkout, run the clean gate before any checkout, pull, or file operation. Stop for staged, unstaged, untracked, or unexpected changes and never overwrite user work.
+3. For an existing checkout, run the clean gate before any checkout, pull, or file operation. Stop on staged, unstaged, untracked, or unexpected changes; never overwrite user work.
 
 ## 2. Clean baseline and feature branch
 
 For each repository, in this order:
 
 1. Run `git_repo(operation="status", repository="<owner/repo>")` as the clean gate.
-2. Prepare the feature branch with `git_repo(operation="branch_prepare", repository="<owner/repo>", branch="feature/{JIRA}")`. This tool fetches latest `main`, creates or reuses the feature branch, and handles the fast-forward update automatically. A non-fast-forward result blocks the repository.
+2. Prepare the feature branch with `git_repo(operation="branch_prepare", repository="<owner/repo>", branch="feature/{JIRA}")`. This tool fetches latest `main`, creates or reuses the feature branch, and fast-forwards automatically. A non-fast-forward result blocks the repository.
 
 Never use a user-name branch. Never force-update `main`.
 
@@ -43,13 +43,13 @@ Never use a user-name branch. Never force-update `main`.
 1. Run the first applicable test immediately after implementation and record the command and result.
 2. A database or Redis setup/dependency failure may be classified as `environment-blocked`; record the affected test, skipped coverage, and dependency limitation, then continue only if no blocking failure remains.
 3. Compilation failures, assertion failures, and unknown failures block delivery.
-4. Immediately adjacent to the commit, call `user_confirm` for the exact paths and commit message. After confirmation, stage only those paths and commit; never use a blanket add.
+4. Immediately before the commit, call `user_confirm` for the exact paths and commit message. After confirmation, stage only those paths and commit; never use a blanket add.
 
 ## 5. Final synchronization and PR
 
 Before opening a PR:
 
-1. Synchronize the feature branch with `git_repo(operation="sync_branch", repository="<owner/repo>", branch="feature/{JIRA}")`. This tool fetches `origin/main` and `origin/feature/{JIRA}`, merges them into the local feature branch, and reports conflicts explicitly. Resolve conflicts manually if reported, then re-run sync. Never rebase.
+1. Synchronize the feature branch with `git_repo(operation="sync_branch", repository="<owner/repo>", branch="feature/{JIRA}")`. This tool fetches `origin/main` and `origin/feature/{JIRA}`, merges them into the local branch, and reports conflicts explicitly. Resolve conflicts manually if reported, then re-run sync. Never rebase.
 2. Run the final applicable tests with the same failure classification. `environment-blocked` must be disclosed; compilation, assertion, and unknown failures block the PR.
 3. Push with `git_repo(operation="push", repository="<owner/repo>", branch="feature/{JIRA}")`. Never use `--force`, `--force-with-lease`, or rebase on `main` or a shared branch. If push is rejected, run sync_branch again and retry.
 4. Call `github(operation="create_pr", head_branch="feature/{JIRA}", base_branch="main")` only after a successful push.

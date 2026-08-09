@@ -5,25 +5,21 @@ description: "Annotate focus areas on test screenshots and output highlighted ev
 
 # Skill: Screenshot Annotator
 
-Ensure `workflows/test-artifact-and-jira-conventions.workflow.md` has been loaded. If it has not yet been loaded in the current task, read it first and follow its common Jira writing, card-linking, and evidence conventions.
+If `workflows/test-artifact-and-jira-conventions.workflow.md` is not loaded for the current task, read it first.
 
 ## Trigger Conditions
 
 - The execution result needs screenshots uploaded to a Jira test card.
-- A single screenshot contains multiple information points and the user may not be able to see the assertion focus quickly.
+- A single screenshot contains multiple information points and the assertion focus may not be obvious.
 - A defect ticket or test card needs to emphasize a specific button, status, field, or error message.
 
 ## Goal
 
-Without altering the original screenshot, generate an annotated screenshot that:
-
-1. Uses highlight boxes to mark the focus areas.
-2. Adds a short label to each area.
-3. Adds a short note at the bottom of the image explaining why each highlighted area matters.
+Without altering the original screenshot, generate an annotated screenshot that marks focus areas with highlight boxes, adds a short label per area, and adds a note at the bottom explaining why each highlighted area matters.
 
 ## Input Convention
 
-First generate a JSON file that describes the focus areas on the screenshot.
+First generate a JSON file describing the focus areas on the screenshot.
 The example below intentionally keeps literal Chinese UI anchors such as `已选择数量` and `批量通过按钮`, because they may be the exact strings visible in the screenshot:
 
 ```json
@@ -71,9 +67,9 @@ image_annotator(image_path="<source-screenshot>", title="<text>", subtitle="<tex
 ])
 ```
 
-It is recommended to use `focus_template` first to read the image size and generate a template, then adjust the rectangle coordinates. This avoids writing the full JSON from scratch. `units="percent"` generates a percentage-based coordinate template suitable for reuse across resolutions.
+Use `focus_template` first to read the image size and generate a template, then adjust the rectangle coordinates — this avoids writing the full JSON from scratch. `units="percent"` generates a percentage-based coordinate template suitable for reuse across resolutions.
 
-Do not use the raw template output directly. `focus_template` only creates placeholder boxes with labels like `Focus 1`; before calling `image_annotator`, replace placeholders with real labels, real assertion notes, and reviewed coordinates.
+Do not use the raw template output directly: `focus_template` only creates placeholder boxes with labels like `Focus 1`. Before calling `image_annotator`, replace placeholders with real labels, real assertion notes, and reviewed coordinates.
 
 If `output_path` is omitted in `image_annotator`, it defaults to writing `*-annotated.png` in the same directory as the original file.
 
@@ -81,10 +77,10 @@ If `output_path` is omitted in `image_annotator`, it defaults to writing `*-anno
 
 1. Preserve the original image and output the annotated image separately.
 2. Mark only the 1 to 4 most important regions; do not fill the entire image with markup.
-3. Keep labels short and explanations concrete. Prioritize assertion points and abnormal points.
+3. Keep labels short and explanations concrete; prioritize assertion points and abnormal points.
 4. Never keep placeholder labels such as `Focus 1/2/3` or placeholder notes such as `补充这里为什么是关注重点。` in a final annotated screenshot.
-5. If the goal is to prove the expected result is correct, write the result in the label. If the goal is to prove a defect exists, write the abnormal symptom in the label.
-6. When uploading to Jira, prefer attaching the annotated version first. If there may be dispute, also attach the original image.
+5. To prove the expected result, write the result in the label; to prove a defect, write the abnormal symptom in the label.
+6. When uploading to Jira, prefer attaching the annotated version first; if there may be dispute, also attach the original image.
 7. If the screenshot may be reused across different resolutions, prefer a percentage-coordinate template.
 
 ## Recommended Output Paths
@@ -94,11 +90,7 @@ If `output_path` is omitted in `image_annotator`, it defaults to writing `*-anno
 
 ## Example Flow
 
-1. Obtain the original screenshot after the Playwright run.
-2. Read the screenshot and confirm the most important focus points.
-3. Generate the focus JSON file.
-4. Call `image_annotator` to generate the annotated image.
-5. Upload the annotated image to the Jira test card or Bug.
+After the Playwright run: obtain the original screenshot, read it and confirm the focus points, generate the focus JSON file, call `image_annotator` to generate the annotated image, then upload the annotated image to the Jira test card or Bug.
 
 ## Learning Feedback
 

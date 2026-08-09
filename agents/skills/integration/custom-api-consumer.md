@@ -20,21 +20,21 @@ tools:
 
 ## When to Use
 
-ANY task that needs to call a third-party / customer-owned REST API — this is the cross-agent skill: it is loaded automatically (by trigger) for every agent that declares `api_request` (project-owner, tech-lead, quality-assurance, external-system-integration-expert).
+ANY task that needs to call a third-party / customer-owned REST API — the cross-agent skill, auto-loaded by trigger for every agent declaring `api_request` (project-owner, tech-lead, quality-assurance, external-system-integration-expert).
 
 ## Step 1 — Catalog First
 
-Read the integration catalog before calling anything:
+Read the catalog before calling anything:
 
 ```
 knowledge_rw(operation="read", slug="integrations/custom-api")
 ```
 
-The catalog defines which integrations exist, their environments (per-env `base_url` + `allowed_hosts`), auth setup, and named endpoints. When you pass `endpoint_key`, the server resolves method default, path, per-environment base_url, allowed_hosts, response_json_path, and auth defaults from this file automatically — the catalog is the source of truth.
+It defines integrations, per-env `base_url` + `allowed_hosts`, auth, and named endpoints. Passing `endpoint_key` makes the server resolve method default, path, per-environment base_url, allowed_hosts, response_json_path, and auth defaults from it — the catalog is the source of truth.
 
 ## Step 2 — Prefer endpoint_key over Raw Path
 
-If the catalog covers the call, use `endpoint_key` (plus `integration_key`, `environment`, `method`, and payload/path_params only):
+Catalog covers the call → use `endpoint_key` (plus `integration_key`, `environment`, `method`, and payload/path_params only):
 
 ```
 api_request(
@@ -46,7 +46,7 @@ api_request(
 )
 ```
 
-Use a raw `path` + explicit `base_url` + `allowed_hosts` ONLY for endpoints not in the catalog:
+Raw `path` + explicit `base_url` + `allowed_hosts` ONLY for endpoints not in the catalog:
 
 ```
 api_request(
@@ -64,7 +64,7 @@ api_request(
 - Single secret: `secret_ref` + `secret_scope` (`"project"` default → project secrets then user tokens; `"user"` → user vault only).
 - Multi-secret (basic auth, custom templates): `secret_refs` with placeholder names.
 - **Never** place auth values in `headers`, `query_params`, or `json_body` — the tool rejects auth-named headers and injects authentication server-side from the vault.
-- Missing secret → the tool automatically prompts the user via a secure dialog. Do NOT ask the user for the token in chat.
+- Missing secret → the tool auto-prompts via a secure dialog; do NOT ask for the token in chat.
 
 ```
 api_request(
@@ -79,17 +79,17 @@ api_request(
 
 ## Step 4 — Writes and Environments
 
-- POST/PUT/PATCH/DELETE and `prd*` environments automatically trigger a user confirmation gate — never call a write op in production without it, and never bypass the gate.
+- POST/PUT/PATCH/DELETE and `prd*` environments auto-trigger a user confirmation gate — never call a write op in production without it, never bypass it.
 - Catalog endpoints with `side_effect: true` are confirmed even for GET.
-- Health checks: use `response_mode="status"` (returns `ok` + status only).
+- Health checks: `response_mode="status"` (returns `ok` + status only).
 
 ## Step 5 — Response Handling
 
-- `response_json_path` (dot notation, e.g. `data.items`) extracts only what you need and keeps context usage minimal.
+- `response_json_path` (dot notation, e.g. `data.items`) extracts only what you need, keeping context usage minimal.
 - `max_response_chars` (default 20000, max 100000) caps the body.
 - Sensitive fields (tokens, passwords, keys) are redacted by the tool — never echo them.
-- `truncated: true` means the body was cut — re-query with a narrower `response_json_path` instead of asking for a bigger cap.
-- The result includes a `catalog` block (`resolved_from_catalog`, `endpoint_key`, `resolved_environment`) when `endpoint_key` was used — use it to know which environment/base_url the server picked.
+- `truncated: true` → body was cut; re-query with a narrower `response_json_path`, not a bigger cap.
+- `endpoint_key` responses include a `catalog` block (`resolved_from_catalog`, `endpoint_key`, `resolved_environment`) telling you which environment/base_url the server picked.
 
 ## Step 6 — Failure Handling
 
@@ -104,4 +104,4 @@ api_request(
 
 ## Cross-Agent Note
 
-This skill applies to every agent with `api_request` in its frontmatter — no extra agent configuration needed. The external-system-integration-expert owns catalog gaps and onboarding; other agents own correct consumption.
+Applies to every agent with `api_request` in its frontmatter — no extra configuration needed. The external-system-integration-expert owns catalog gaps and onboarding; other agents own correct consumption.

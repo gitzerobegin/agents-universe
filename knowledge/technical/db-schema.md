@@ -89,7 +89,7 @@ User's API keys for LLM providers and external services.
 | agent_id | UNIQUEIDENTIFIER PK | |
 | slug | NVARCHAR(100) UNIQUE | |
 | definition_path | NVARCHAR(500) | path to .agent.md file |
-| model_low | NVARCHAR(MAX) | legacy, unused at runtime — models come from `user_model_configs` |
+| model_low | NVARCHAR(MAX) | legacy, unused at runtime — models from `user_model_configs` |
 | model_mid | NVARCHAR(MAX) | legacy, unused |
 | model_high | NVARCHAR(MAX) | legacy, unused |
 | system_prompt | NVARCHAR(MAX) | |

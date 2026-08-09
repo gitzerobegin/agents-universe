@@ -28,13 +28,13 @@ tools:
 - The user asks to import an OpenAPI / Swagger spec into the project.
 - A consumer failed with "endpoint not found in catalog" and the gap needs onboarding.
 
-**NOT for** calling an existing catalog entry — use `integration/custom-api-consumer` instead.
+**NOT for** calling an existing catalog entry — use `integration/custom-api-consumer`.
 
 ## First Reads (always, in order)
 
 1. `knowledge_rw(operation="list", category="integrations")` — see what exists.
-2. `knowledge_rw(operation="read", slug="integrations/custom-api")` — read the current catalog to avoid duplicate `integration_key`s and to preserve existing entries when rewriting.
-3. `secret_vault(operation="list")` — see which user-scope keys already exist.
+2. `knowledge_rw(operation="read", slug="integrations/custom-api")` — avoid duplicate `integration_key`s; preserve existing entries when rewriting.
+3. `secret_vault(operation="list")` — see which user-scope keys exist.
 
 ## Catalog Entry Format
 
@@ -68,11 +68,11 @@ endpoints:
     response_json_path: <dot-notation, e.g. data.items — NOT $.data>
 ```
 
-Rules: `endpoint_key` is short kebab-case; `response_json_path` uses plain dot notation (`data.items`, never `$.data`); endpoints with side effects (POST/PUT/PATCH/DELETE or state changes) MUST set `side_effect: true`; `{environment}` in `secret_ref` is substituted server-side with the selected environment.
+Rules: `endpoint_key` short kebab-case; `response_json_path` plain dot notation (`data.items`, never `$.data`); side-effect endpoints (POST/PUT/PATCH/DELETE or state changes) MUST set `side_effect: true`; `{environment}` in `secret_ref` is substituted server-side with the selected environment.
 
 ## Step 1 — Collect Non-Secret Config
 
-Collect per-environment base URLs, allowed hosts, and auth type one field at a time with `user_confirm` (keep it conversational, one question per turn):
+Collect per-environment base URLs, allowed hosts, and auth type one field per turn with `user_confirm`:
 
 ```
 user_confirm(
@@ -82,11 +82,11 @@ user_confirm(
 )
 ```
 
-Missing non-secret config is collected this way and may also be saved as a project-scoped personal memory (`memory_rw(operation="save", memory_type="project_setting", ...)`) so future sessions do not re-ask.
+Missing non-secret config may also be saved as a project-scoped personal memory (`memory_rw(operation="save", memory_type="project_setting", ...)`) so future sessions do not re-ask.
 
 ## Step 2 — Capture Secrets (Never Plaintext in Chat)
 
-Secrets are captured ONLY through secure prompts — plaintext never reaches the LLM or the conversation history.
+Secrets are captured ONLY through secure prompts — plaintext never reaches the LLM or the conversation history. Never echo values into knowledge/memory/chat; if the user pastes a token in plain text, ask them to use the secure dialog and do NOT repeat it back.
 
 - **Project scope** (default for custom integrations):
 
@@ -102,12 +102,10 @@ user_confirm(
 
 - **User vault scope** (personal credentials): `secret_vault(operation="save", service_key="<key>", display_name="<name>")`.
 
-Never echo the value, never write it into knowledge/memory/chat. If the user pastes a token into a normal text message, ask them to enter it through the secure dialog instead and do NOT repeat the value back.
-
 ## Step 3 — Write the Catalog Entry
 
-1. Build the full file content: preserve all existing entries and append the new YAML block.
-2. Update the integration summary table at the top of the file with a row for the new entry.
+1. Preserve existing entries; append the new YAML block.
+2. Add a row to the integration summary table at the top of the file.
 3. Write with `knowledge_rw` (full-file rewrite, triggers reindex automatically):
 
 ```
@@ -133,25 +131,25 @@ api_request(
 )
 ```
 
-- 2xx → mark the entry `verified: true` (add `verified: true` + date to the YAML block and rewrite).
-- Non-2xx → keep `verified: false`, record the observed error next to the entry, and troubleshoot (see the consumer skill's failure table).
-- The tool auto-prompts for missing secrets via a secure dialog — do not ask the user for plaintext tokens.
+- 2xx → add `verified: true` + date to the YAML block and rewrite.
+- Non-2xx → keep `verified: false`, record the observed error next to the entry, troubleshoot (see the consumer skill's failure table).
+- Missing secrets are auto-prompted via a secure dialog — do not ask for plaintext tokens.
 
 ## Step 5 — Report
 
-Summarize: `integration_key`, environments, endpoints, **verified vs inferred**, secret storage location (scope), and next steps. Never include secret values.
+Summarize: `integration_key`, environments, endpoints, **verified vs inferred**, secret storage location (scope), next steps. Never include secret values.
 
 ## Optional: OpenAPI / Swagger Import
 
-1. **Get the spec**: public specs via `web_fetch(url=..., max_chars=50000)`. Private/authenticated specs: ask the user to upload the file, then read it with `filesystem` — never stash credentials in `web_fetch`.
-2. **Convert `paths` → catalog endpoints**: each path+operation becomes an endpoint (method, path, description, `required_params` from parameters; the first response-schema key is a `response_json_path` hint only — do not assert it until verified).
+1. **Get the spec**: public via `web_fetch(url=..., max_chars=50000)`; private/authenticated → ask the user to upload the file, read it with `filesystem`; never stash credentials in `web_fetch`.
+2. **Convert `paths` → endpoints**: each path+operation becomes an endpoint (method, path, description, `required_params` from parameters; the first response-schema key is a `response_json_path` hint only — verify before asserting).
 3. **Import as `verified: false`** — imported specs are unverified by definition.
-4. **Write detail knowledge per the knowledge-ingestion conventions**: create `technical/api/{service-slug}.md` with `knowledge_level: detail` and `parent: "technical/api/api-map"`, update `api-map.md` frontmatter `children` + body cross-references `[[technical/api/{service-slug}]]`.
+4. **Write detail knowledge per the mandatory two-level API structure in `agents/skills/knowledge/knowledge-manager.md` ("API Documentation: Mandatory Two-Level Structure")**: create `technical/api/{service-slug}.md` with `knowledge_level: detail` and `parent: "technical/api-map"`, and keep the levels in sync: `api-map.md` frontmatter `children` lists the detail slug, body has `[[technical/api/{service-slug}]]`.
 
 ## Failure Handling
 
-- Catalog write rejected (invalid slug/format): fix and retry.
-- Connectivity 404/405 → wrong environment base_url in the entry; fix and re-verify.
+- Catalog write rejected (invalid slug/format) → fix and retry.
+- 404/405 → wrong environment base_url in the entry; fix and re-verify.
 - 401/403 → wrong secret_ref scope or environment tag; re-capture the secret for the right env.
 - Host blocked by URL-safety check → `allowed_hosts` missing for that environment; fix the entry.
 - Same root cause failing 2+ times → stop and ask the user; never fabricate endpoints or response fields.

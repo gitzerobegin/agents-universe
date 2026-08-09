@@ -5,8 +5,8 @@ description: "Design structured, readable test cases by combining project knowle
 
 # Skill: Test Designer
 
-Ensure `workflows/test-artifact-and-jira-conventions.workflow.md` is loaded. If it is not yet loaded for the current task, read it first and follow its shared Jira writing, card-linking, and evidence rules.
-If the current task depends on overall phase order or release-regression context, ensure `workflows/automation-workflow-playbook.workflow.md` is loaded as well.
+If `workflows/test-artifact-and-jira-conventions.workflow.md` is not loaded for the current task, read it first.
+If the task depends on overall phase order or release-regression context, ensure `workflows/automation-workflow-playbook.workflow.md` is loaded as well.
 
 ## Triggers
 
@@ -17,27 +17,22 @@ If the current task depends on overall phase order or release-regression context
 
 1. **Coverage dimensions**: main flow -> boundary conditions -> exception paths -> permission scenarios
 2. **Automation first**: design only cases that Playwright can execute; skip purely manual checks
-3. **UI first**: if a point can be verified directly through UI elements such as pages, lists, details, forms, menus, dialogs, or download results, design it as a UI or UI+integration case first, and prefer the real user entry path plus real clicks over deep-link navigation. Fall back to the system's own API only when there is no UI entry, the UI cannot run stably, or the key assertion cannot be covered there.
+3. **UI first**: prefer UI or UI+integration cases via the real user entry path and real clicks over deep-link navigation; fall back to the system's own API only when there is no UI entry, the UI cannot run stably, or the key assertion cannot be covered there.
 4. **DB fallback last**: use the self-adapt DB access service only when both UI and the system's own API are unavailable or insufficient.
 5. **Reuse knowledge**: reference verified patterns from `test-patterns.md`
-6. **Minimum sufficient set**: do not over-design; each case should validate one clear point
+6. **Minimum sufficient set**: one clear point per case; do not over-design
 7. **Git-calibrated scope**: absorb Git analysis before designing cases; do not list cases only from Jira text
-8. **Preserve execution detail internally**: record each identified API, job, service, key parameter, script input, assertion, and evidence requirement in the structured design and generated test assets; do not require the complete execution contract to be copied into Jira prose.
-9. **Business-readable reporting**: when showing results to users or writing them to Jira, lead with the business scenario, outcome, impact, and next action. Keep technical detail available for reproducibility without making Jira readers parse a full JSON payload or long log.
-10. **Order follows execution priority**: output main-flow, happy path, and core regression first, then boundary, exception, negative, and corner cases
+8. **Detail placement**: record each identified API, job, service, key parameter, script input, assertion, and evidence requirement in the structured design and generated test assets; do not require the complete execution contract to be copied into Jira prose. When showing results to users or writing them to Jira, lead with the business scenario, outcome, impact, and next action (see Presentation Standard).
+9. **Order follows execution priority**: main-flow, happy path, and core regression first; boundary, exception, negative, and corner cases later
 
 ## Execution Steps
 
 1. Combine inputs: issue-analysis results, project context, and knowledge.
-2. Decide first whether each `testablePoint` can be verified directly through the UI. If yes, design a UI case first and anchor the steps on the live entry path a real user would take.
-3. If UI is not viable, prefer the system's own API.
-4. Only if both are missing or insufficient, design a self-adapt DB access service step and explicitly justify the fallback.
-5. Design at least one case for each `testablePoint`.
-6. For points with `complexity=high`, add extra boundary and exception cases.
-7. Classify the cases as `smoke`, `regression`, or `edge-case`.
-8. Fill in the corresponding API, page, job, or data object for each case.
-9. Order cases with main-flow priority first and negative or corner cases later.
-10. Output structured JSON, and when presenting it externally render it in a structured and readable way. A table, sectional list, or numbered list is acceptable.
+2. For each `testablePoint`, choose the verification path per the Design Principles — UI first (anchored on the live entry path a real user would take), then the system's own API, and only if both are missing or insufficient a self-adapt DB access service step with explicit justification.
+3. Design at least one case per `testablePoint`; for `complexity=high` points add extra boundary and exception cases.
+4. Classify cases as `smoke`, `regression`, or `edge-case`; fill in the corresponding API, page, job, or data object for each.
+5. Order cases with main-flow priority first, negative or corner cases later.
+6. Output structured JSON; when presenting externally render it as a table, sectional list, or numbered list.
 
 ## Output Structure
 
@@ -70,30 +65,19 @@ If the current task depends on overall phase order or release-regression context
 
 ## Presentation Standard
 
-When test cases are shown directly to the user or written to a Jira comment, use a readable Business Summary + Minimal Execution Contract. The structured design and generated test assets remain the source of the complete execution contract; Jira prose does not need to reproduce every parameter or long payload.
-
-- Case ID
-- Type
-- Scenario
-- Related Jira issue link
-- Preconditions
-- Object/API
-- Test steps
-- Expected results
-- Source
-- Priority
+For user-facing or Jira-written cases, use a readable Business Summary + Minimal Execution Contract: the structured design and generated test assets remain the source of the complete execution contract; Jira prose does not need to reproduce every parameter or long payload. Per case: Case ID, Type, Scenario, Related Jira issue link, Preconditions, Object/API, Test steps, Expected results, Source, Priority.
 
 Constraints:
 
-- `Object/API` must not be empty. If the interface is not yet confirmed, write `Pending confirmation from Git/code`.
+- `Object/API` must not be empty; write `Pending confirmation from Git/code` if the interface is not yet confirmed.
 - `Source` must include at least one of Jira, Git, or knowledge.
-- For backend stories or batch tasks, prefer API, job, or DB-oriented cases instead of forcing UI cases.
-- If an acceptance point can be stably observed through the UI, design it as a UI or UI+integration case first instead of defaulting to pure API.
-- For UI-ready cases, the default step style is `login -> select company/context -> open the visible menu or button -> interact -> assert`. Do not default to direct route opening unless the case is explicitly checking direct-route denial or there is no reachable UI entry.
-- If both UI and product API are unavailable and a self-adapt DB access service call is unavoidable, wrap the affected Jira-ready step lines in Jira wiki red markup: `{color:red}[SELF-ADAPT-DB] ...{color}`.
-- Within the same priority, the default order should be main flow or core regression -> boundary conditions -> negative or exception -> corner case.
-- The formatting goal is that users and Jira readers can follow it at a glance. If a table becomes hard to read because of line wrapping, long steps, or JSON code blocks, use a sectional list or numbered list instead.
+- Backend stories or batch tasks: prefer API, job, or DB-oriented cases over forced UI cases.
+- If an acceptance point can be stably observed through the UI, design a UI or UI+integration case first instead of defaulting to pure API.
+- UI-ready default step style: `login -> select company/context -> open the visible menu or button -> interact -> assert`. Do not default to direct route opening unless the case explicitly checks direct-route denial or there is no reachable UI entry.
+- Unavoidable self-adapt DB calls: wrap the affected Jira-ready step lines in Jira wiki red markup: `{color:red}[SELF-ADAPT-DB] ...{color}`.
+- Same-priority default order: main flow or core regression -> boundary conditions -> negative or exception -> corner case.
+- If a table becomes hard to read (line wrapping, long steps, JSON code blocks), use a sectional list or numbered list instead.
 
 ## Feedback Into Knowledge
 
-If new UI patterns or testing lessons are found during design, record them in the `designInsights` field so `knowledge-manager` can later write them into `test-patterns.md`.
+Record new UI patterns or testing lessons in the `designInsights` field so `knowledge-manager` can later write them into `test-patterns.md`.

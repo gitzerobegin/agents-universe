@@ -44,8 +44,7 @@ steps:                             # for composite type
 
 ## Credentials Declaration
 
-Skills that require API tokens or secrets should declare them in frontmatter so that the
-project secrets panel can align with skill requirements:
+Skills requiring API tokens or secrets declare them in frontmatter so the project secrets panel aligns with skill requirements:
 
 ```yaml
 credentials:
@@ -61,22 +60,18 @@ credentials:
     description: Kong UAT API token
 ```
 
-At runtime, the skill's companion tool calls `get_secret(context, service_key, environment=...)`
-which reads from `project_secrets` first, then falls back to `user_tokens`. If no secret is
-found and the tool supports interactive prompts, the user is asked via a secure dialog. The
-plaintext never reaches the LLM — it is encrypted and stored server-side, then read directly
-by the tool's fixed code.
+Runtime: the skill's companion tool calls `get_secret(context, service_key, environment=...)`, reading `project_secrets` first, then falling back to `user_tokens`. If none found and the tool supports interactive prompts, the user is asked via a secure dialog. Plaintext never reaches the LLM — encrypted and stored server-side, then read directly by the tool's fixed code.
 
 ## Skill Types
 
 ### `guidance`
-LLM-readable instructions. The agent reads the skill and follows its steps.
+LLM-readable instructions; the agent reads the skill and follows its steps.
 Use this for analysis, review, design work. No code blocks.
 
 ### `template`
 Provides a code or document template for the agent to fill in and write to disk.
-The body contains `## Template` section with the template content.
-Agent uses `knowledge_rw` or `filesystem` to write the filled template.
+The body contains a `## Template` section with the template content.
+Agent writes the filled template via `knowledge_rw` or `filesystem`.
 
 ### `executable`
 Contains a `## Execution` section with a Python/Bash/SQL/Playwright code block.
@@ -93,13 +88,12 @@ async def execute(context):
 ```
 
 ### `composite`
-Chains multiple skills in sequence. The `steps` list defines the chain.
+Chains multiple skills in sequence; the `steps` list defines the chain.
 Each step's output is available to the next step via `context.prev_result`.
 
 ## Writing Good Triggers
 
-Triggers are matched semantically (not exact string match) by the knowledge loader.
-Write 2–5 trigger phrases that represent distinct ways a user might invoke this skill.
+Triggers match semantically, not by exact string match. Write 2–5 trigger phrases representing distinct ways a user might invoke this skill.
 
 ## Gap Annotations
 
@@ -107,7 +101,7 @@ When an agent identifies gaps in a knowledge file, it adds:
 ```
 <!-- gaps: ["missing X", "Y not documented"] -->
 ```
-This reduces the file's completeness score and flags it for improvement.
+This lowers the file's completeness score and flags it for improvement.
 
 ## Cross-Linking
 

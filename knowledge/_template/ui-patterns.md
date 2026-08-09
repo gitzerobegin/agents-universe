@@ -10,7 +10,7 @@ title: UI Interaction Patterns
 
 ## Common Patterns
 
-- Nav: top navigation / company / user / env indicator
+- Nav: top nav / company / user / env indicator
 - List page: actions → filters → table → pagination
 - Detail page: back → top actions → info sections → attachments → history
 

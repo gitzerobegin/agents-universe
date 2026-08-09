@@ -66,19 +66,9 @@ github(operation="get_repo_info", repository="org/repo")
 
 When you learn about a git repository URL for the first time:
 
-1. Clone the repository using the repository path:
-   ```json
-   git_repo(operation="clone", repository="org/repo-name")
-   ```
-   The `git_repo` tool handles authentication and base URL automatically from
-   the user's Settings -> Integrations configuration. No manual URL normalization
-   or knowledge file update is needed before cloning.
+1. Clone via `git_repo(operation="clone", repository="org/repo-name")` (operations in Primary Tool above). Authentication and base URL resolve automatically from Settings -> Integrations; no URL normalization or knowledge update is needed before cloning.
 
-3. **Do NOT create knowledge files when cloning for learning/exploration purposes.**
-   Only create a knowledge reference file when the repository is a long-term project dependency that other skills will repeatedly reference. Skip this step if:
-   - The user asked to "look at", "check", "read", or "learn" the code.
-   - The clone is temporary or exploratory (e.g. analyzing a single PR or file).
-   - The repository was already recorded in knowledge from a prior session.
+2. **Do NOT create knowledge files when cloning for learning/exploration purposes.** Only create a knowledge reference file when the repository is a long-term project dependency that other skills will repeatedly reference. Skip this step if the user asked to "look at", "check", "read", or "learn" the code; the clone is temporary or exploratory (e.g. analyzing a single PR or file); or the repository was already recorded in knowledge from a prior session.
 
    If you do need to persist the reference (e.g. the user explicitly says "add this repo to the project"), create:
    ```json
@@ -89,53 +79,24 @@ When you learn about a git repository URL for the first time:
 
 Before querying history, ensure the local clone is current and on the default branch:
 
-1. Check if the repo exists:
-   ```json
-   git_repo(operation="list_repos")
-   ```
-
-2. If it exists, switch to `main` and pull latest so local evidence matches the latest remote state:
-   ```json
-   git_repo(operation="checkout", repository="repo-name", branch="main")
-   git_repo(operation="pull", repository="repo-name")
-   ```
-   Checkout and pull require a clean working tree; if either reports a dirty-tree blocker, report it and do not reset, stash, or overwrite user changes.
-
-3. If it does not exist but the URL is known from knowledge, clone it:
-   ```json
-   git_repo(operation="clone", repository="org/repo-name")
-   ```
+1. Check if the repo exists: `git_repo(operation="list_repos")`.
+2. If it exists, switch to `main` and pull latest (operations in Primary Tool above) so local evidence matches the latest remote state. Checkout and pull require a clean working tree; if either reports a dirty-tree blocker, report it and do not reset, stash, or overwrite user changes.
+3. If it does not exist but the URL is known from knowledge, clone it (Primary Tool above).
 
 ### When Full History Is Needed
 
-Shallow clones cannot run `git log` with full history or `git blame` on old commits. If a history query returns incomplete results:
-
-```json
-git_repo(operation="unshallow", repository="repo-name")
-```
+Shallow clones cannot run full-history `git log` or `git blame` on old commits. If a history query returns incomplete results, run `git_repo(operation="unshallow", repository="repo-name")`.
 
 ## Data Source Priority
 
-1. **Local repository via `git_repo` tool (primary)**
-   - `git_repo(operation="search", query="keyword")` — code search
-   - `git_repo(operation="log", options="--grep=JIRA-KEY")` — commit search by Jira key
-   - `git_repo(operation="log", path="src/module/")` — file history
-   - `git_repo(operation="show", ref="sha")` — commit details
-   - `git_repo(operation="blame", path="file")` — line-level attribution
-
-2. **Enterprise Git platform via `github` tool (supplement)**
-   - When the local repository lacks historical branches or cross-repository history
-   - Search commits first, then related PR references, then changed files
+1. **Local repository via `git_repo` (primary)** — code search, Jira-keyed commit search, file history, commit details, line-level attribution (operations in Primary Tool above).
+2. **Enterprise Git platform via `github` (supplement)** — when the local repository lacks historical branches or cross-repository history. Search commits first, then related PR references, then changed files.
 
 ## Execution Steps
 
 ### Step 1: Ensure Local Repository Available
 
-Check `git_repo(operation="list_repos")`. If the target repo is not cloned:
-- Clone via `git_repo(operation="clone", repository="org/repo-name")`
-- Pull if already exists: `git_repo(operation="pull", repository="repo-name")`
-The tool resolves the Git host and credentials automatically from the user's
-Settings -> Integrations configuration.
+Check `git_repo(operation="list_repos")`; clone if the target repo is missing, pull if it exists (operations in Primary Tool above). The tool resolves the Git host and credentials automatically from Settings -> Integrations.
 
 ### Step 2: Determine Search Keys
 
@@ -151,8 +112,7 @@ Construct search criteria in this order:
 Collect at least the following information:
 
 - Related commit list: `git_repo(operation="log", options="--grep=JIRA-KEY")`
-- File paths changed: `git_repo(operation="show", ref="commit-sha")`
-- Code search for keywords: `git_repo(operation="search", query="keyword")`
+- File paths changed and keyword code search: `git_repo` `show` / `search` operations (Primary Tool above)
 - Related PR references: `github(operation="search_by_jira_key", jira_key="KEY")`
 - Modules, services, or pages touched by the changes
 - Business terms or risk hints mentioned in commit messages
@@ -170,16 +130,7 @@ Derive the following from historical changes:
 - whether existing automation likely already covers them
 - APIs, batch endpoints, or internal jobs that must be operated or verified
 
-Pay special attention to these types of file changes:
-
-- page entry points or routes
-- form and table components
-- API clients or connectors
-- service layer or orchestration code
-- configuration files and feature toggles
-- permission decision logic
-- templates, export flows, and reporting logic
-- test-helper interfaces or mock configuration
+Pay special attention to: page entry points or routes; form and table components; API clients or connectors; service layer or orchestration code; configuration files and feature toggles; permission decision logic; templates, export flows, and reporting logic; test-helper interfaces or mock configuration.
 
 ### Step 5: Output Historical Insights
 
@@ -222,24 +173,24 @@ If the user's goal is to design test cases or write a Jira comment, the Git anal
 
 ## Integration With Test Design
 
-Git analysis is not a standalone deliverable. It must feed directly into the test-design stage. Pass at least the following to `test-designer`:
+Git analysis is not a standalone deliverable; it feeds directly into the test-design stage. Pass at least the following to `test-designer`:
 
-- which modules must be covered by regression
-- which scenarios are historically high-frequency change points
-- which files indicate permission, configuration, or export-related risks
-- which cases are suitable for API testing and which must include UI-linked validation
-- which APIs are involved and how to fill the `Object/API` column in the test-case table
+- modules that must be covered by regression
+- historically high-frequency change points
+- files indicating permission, configuration, or export-related risks
+- cases suitable for API testing vs those requiring UI-linked validation
+- involved APIs and how to fill the `Object/API` column in the test-case table
 
-When the task later proceeds to PR review, pass historical findings to `pr-review-manager` only as supporting evidence. The live PR inventory, comments, checks, approval, and merge handling should come from `git-pr-manager`.
+When the task later proceeds to PR review, pass historical findings to `pr-review-manager` only as supporting evidence. Live PR inventory, comments, checks, approval, and merge handling come from `git-pr-manager`.
 
 ## Requirements For Updating Knowledge
 
-**Default: do NOT write knowledge.** Only update knowledge when all of these are true:
+**Default: do NOT write knowledge.** Only update when ALL are true:
 1. The task explicitly requires persisting findings (e.g. "record this", "update knowledge", or a downstream skill like test-designer needs it).
 2. The conclusions are stable and reusable across future sessions.
 3. The repository is a long-term project dependency, not a one-off exploration.
 
-If the user only asked to clone and read/learn the code, finish the task without creating or updating any knowledge files.
+If the user only asked to clone and read/learn the code, finish without creating or updating any knowledge files.
 
 When all conditions above are met and Git analysis yields stable conclusions, write them into knowledge:
 

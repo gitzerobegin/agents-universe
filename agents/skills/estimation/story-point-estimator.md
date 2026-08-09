@@ -9,11 +9,11 @@ triggers: []
 
 ## When to Use
 
-Apply this skill whenever you are listing, drafting, or reviewing Jira stories — estimate points inline as part of the output rather than as a separate step.
+Apply whenever listing, drafting, or reviewing Jira stories — estimate points inline as part of the output, not as a separate step.
 
 ## Estimation Rules
 
-Story points are split into two independent dimensions: **Backend (BE)** and **Frontend (FE)**. A story card reports both separately, then combines them into a total.
+Story points split into two independent dimensions — **Backend (BE)** and **Frontend (FE)** — reported separately on the story card and combined into a total.
 
 ### Backend Baseline
 
@@ -74,10 +74,10 @@ When drafting a single story for Jira, include a `## Story Points` section:
 ## Estimation Assumptions
 
 - If the story description does not mention UI, default FE to 0 and note the assumption.
-- If the story description does not mention any API or data change, default BE to 0 and note the assumption.
+- If it does not mention any API or data change, default BE to 0 and note the assumption.
 - If scope is unclear, state the assumption explicitly: `[assumption: FE = 0.5, modal only]`.
 - Never silently assign 0 to a dimension that could plausibly have work — flag it.
 
 ## Decomposition Trigger
 
-If estimated total exceeds **4.0**, recommend splitting the story into sub-stories before creating it in Jira. Provide a suggested decomposition outline.
+If the estimated total exceeds **4.0**, recommend splitting the story into sub-stories before creating it in Jira, with a suggested decomposition outline.

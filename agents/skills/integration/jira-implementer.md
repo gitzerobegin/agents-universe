@@ -5,6 +5,8 @@ description: "End-to-end Jira-to-PR: read a Jira card, clone/update target repos
 
 # Skill: Jira Implementer
 
+先读 `workflows/tech-lead-jira-implementation-to-pr.workflow.md`（clean-gate/branch/sync 门禁的权威）；此处只保留执行要点与字面约束。
+
 ## Triggers
 
 - The user provides a Jira key and asks to implement, develop, or work on the card.
@@ -12,88 +14,62 @@ description: "End-to-end Jira-to-PR: read a Jira card, clone/update target repos
 
 ## Scope
 
-This skill handles one Jira card at a time. A single card may touch multiple repositories (e.g. a separate frontend repo and backend repo). Each repository gets its own feature branch and its own PR.
+One Jira card at a time; may touch multiple repositories (e.g. frontend + backend). Each repository gets its own feature branch and its own PR.
 
 ## Execution Steps
 
 ### Step 1: Load Jira Requirements
 
-Read `agents/skills/integration/jira-analyzer.md` and follow it to extract:
-
-- `summary` — one-line description of what to build
-- `acceptanceCriteria` — list of testable conditions
-- `apis` — REST or GraphQL endpoints involved
-- `affectedModules` — which modules/components are impacted
-- `repositories` — which repos are involved (frontend, backend, or both); derive from Jira description, labels, components, or project knowledge `knowledge/environment`
-
-If the Jira description alone cannot determine the target repositories, read `knowledge/environment` or ask the user before proceeding.
+Read `agents/skills/integration/jira-analyzer.md` and extract: `summary` (one-line description), `acceptanceCriteria` (testable conditions), `apis` (REST/GraphQL endpoints), `affectedModules`, `repositories` (frontend/backend; derive from description, labels, components, or `knowledge/environment`). If repositories cannot be determined, read `knowledge/environment` or ask the user.
 
 ### Step 2: Clean Gate, Main Baseline, and Feature Branch
 
-For each repository identified in Step 1, perform the following in order, before reading or writing implementation files:
+Per the authority workflow, for each repository, in order, before reading or writing implementation files:
 
-1. Run a **clean gate** with `git_repo(operation="status", repository="<owner/repo>")`. Stop for any uncommitted, staged, untracked, or otherwise unexpected change. Do not overwrite or clean user changes; ask the user how to proceed.
-2. Prepare the feature branch with `git_repo(operation="branch_prepare", repository="<repo>", branch="feature/{JIRA}")`. This tool fetches latest `main`, creates or reuses the feature branch, and handles the fast-forward update automatically. A non-fast-forward result is a blocker; do not rebase or force-update `main`.
-3. The branch name must be exactly `feature/{JIRA}` (for example, `feature/PROJ-456`). Never use a branch name based on a user name.
+1. Clean gate: `git_repo(operation="status", repository="<owner/repo>")` — stop for any uncommitted, staged, untracked, or unexpected change; do not overwrite or clean user changes; ask the user.
+2. Branch: `git_repo(operation="branch_prepare", repository="<repo>", branch="feature/{JIRA}")` — fetches latest `main`, creates/reuses the feature branch, auto fast-forward. Non-fast-forward is a blocker; do not rebase or force-update `main`.
+3. Branch name exactly `feature/{JIRA}` (e.g. `feature/PROJ-456`); never a user-name branch.
 
-Repositories are stored at `{project_workspace}/repos/<repo-name>/` and are reused across tasks. The clean gate must pass again before any checkout or pull if the repository was already present.
+Repos live at `{project_workspace}/repos/<repo-name>/`, reused across tasks; the clean gate must pass again before checkout/pull of an existing repo.
 
 ### Step 3: Read Existing Code
 
-Read `agents/skills/integration/git-repo-reader.md` and use it to:
-
-- Locate the files most likely to be changed based on the affected modules and APIs
-- Understand existing patterns: naming conventions, error handling style, test structure
-- Identify any directly related tests that will need updating
-
-Focus on the direct control path, not just entry points.
+Read `agents/skills/integration/git-repo-reader.md` to locate likely-changed files, understand existing patterns (naming, error handling, test structure), and find related tests. Focus on the direct control path.
 
 ### Step 4: Confirm Implementation Plan (Required)
 
-After the clean gate and before writing any code, use `user_confirm` to present:
-
-- **Repositories involved**: list each repo and its role (frontend / backend)
-- **Files to modify**: concrete file paths relative to each repo root
-- **Implementation approach**: 2–4 sentences describing the logic change
-- **AC coverage**: which acceptance criteria each change addresses
+After the clean gate, before writing code, `user_confirm` with: **Repositories involved** (repo + role), **Files to modify** (paths relative to each repo root), **Implementation approach** (2–4 sentences), **AC coverage** (which acceptance criteria each change addresses).
 
 **If the user does not confirm, stop. Do not write any code.**
 
-### Step 5: Implement on `feature/{JIRA}`
+### Step 5: Implement Code Changes on `feature/{JIRA}`
 
-The feature branch was already prepared in Step 2 via `git_repo(operation="branch_prepare")`. Verify the current branch with `git_repo(operation="status", repository="<repo>")` before writing code. The exact branch format is `feature/{JIRA}` (for example, `feature/PROJ-456`).
+Branch prepared in Step 2 via `git_repo(operation="branch_prepare")`; verify the current branch with `git_repo(operation="status", repository="<repo>")` before writing code (branch format exactly `feature/{JIRA}`, e.g. `feature/PROJ-456`).
 
-### Step 6: Implement Code Changes
-
-Use the `filesystem` tool to read and write files under `repos/<repo-name>/`.
-
-Follow the existing patterns found in Step 3:
-- Match the naming conventions, import style, and error handling in the surrounding code
-- Do not modify `node_modules/`, `.env`, `*.lock`, or generated files
-- Do not add comments that only describe *what* the code does; only add a comment when the *why* is non-obvious
+Use the `filesystem` tool under `repos/<repo-name>/`. Follow Step 3 patterns: match naming conventions, import style, error handling; do not modify `node_modules/`, `.env`, `*.lock`, or generated files; comment only when the *why* is non-obvious, never restate *what*.
 
 For each file changed, keep a running list: `{repo} → {file path} → {what changed}`.
 
-### Step 7: First Test and Exact-Path Commit
+### Step 6: First Test and Exact-Path Commit
 
-1. Run the first applicable test after implementation. Record the exact command and result. Database and Redis setup failures may be marked `environment-blocked` and must not prevent continuing to the PR when the test itself cannot run; disclose the dependency and skipped coverage. Compilation failures, assertion failures, and unknown failures are blocking failures.
-2. Stage only the intended files and commit with an exact path list, not a blanket `git add -A`:
+1. Run the first applicable test; record the exact command and result. Database/Redis setup failures may be `environment-blocked` — disclose the dependency and skipped coverage and continue when the test itself cannot run; compilation, assertion, and unknown failures block.
+2. Stage only the intended files; commit with an exact path list, never a blanket `git add -A`:
    ```json
    git_repo(operation="commit", repository="<repo>", paths=["path/to/file.py", "path/to/test_file.py"], message="<JIRA-KEY>: <concise imperative description>")
    ```
-3. Place the mandatory `user_confirm` immediately adjacent to the commit operation: confirm the exact commit paths and message before committing, then commit only after confirmation. Never commit unrelated user changes.
+3. Mandatory `user_confirm` immediately adjacent to the commit: confirm the exact paths and message first, commit only after confirmation; never commit unrelated user changes.
 
-Commit message format: `<JIRA-KEY>: <imperative verb> <what changed>`, e.g. `PROJ-456: add validation on import endpoint`.
+Commit message: `<JIRA-KEY>: <imperative verb> <what changed>`, e.g. `PROJ-456: add validation on import endpoint`.
 
-### Step 8: Final Synchronization, Push, and Open Pull Request
+### Step 7: Final Synchronization, Push, and Open Pull Request
 
-Before opening a PR, for each repository:
+Before opening a PR, per repository:
 
-1. Synchronize the feature branch with `git_repo(operation="sync_branch", repository="<repo>", branch="feature/{JIRA}")`. This tool fetches `origin/main` and `origin/feature/{JIRA}`, merges them, and reports conflicts explicitly. Resolve conflicts manually if reported, then re-run sync.
-2. Run the final applicable test suite. Apply the same failure classification: database/Redis dependency failures are `environment-blocked` and may proceed only with disclosure; compilation, assertion, and unknown failures block the PR.
-3. Push with `git_repo(operation="push", repository="<repo>", branch="feature/{JIRA}")`. Never use `--force`, `--force-with-lease`, or rebase. If push is rejected, run sync_branch again and retry.
+1. Sync: `git_repo(operation="sync_branch", repository="<repo>", branch="feature/{JIRA}")` — fetches `origin/main` and `origin/feature/{JIRA}`, merges, reports conflicts explicitly; resolve manually, then re-run.
+2. Final test suite, same classification: DB/Redis failures `environment-blocked` (proceed only with disclosure); compilation, assertion, unknown failures block the PR.
+3. Push: `git_repo(operation="push", repository="<repo>", branch="feature/{JIRA}")` — never `--force`, `--force-with-lease`, or rebase; on rejection, sync_branch again and retry.
 
-For each repository, call:
+Then per repository:
 
 ```json
 github(
@@ -126,35 +102,30 @@ github(
 Jira: <JIRA-KEY>
 ```
 
-### Step 9: Report Results
+### Step 8: Report Results
 
-Output a summary covering:
-
-1. **PRs created** — for each repo: PR number, URL, title, head branch
-2. **Files changed** — repo → file list
-3. **AC coverage** — each AC item and which file/function addresses it
-4. **Skipped items** — any AC that could not be implemented and why
+Summarize: **PRs created** (per repo: number, URL, title, head branch), **Files changed** (repo → file list), **AC coverage** (each AC item → file/function), **Skipped items** (unimplemented AC and why).
 
 ## Guardrails
 
-- `user_confirm` in Step 4 is mandatory before implementation, and a second confirmation must be immediately adjacent to the exact-path commit.
-- Branch names must be exactly `feature/{JIRA}`.
-- The clean gate must pass before checkout/pull; never overwrite existing user changes.
+- Step 4 `user_confirm` mandatory before implementation; a second confirmation immediately adjacent to the exact-path commit.
+- Branch names exactly `feature/{JIRA}`.
+- Clean gate must pass before checkout/pull; never overwrite user changes.
 - Never force push, force-with-lease push, or rebase `main` or a shared branch.
 - Do not approve or merge the PR.
 - Never modify `node_modules/`, `.env`, `*.lock`, or auto-generated files.
 - Do not push a branch with zero commits.
 - Do not call `github(operation="create_pr")` if the push failed.
-- If the Jira card cannot be mapped to a concrete repository, ask the user rather than guessing.
-- **Never call `git credential-manager` or try to extract tokens manually via shell.** Authentication is handled automatically by the `git_repo` and `github` tools. Token retrieval via shell will hang and time out on Windows.
-- **Never write temp files to `/tmp/`.** On Windows the path may not exist. If a temp file is needed, write it inside `.tmp/work/` using the `filesystem` tool.
+- Jira card not mappable to a concrete repository → ask the user, don't guess.
+- **Never call `git credential-manager` or extract tokens via shell.** Authentication is handled automatically by the `git_repo` and `github` tools; shell token retrieval hangs and times out on Windows.
+- **Never write temp files to `/tmp/`** (may not exist on Windows). Use `.tmp/work/` via the `filesystem` tool.
 
 ## Error Handling
 
-- A dirty clean gate, non-fast-forward main update, conflict that cannot be resolved safely, compilation failure, assertion failure, or unknown test failure blocks the repository and must be reported.
-- Database or Redis dependency setup failures may be reported as `environment-blocked`; continue to PR only after recording the affected test and disclosing the limitation.
-- If an ordinary push is rejected, stop; never force push or rebase to make it pass.
-- If push or PR creation returns `403` (`Permission denied` / `Resource not accessible by personal access token`), the configured Git token lacks write permission. **Do not retry** — report this and tell the user how to fix it: GitHub → Settings → Developer settings → Personal access tokens. For a classic token, generate one with the `repo` scope checked. For a fine-grained token, select the target repository and grant **Contents: Read and write** plus **Pull requests: Read and write**. The account must also be a Write-or-above collaborator on the repository. After regenerating, the user updates the token in Settings → Integrations → Git (service key `git`) and then the flow can be retried. Never ask the user to paste the token into chat or knowledge — it lives only in Settings → Integrations.
-- If the GitHub API returns 422 on `create_pr`, the GitHub tool queries open PRs by exact `owner:head` and `base`; return `already_exists` only for one match, otherwise return an explicit error.
-- If any step fails for one repository, continue with the other repositories where safe and report the failure clearly at the end.
+- Dirty clean gate, non-fast-forward main update, unresolvable conflict, compilation/assertion/unknown test failure → blocks the repository; report.
+- DB/Redis dependency setup failures → `environment-blocked`; continue to PR only after recording the affected test and disclosing the limitation.
+- Ordinary push rejected → stop; never force push or rebase to make it pass.
+- Push/PR creation returns `403` (`Permission denied` / `Resource not accessible by personal access token`) → the configured Git token lacks write permission. **Do not retry** — report and tell the user: GitHub → Settings → Developer settings → Personal access tokens. Classic token: generate with the `repo` scope checked. Fine-grained token: select the target repository, grant **Contents: Read-only** (Read and write for write operations) plus **Pull requests: Read and write**. The account must be a Write-or-above collaborator. After regenerating, the user updates the token in Settings → Integrations → Git (service key `git`), then retry. Never ask the user to paste the token into chat or knowledge — it lives only in Settings → Integrations.
+- `create_pr` returns 422 → the GitHub tool queries open PRs by exact `owner:head` and `base`; return `already_exists` only for one match, otherwise an explicit error.
+- A failed step in one repository → continue the others where safe, report clearly at the end.
 - Do not approve or merge any PR.
