@@ -167,10 +167,11 @@ async def test_env_refs_merged_into_subprocess_env_and_output_redacted():
 async def test_env_refs_injected_into_subprocess_env_dict():
     proc = make_proc(out=b"ok", returncode=0)
     exec_mock = AsyncMock(return_value=proc)
+    shell_mock = AsyncMock(return_value=proc)
     with (
         patch("agent_core.tools._auth.get_token_optional", new=AsyncMock(return_value="hunter2")),
         patch("agent_core.tools.shell.asyncio.create_subprocess_exec", new=exec_mock),
-        patch("agent_core.tools.shell.asyncio.create_subprocess_shell", new=AsyncMock(return_value=proc)),
+        patch("agent_core.tools.shell.asyncio.create_subprocess_shell", new=shell_mock),
     ):
         await shell_module.ShellTool().execute(
             {
@@ -179,7 +180,10 @@ async def test_env_refs_injected_into_subprocess_env_dict():
             },
             make_context(),
         )
-    called = exec_mock.await_args
+    # Windows runs commands through Git Bash (create_subprocess_exec); Linux and
+    # macOS use /bin/sh (create_subprocess_shell). Either way the resolved vault
+    # value must reach the child process env.
+    called = exec_mock.await_args or shell_mock.await_args
     assert called is not None
     assert called.kwargs["env"]["APP_PASSWORD"] == "hunter2"  # subprocess needs the real value
 
