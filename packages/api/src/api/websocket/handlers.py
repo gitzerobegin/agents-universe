@@ -204,6 +204,7 @@ async def _handle_message(
     from agent_core.knowledge.loader import load_project_context
     from agent_core.providers.base import Message
     from agent_core.session import ConversationSession
+    from agent_core.skills.registry import SkillRegistry
     from agent_core.tools.base import ToolContext
     from pathlib import Path
     from sqlalchemy import select
@@ -382,20 +383,23 @@ async def _handle_message(
                 await ws.send_json({"type": "error", "message": str(e)})
                 return
 
-            # Load agent config
+            # Load agent config — project workspace shadows the global dir.
             from api.paths import AGENTS_DIR
+            from api.services.agent_sync import resolve_agent_definition_path
             agent_id = msg.get("agent_id")
             agent_config_path = None
             if agent_id:
-                custom_path = AGENTS_DIR / f"{agent_id}.agent.md"
-                if not custom_path.exists():
+                try:
+                    agent_config_path = resolve_agent_definition_path(agent_id, fs_path)
+                except ValueError:
+                    agent_config_path = None
+                if not agent_config_path:
                     await ws.send_json({
                         "type": "error",
                         "code": "agent_config_not_found",
                         "message": "The selected agent configuration is not available.",
                     })
                     return
-                agent_config_path = str(custom_path)
             else:
                 # Only an omitted agent may use the default definition.
                 available = sorted(AGENTS_DIR.glob("*.agent.md"))
@@ -419,8 +423,16 @@ async def _handle_message(
 
             agent_config = AgentConfig.from_file(agent_config_path)
 
-            # Use process-level skill registry (loaded once at startup)
-            skill_registry = ws.app.state.skill_registry
+            # Skill registry: process-level global + project overlay so project
+            # skills shadow global ones with the same slug.
+            base_skill_registry: SkillRegistry = ws.app.state.skill_registry
+            skill_registry = base_skill_registry.overlay()
+            skill_registry.load_dir(Path(fs_path) / "skills")
+
+            # Workflow registry: same project overlay semantics.
+            base_workflow_registry = ws.app.state.workflow_registry
+            workflow_registry = base_workflow_registry.overlay()
+            workflow_registry.load_dir(Path(fs_path) / "workflows")
 
             # Use process-level knowledge cache
             knowledge_cache = ws.app.state.knowledge_cache
@@ -571,7 +583,7 @@ async def _handle_message(
                 pending_task_context=pending_files_content,
                 personal_memory_context=personal_memory_ctx,
                 active_plan_context=active_plan_ctx,
-                workflow_registry=ws.app.state.workflow_registry,
+                workflow_registry=workflow_registry,
             )
 
             # Tools run concurrently with event persistence, so they need their

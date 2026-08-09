@@ -93,19 +93,28 @@ const categoryLabels: Record<string, string> = {
   'platform-assistant': '平台助手',
   '': '未分类/未知',
 }
-const groupedAgents = computed(() => categoryOrder
-  .map(category => ({
-    category,
-    label: categoryLabels[category],
-    agents: filteredAgents.value.filter(agent => {
-      const agentCategory = agent.category || ''
-      return category === ''
-        ? !categoryOrder.slice(0, -1).includes(agentCategory)
-        : agentCategory === category
-    }),
-  }))
-  .filter(group => group.agents.length > 0)
-)
+const groupedAgents = computed(() => {
+  // Project-scoped agents form their own group, shown first.
+  const projectAgents = filteredAgents.value.filter(a => a.project_id)
+  const groups: Array<{ category: string; label: string; agents: AgentInfo[] }> = []
+  if (projectAgents.length > 0) {
+    groups.push({ category: '__project__', label: '本项目专属', agents: projectAgents })
+  }
+  groups.push(...categoryOrder
+    .map(category => ({
+      category,
+      label: categoryLabels[category],
+      agents: filteredAgents.value.filter(agent => {
+        if (agent.project_id) return false
+        const agentCategory = agent.category || ''
+        return category === ''
+          ? !categoryOrder.slice(0, -1).includes(agentCategory)
+          : agentCategory === category
+      }),
+    }))
+    .filter(group => group.agents.length > 0))
+  return groups
+})
 
 function selectAgent(agent: AgentInfo) {
   agentStore.setCurrentAgent(agent)

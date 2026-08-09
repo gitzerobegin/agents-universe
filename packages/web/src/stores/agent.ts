@@ -15,6 +15,9 @@ export const useAgentStore = defineStore('agent', () => {
   const modelConfigsLoading = ref(false)
   const modelConfigsError = ref<string | null>(null)
   const loaded = ref(false)
+  // Agents list is cached per project scope (null = global only); project
+  // agents must be re-fetched when the current project changes.
+  const loadedForProject = ref<string | null | undefined>(undefined)
 
   function setCurrentAgent(agent: AgentInfo) {
     currentAgent.value = agent
@@ -34,25 +37,39 @@ export const useAgentStore = defineStore('agent', () => {
     }
   }
 
-  async function fetchAgents() {
-    if (loaded.value) return
+  async function fetchAgents(projectId?: string | null) {
+    const scope: string | null = projectId ?? null
+    if (loadedForProject.value === scope) return
     try {
-      const data = await agentsApi.getAgents()
+      const data = await agentsApi.getAgents(scope ?? undefined)
       agents.value = data
+      // A project agent from another project must never leak into this scope:
+      // reset the current agent if it is scoped elsewhere.
+      if (currentAgent.value?.project_id && currentAgent.value.project_id !== scope) {
+        currentAgent.value = null
+      }
       if (data.length > 0 && !currentAgent.value) {
         const savedSlug = localStorage.getItem(STORAGE_KEY)
-        const saved = savedSlug ? data.find(a => a.slug === savedSlug) : null
+        const saved = savedSlug
+          ? data.find(a => a.slug === savedSlug && !a.project_id) ?? data.find(a => a.slug === savedSlug)
+          : null
         currentAgent.value = saved ?? data[0]
       }
+      loadedForProject.value = scope
       loaded.value = true
     } catch (e) {
       console.error('Failed to fetch agents', e)
     }
   }
 
-  async function reloadAgents() {
-    loaded.value = false
-    await fetchAgents()
+  async function reloadAgents(projectId?: string | null) {
+    loadedForProject.value = undefined
+    await fetchAgents(projectId)
+  }
+
+  async function syncAgents(projectId: string) {
+    await agentsApi.syncAgents(projectId)
+    await reloadAgents(projectId)
   }
 
   async function fetchModelConfigs() {
@@ -111,6 +128,7 @@ export const useAgentStore = defineStore('agent', () => {
     setSelectedConfigId,
     fetchAgents,
     reloadAgents,
+    syncAgents,
     fetchModelConfigs,
     reloadModelConfigs,
     addModelConfig,

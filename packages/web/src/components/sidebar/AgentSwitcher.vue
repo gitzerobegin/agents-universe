@@ -63,15 +63,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { Plus } from 'lucide-vue-next'
 import { useAgentStore } from '@/stores/agent'
 import { useFavoritesStore } from '@/stores/favorites'
+import { useProjectStore } from '@/stores/project'
 import type { AgentInfo } from '@/types'
 import AgentPickerDialog from './AgentPickerDialog.vue'
 
 const agentStore = useAgentStore()
 const favoritesStore = useFavoritesStore()
+const projectStore = useProjectStore()
 const showPicker = ref(false)
 const tooltipAgent = ref<AgentInfo | null>(null)
 let hideTimer: ReturnType<typeof setTimeout> | null = null
@@ -89,7 +91,12 @@ function cancelHide() {
   if (hideTimer) { clearTimeout(hideTimer); hideTimer = null }
 }
 
-onMounted(() => agentStore.fetchAgents())
+// Project agents are scoped to the current project; refetch when it changes.
+onMounted(() => agentStore.fetchAgents(projectStore.currentProject?.project_id ?? null))
+watch(
+  () => projectStore.currentProject?.project_id ?? null,
+  (projectId) => agentStore.fetchAgents(projectId),
+)
 onBeforeUnmount(() => cancelHide())
 
 const tooltipStyle = computed(() => ({ top: '50%', right: '16px', transform: 'translateY(-50%)' }))

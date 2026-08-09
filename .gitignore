@@ -54,6 +54,9 @@ packages/web/.vite/
 *.db
 *.sqlite
 
+# API test runtime workspace (SQLite file + PROJECTS_ROOT under tests/_tmp)
+packages/api/tests/_tmp/
+
 # OS
 .DS_Store
 Thumbs.db

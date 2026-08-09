@@ -7,22 +7,31 @@ interface AgentApiResponse {
   display_name: string
   description?: string | null
   category?: string | null
+  project_id?: string | null
   skills: Array<{ slug: string; description: string }>
   workflows: Array<{ slug: string; description: string }>
 }
 
 export const agentsApi = {
-  getAgents: async (): Promise<AgentInfo[]> => {
-    const data = await apiFetch<AgentApiResponse[]>('/api/agents')
+  getAgents: async (projectId?: string): Promise<AgentInfo[]> => {
+    const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''
+    const data = await apiFetch<AgentApiResponse[]>(`/api/agents${query}`)
     return data.map((a) => ({
       agent_id: a.agent_id,
       slug: a.slug,
       label: a.display_name,
       description: a.description ?? '',
       category: a.category ?? 'agile-development',
+      project_id: a.project_id ?? null,
       skills: a.skills ?? [],
       workflows: a.workflows ?? [],
     }))
+  },
+
+  syncAgents: async (projectId: string): Promise<{ synced: string[]; removed: string[] }> => {
+    return await apiFetch(`/api/agents/sync?project_id=${encodeURIComponent(projectId)}`, {
+      method: 'POST',
+    })
   },
 
   getModelConfigs: async (): Promise<ModelConfig[]> => {

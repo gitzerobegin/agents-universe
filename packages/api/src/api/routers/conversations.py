@@ -134,12 +134,13 @@ async def create_conversation(
     current_user: UserInfo = Depends(get_current_user),
     project: Project = Depends(authorize_project),
 ):
-    # body.agent_id is a slug — resolve to the DB primary key
+    # body.agent_id is a slug — resolve to the DB primary key.
+    # Project-scoped agents are only valid within their own project.
     resolved_agent_id: str | None = None
     if body.agent_id:
         result = await db.execute(select(Agent).where(Agent.slug == body.agent_id))
         db_agent = result.scalar_one_or_none()
-        if db_agent is None:
+        if db_agent is None or (db_agent.project_id is not None and db_agent.project_id != project_id):
             raise HTTPException(status_code=404, detail="Agent not found")
         resolved_agent_id = db_agent.agent_id
 

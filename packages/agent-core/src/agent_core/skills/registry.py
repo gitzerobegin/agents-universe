@@ -15,6 +15,16 @@ class SkillRegistry:
     def __init__(self) -> None:
         self._skills: dict[str, SkillDefinition] = {}
 
+    def overlay(self) -> "SkillRegistry":
+        """Return a shallow copy for project overlays.
+
+        Loading project skills into the copy shadows global definitions with
+        the same slug without mutating this registry.
+        """
+        clone = SkillRegistry()
+        clone._skills = dict(self._skills)
+        return clone
+
     def load_dir(
         self,
         skills_dir: str | Path,

@@ -46,7 +46,7 @@ docker compose up --build
 4. **DB primary keys** — Always `UNIQUEIDENTIFIER DEFAULT NEWID()`. Never use `IDENTITY`.
 5. **SQL Server driver** — Use `mssql+aioodbc`. Never use `pymssql`.
 6. **Project isolation** — Knowledge queries always scope to `project_id = :current OR project_id IS NULL`. No cross-project queries.
-7. **Agent definitions** — Markdown frontmatter + body in `agents/*.agent.md`. Models are NOT defined per-agent: users configure models in Settings → AI Models (`user_model_configs` table) and pick one per conversation. The `model_low/mid/high` columns on the `agents` table and `complexity.py` are legacy — no complexity-based routing at runtime.
+7. **Agent definitions** — Markdown frontmatter + body in `agents/*.agent.md` (global, synced at startup). **Project-scoped agents** live in `{PROJECTS_ROOT}/{slug}/agents/{project_slug}--{name}.agent.md` with matching `skills/` and `workflows/` dirs; they are lazily synced to the `agents` table (column `project_id`), only selectable within their project, and shadow global skills/workflows of the same slug at runtime. Created/deleted via the 智能体定制专家 conversation (file write/delete + lazy sync) — no restart needed. Models are NOT defined per-agent: users configure models in Settings → AI Models (`user_model_configs` table) and pick one per conversation. The `model_low/mid/high` columns on the `agents` table and `complexity.py` are legacy — no complexity-based routing at runtime.
 8. **Skill types** — `guidance` (LLM instructions), `template` (code templates), `executable` (runnable code blocks), `composite` (chains other skills).
 9. **Workflow definitions** — Same format as skills. Files end in `.workflow.md`. No YAML engine — the agent reads and executes.
 10. **Image outputs** — Stored in `{PROJECTS_ROOT}/{slug}/.tmp/media/{conversation_id}/`. Served via `/api/media/` endpoint with JWT auth. Never stored as DB blobs.
@@ -58,6 +58,9 @@ docker compose up --build
 ```
 {PROJECTS_ROOT}/
 └── {slug}/
+    ├── agents/        ← project-scoped agent definitions (*.agent.md)
+    ├── skills/        ← project-scoped skills (shadow global same-slug)
+    ├── workflows/     ← project-scoped workflows (shadow global same-slug)
     ├── knowledge/      ← initialized from knowledge/_template/
     ├── tests/          ← QA agent generates test scripts here
     └── .tmp/

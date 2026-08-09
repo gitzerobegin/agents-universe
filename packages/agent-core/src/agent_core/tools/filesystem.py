@@ -53,6 +53,36 @@ def _normalize_rel_path(rel_path: str, project_fs_path: str) -> str:
     return normalized or rel_path
 
 
+def _read_file(target: Path, rel_path: str) -> dict[str, Any]:
+    try:
+        content = target.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        _log.warning("filesystem read_file: not UTF-8: %s", rel_path)
+        return {"error": f"Cannot read {rel_path}: file is not valid UTF-8 (binary?)"}
+    except PermissionError:
+        _log.warning("filesystem read_file: permission denied: %s", rel_path)
+        return {"error": f"Permission denied: {rel_path}"}
+    except OSError as e:
+        _log.warning("filesystem read_file: OSError on %s: %s", rel_path, e)
+        return {"error": f"Cannot read {rel_path}: {e}"}
+    return {"content": content, "path": rel_path, "size_bytes": len(content.encode())}
+
+
+def _list_dir(target: Path, rel_path: str) -> dict[str, Any]:
+    if not target.exists():
+        return {"error": f"Directory not found: {rel_path}"}
+    if not target.is_dir():
+        return {"error": f"Not a directory: {rel_path}"}
+    entries = []
+    for entry in sorted(target.iterdir()):
+        entries.append({
+            "name": entry.name,
+            "type": "dir" if entry.is_dir() else "file",
+            "size_bytes": entry.stat().st_size if entry.is_file() else 0,
+        })
+    return {"entries": entries, "count": len(entries)}
+
+
 class FilesystemTool(Tool):
     name = "filesystem"
     description = (
@@ -83,7 +113,11 @@ class FilesystemTool(Tool):
         operation = params["operation"]
         rel_path = _normalize_rel_path(params["path"], context.project_fs_path)
 
-        # Allow read-only access to agents/, workflows/, and knowledge/_template/ directories
+        # Framework dirs (agents/, workflows/, knowledge/_template/) are read
+        # from the framework root. agents/ and workflows/ are overlay paths:
+        # the project workspace shadows the global copies — reads prefer the
+        # workspace, writes are routed to the workspace. knowledge/_template
+        # stays strictly read-only.
         _is_framework_path = (
             rel_path.startswith("agents/")
             or rel_path.startswith("workflows/")
@@ -91,30 +125,38 @@ class FilesystemTool(Tool):
             or rel_path.startswith("knowledge/_template/")
         )
         if _is_framework_path and context.framework_root:
-            if operation not in ("read_file", "list_dir"):
-                return {"error": f"{rel_path.split('/')[0]}/ directory is read-only"}
-            target = (Path(context.framework_root) / rel_path).resolve()
-            fw_root = Path(context.framework_root).resolve()
-            if not target.is_relative_to(fw_root):
-                return {"error": f"Access denied: path {rel_path!r} is outside allowed scope"}
-            if not target.exists():
+            _is_shadowed = rel_path.startswith("agents/") or rel_path.startswith("workflows/")
+            if operation in ("write_file", "delete_file", "create_dir"):
+                # Shadowed writes fall through to the project-scope handling
+                # below (they belong to the workspace, never the framework).
+                if not _is_shadowed:
+                    return {"error": f"{rel_path.split('/')[0]}/ directory is read-only"}
+            else:
+                if _is_shadowed:
+                    # Reads prefer the project workspace copy when present.
+                    ws_base = Path(context.project_fs_path).resolve()
+                    ws_target = (ws_base / rel_path).resolve()
+                    if ws_target.is_relative_to(ws_base) and ws_target.exists():
+                        if operation == "list_dir":
+                            return _list_dir(ws_target, rel_path)
+                        return _read_file(ws_target, rel_path)
+                if operation not in ("read_file", "list_dir"):
+                    return {"error": f"{rel_path.split('/')[0]}/ directory is read-only"}
+                target = (Path(context.framework_root) / rel_path).resolve()
+                fw_root = Path(context.framework_root).resolve()
+                if not target.is_relative_to(fw_root):
+                    return {"error": f"Access denied: path {rel_path!r} is outside allowed scope"}
+                if not target.exists():
+                    if operation == "list_dir":
+                        return {"error": f"Directory not found: {rel_path}"}
+                    parent = target.parent
+                    hint: dict[str, Any] = {"error": f"File not found: {rel_path}"}
+                    if parent.is_dir():
+                        hint["available_in_parent"] = sorted(e.name for e in parent.iterdir())[:30]
+                    return hint
                 if operation == "list_dir":
-                    return {"error": f"Directory not found: {rel_path}"}
-                parent = target.parent
-                hint: dict[str, Any] = {"error": f"File not found: {rel_path}"}
-                if parent.is_dir():
-                    hint["available_in_parent"] = sorted(e.name for e in parent.iterdir())[:30]
-                return hint
-            if operation == "list_dir":
-                if not target.is_dir():
-                    return {"error": f"Not a directory: {rel_path}"}
-                entries = []
-                for entry in sorted(target.iterdir()):
-                    entries.append({"name": entry.name, "type": "dir" if entry.is_dir() else "file",
-                                    "size_bytes": entry.stat().st_size if entry.is_file() else 0})
-                return {"entries": entries, "count": len(entries)}
-            content = target.read_text(encoding="utf-8")
-            return {"content": content, "path": rel_path, "size_bytes": len(content.encode())}
+                    return _list_dir(target, rel_path)
+                return _read_file(target, rel_path)
 
         # Security: resolve and validate path is within project scope
         base = Path(context.project_fs_path).resolve()
@@ -130,18 +172,7 @@ class FilesystemTool(Tool):
                     names = sorted(e.name for e in parent.iterdir())
                     hint["available_in_parent"] = names[:30]
                 return hint
-            try:
-                content = target.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                _log.warning("filesystem read_file: not UTF-8: %s", rel_path)
-                return {"error": f"Cannot read {rel_path}: file is not valid UTF-8 (binary?)"}
-            except PermissionError:
-                _log.warning("filesystem read_file: permission denied: %s", rel_path)
-                return {"error": f"Permission denied: {rel_path}"}
-            except OSError as e:
-                _log.warning("filesystem read_file: OSError on %s: %s", rel_path, e)
-                return {"error": f"Cannot read {rel_path}: {e}"}
-            return {"content": content, "path": rel_path, "size_bytes": len(content.encode())}
+            return _read_file(target, rel_path)
 
         elif operation == "write_file":
             content = params.get("content", "")
@@ -157,18 +188,7 @@ class FilesystemTool(Tool):
             return {"success": True, "path": rel_path, "bytes_written": len(content.encode())}
 
         elif operation == "list_dir":
-            if not target.exists():
-                return {"error": f"Directory not found: {rel_path}"}
-            if not target.is_dir():
-                return {"error": f"Not a directory: {rel_path}"}
-            entries = []
-            for entry in sorted(target.iterdir()):
-                entries.append({
-                    "name": entry.name,
-                    "type": "dir" if entry.is_dir() else "file",
-                    "size_bytes": entry.stat().st_size if entry.is_file() else 0,
-                })
-            return {"entries": entries, "count": len(entries)}
+            return _list_dir(target, rel_path)
 
         elif operation == "delete_file":
             if not target.exists():

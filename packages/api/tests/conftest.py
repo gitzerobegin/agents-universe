@@ -1,0 +1,102 @@
+"""Shared fixtures for API tests.
+
+Env vars MUST be set before any ``api.*`` import (the engine/settings are
+built at module import time), so they are assigned at module top here.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import uuid
+from pathlib import Path
+
+import pytest
+
+_TMP = Path(__file__).parent / "_tmp"
+_PROJECTS_ROOT = _TMP / "projects"
+_DB_FILE = _TMP / "test.db"
+
+# Force test env before importing api modules.
+os.environ["AUTH_BYPASS_ENABLED"] = "true"
+os.environ["AUTH_BYPASS_USER_ID"] = "test-user"
+os.environ["PROJECTS_ROOT"] = str(_PROJECTS_ROOT)
+os.environ["TEST_DATABASE_URL"] = f"sqlite+aiosqlite:///{_DB_FILE.as_posix()}"
+
+# Now safe to import the app (engine + settings read the env above).
+from api.database import AsyncSessionLocal, Base, engine  # noqa: E402
+from api.models.project import Project  # noqa: E402
+from api.main import app  # noqa: E402
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _fresh_schema():
+    """Start each test session with a clean SQLite DB + clean projects root."""
+    if _DB_FILE.exists():
+        _DB_FILE.unlink()
+    if _PROJECTS_ROOT.exists():
+        import shutil
+        shutil.rmtree(_PROJECTS_ROOT)
+    _PROJECTS_ROOT.mkdir(parents=True)
+
+    async def _create():
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+    asyncio.run(_create())
+    yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_redis():
+    """ASGITransport never runs the app lifespan, so Redis is unavailable.
+
+    Auth bypass means get_current_user never touches the (unused) redis
+    dependency — override it so FastAPI does not resolve the real one.
+    """
+    from api.services.redis_client import get_redis
+
+    async def _fake_redis():
+        yield None
+
+    app.dependency_overrides[get_redis] = _fake_redis
+    yield
+    app.dependency_overrides.pop(get_redis, None)
+
+
+@pytest.fixture(scope="session")
+def app_fixture():
+    return app
+
+
+@pytest.fixture
+async def client(app_fixture):
+    from httpx import ASGITransport, AsyncClient
+
+    transport = ASGITransport(app=app_fixture)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        yield c
+
+
+@pytest.fixture
+async def db():
+    async with AsyncSessionLocal() as session:
+        yield session
+
+
+@pytest.fixture
+async def make_project(db):
+    """Create a Project row + its workspace dirs; returns the Project."""
+
+    async def _make(slug: str | None = None) -> Project:
+        slug = slug or f"p-{uuid.uuid4().hex[:8]}"
+        project = Project(slug=slug, display_name=slug, created_by="test-user")
+        db.add(project)
+        await db.commit()
+        await db.refresh(project)
+        ws = _PROJECTS_ROOT / slug
+        (ws / "agents").mkdir(parents=True, exist_ok=True)
+        (ws / "skills").mkdir(parents=True, exist_ok=True)
+        (ws / "workflows").mkdir(parents=True, exist_ok=True)
+        return project
+
+    return _make

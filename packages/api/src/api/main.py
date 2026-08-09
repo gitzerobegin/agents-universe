@@ -18,81 +18,21 @@ setup_logging()
 
 
 async def _sync_agents(agents_dir: str) -> None:
-    """Upsert agent definitions from *.agent.md files into the agents table."""
-    import json
+    """Upsert global agent definitions from *.agent.md files at startup."""
     import logging
-    from pathlib import Path
-    import frontmatter
-    from sqlalchemy import select
     from .database import AsyncSessionLocal
-    from .models.agent import Agent
+    from .services.agent_sync import sync_agents_dir
 
     log = logging.getLogger("agents_universe.startup")
-    agents_path = Path(agents_dir)
-    if not agents_path.exists():
-        log.warning("agents_dir %s not found, skipping agent sync", agents_dir)
-        return
-
     async with AsyncSessionLocal() as session:
-        seen_slugs: set[str] = set()
-
-        for md_file in sorted(agents_path.glob("*.agent.md")):
-            try:
-                post = frontmatter.load(str(md_file))
-                slug = post.get("slug")
-                if not slug:
-                    continue
-
-                seen_slugs.add(slug)
-                result = await session.execute(select(Agent).where(Agent.slug == slug))
-                agent = result.scalar_one_or_none()
-
-                def _j(v):
-                    return json.dumps(v) if v else None
-
-                attrs = dict(
-                    display_name=post.get("display_name", slug),
-                    description=post.get("description"),
-                    category=post.get("category") or "agile-development",
-                    definition_path=str(md_file),
-                    tools=_j(post.get("tools", [])),
-                    skills=_j(post.get("skills", [])),
-                    workflows=_j(post.get("workflows", [])),
-                )
-                if agent is None:
-                    agent = Agent(slug=slug, is_system=True, **attrs)
-                    session.add(agent)
-                    log.info("Registered agent: %s", slug)
-                else:
-                    for k, v in attrs.items():
-                        setattr(agent, k, v)
-            except Exception:
-                log.exception("Failed to sync agent %s", md_file)
-
-        # Remove system agents whose definition files no longer exist.
-        # NULL out agent_id on referencing conversations first to avoid FK conflicts.
-        from sqlalchemy import delete, update
-        from .models.conversation import Conversation
-
-        if seen_slugs:
-            stale = (await session.execute(
-                select(Agent).where(Agent.is_system == True, Agent.slug.notin_(seen_slugs))
-            )).scalars().all()
-        else:
-            stale = (await session.execute(
-                select(Agent).where(Agent.is_system == True)
-            )).scalars().all()
-
-        for stale_agent in stale:
-            await session.execute(
-                update(Conversation)
-                .where(Conversation.agent_id == stale_agent.agent_id)
-                .values(agent_id=None)
+        try:
+            synced, removed = await sync_agents_dir(
+                session, agents_dir, project_id=None, is_system=True
             )
-            await session.delete(stale_agent)
-            log.info("Removed stale agent: %s", stale_agent.slug)
-
-        await session.commit()
+            if synced or removed:
+                log.info("Agent sync: registered/updated %d, removed %d", len(synced), len(removed))
+        except Exception:
+            log.exception("Agent sync failed at startup")
 
 
 _LLM_NO_PROXY_HOSTS = "api.openai.com,api.anthropic.com,generativelanguage.googleapis.com"

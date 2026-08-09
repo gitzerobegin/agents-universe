@@ -40,6 +40,8 @@ export interface AgentInfo {
   label: string
   description: string
   category: string
+  /** Non-null when this agent is scoped to a single project. */
+  project_id?: string | null
   skills: EquippedItem[]
   workflows: EquippedItem[]
 }

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, Unicode, UnicodeText
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Unicode, UnicodeText
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -15,6 +15,9 @@ class Agent(Base):
 
     agent_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
     slug: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    project_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("projects.project_id"), nullable=True, index=True
+    )
     display_name: Mapped[str] = mapped_column(Unicode(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Unicode(2000))
     category: Mapped[str] = mapped_column(String(100), nullable=False, default="agile-development", server_default="agile-development")

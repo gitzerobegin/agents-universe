@@ -11,6 +11,7 @@ from uuid import uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.models.agent import Agent
 from api.models.conversation import AgentTask, Conversation, Message
 from api.models.knowledge import KnowledgeLoadEvent, KnowledgeMetadata, KnowledgeVersion
 from api.models.memory import EpisodicMemory, PersonalMemory
@@ -187,6 +188,7 @@ async def delete_project(db: AsyncSession, project_id: str, owner_id: str, confi
             await db.execute(delete(ScriptRun).where(ScriptRun.script_id.in_(scripts)))
             await db.execute(delete(AutomationScript).where(AutomationScript.project_id == project_id))
             await db.execute(delete(ProjectSecret).where(ProjectSecret.project_id == project_id))
+            await db.execute(delete(Agent).where(Agent.project_id == project_id))
             await db.execute(delete(Project).where(Project.project_id == project_id))
             await db.execute(update(ProjectDeletionJob).where(ProjectDeletionJob.job_id == job_id).values(
                 status="db_deleted", db_deleted_at=_now(), last_attempt_at=_now(), attempt_count=ProjectDeletionJob.attempt_count + 1,

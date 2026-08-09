@@ -100,6 +100,10 @@ async def create_project(
         tests_dir.mkdir(parents=True, exist_ok=True)
         (fs_path / ".tmp" / "media").mkdir(parents=True, exist_ok=True)
         (fs_path / ".tmp" / "work").mkdir(parents=True, exist_ok=True)
+        # Project-scoped agent definitions, skills, and workflows
+        (fs_path / "agents").mkdir(parents=True, exist_ok=True)
+        (fs_path / "skills").mkdir(parents=True, exist_ok=True)
+        (fs_path / "workflows").mkdir(parents=True, exist_ok=True)
 
         # Copy test scaffold (package.json, playwright.config.ts, tsconfig.json)
         scaffold_dir = PACKAGE_ROOT / "scaffold" / "tests"
