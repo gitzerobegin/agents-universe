@@ -7,7 +7,11 @@ COPY packages/web/package*.json ./
 # Defaults to the China mirror (npmmirror) for fast CN builds; override with
 # --build-arg NPM_REGISTRY=https://registry.npmjs.org for other environments.
 ARG NPM_REGISTRY=https://registry.npmmirror.com
-RUN npm install -g npm@latest --registry=$NPM_REGISTRY \
+# Persist the npm download cache in BuildKit's cache store so repeated
+# builds only download what changed (keeps even cache-invalidated layers cheap).
+ENV npm_config_cache=/root/.npm
+RUN --mount=type=cache,target=/root/.npm \
+    npm install -g npm@latest --registry=$NPM_REGISTRY \
     && rm -f package-lock.json \
     && npm install --registry=$NPM_REGISTRY
 COPY packages/web/ ./
@@ -98,10 +102,16 @@ RUN mkdir -p /tmp/agent-core/src/agent_core /tmp/api/src/api \
 
 # China PyPI mirror (override with --build-arg PIP_INDEX_URL for other environments).
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-RUN pip install --no-cache-dir --index-url $PIP_INDEX_URL \
+# Cache pip's HTTP cache in BuildKit's cache store: a dependency change then
+# only re-downloads the wheels that actually changed, not the whole tree.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --index-url $PIP_INDEX_URL \
     /tmp/agent-core \
-    /tmp/api \
-    && python -m playwright install chromium
+    /tmp/api
+
+# Own layer, own cache key: pip dependency changes must not re-download the
+# ~170MB Playwright browser (and vice versa).
+RUN python -m playwright install chromium
 
 # ── Stage 4: Final combined image (API + Web) ─────────────────────────────
 FROM python-base AS final
@@ -184,7 +194,9 @@ WORKDIR /app
 COPY packages/web/package*.json ./
 # package-lock.json has internal Nexus URLs unreachable outside corp network.
 ARG NPM_REGISTRY=https://registry.npmmirror.com
-RUN rm -f package-lock.json && npm install --registry=$NPM_REGISTRY
+ENV npm_config_cache=/root/.npm
+RUN --mount=type=cache,target=/root/.npm \
+    rm -f package-lock.json && npm install --registry=$NPM_REGISTRY
 COPY packages/web/ ./
 EXPOSE 5173
 CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0"]

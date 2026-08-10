@@ -1,7 +1,16 @@
 FROM node:20-slim AS builder
 WORKDIR /build
 COPY package*.json ./
-RUN npm ci
+# package-lock.json has internal Nexus URLs unreachable outside corp network;
+# resolve from the registry instead (same approach as the root Dockerfile).
+# Defaults to the China mirror (npmmirror) for fast CN builds; override with
+# --build-arg NPM_REGISTRY for other environments.
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+# Persist the npm download cache in BuildKit's cache store so repeated builds
+# only re-download what changed.
+ENV npm_config_cache=/root/.npm
+RUN --mount=type=cache,target=/root/.npm \
+    rm -f package-lock.json && npm install --registry=$NPM_REGISTRY
 COPY . .
 ARG VITE_API_BASE_PATH=/agent
 ARG VITE_BASE_PATH=/agent-web/
