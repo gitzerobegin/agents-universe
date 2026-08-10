@@ -98,7 +98,9 @@ async def test_validate_url_rejects_missing_or_unsafe(client, make_project, tmp_
 
 async def test_prepare_text_inline_and_truncation(tmp_path):
     txt = tmp_path / "data.csv"
-    txt.write_text("a,b,c\n1,2,3\n", encoding="utf-8")
+    # write_bytes: on Windows write_text() would translate \n -> \r\n and the
+    # handler reads raw bytes, breaking the round-trip comparison
+    txt.write_bytes(b"a,b,c\n1,2,3\n")
     prepared = await _prepare_attachment(
         {"id": "a1", "url": "u", "name": "data.csv", "media_type": "text/csv", "size": 1},
         txt,

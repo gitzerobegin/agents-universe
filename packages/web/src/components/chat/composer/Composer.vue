@@ -72,7 +72,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch, reactive } from 'vue'
 import { Send, Square, Paperclip, FileText, X } from 'lucide-vue-next'
 import { EditorView, keymap } from '@codemirror/view'
 import { EditorState } from '@codemirror/state'
@@ -136,7 +136,9 @@ const modelOptions = computed(() =>
 
 const attachments = ref<PendingAttachment[]>([])
 const fileInput = ref<HTMLInputElement | null>(null)
-const hasPending = computed(() => attachments.value.some(a => a.status !== 'ready'))
+// Only in-flight uploads block sending — failed attachments are excluded from
+// the submit payload and must not keep the send button disabled forever.
+const hasPending = computed(() => attachments.value.some(a => a.status === 'uploading'))
 
 function isImageFile(f: File) {
   return f.type.startsWith('image/')
@@ -153,24 +155,38 @@ function addFiles(files: FileList | File[]) {
       })
       continue
     }
-    const entry: PendingAttachment = {
+    // reactive() so upload()'s status mutations flow through the proxy —
+    // mutating a raw object pushed into the ref would never trigger re-renders
+    // and the send button would stay stuck on "附件上传中" (the original bug).
+    const entry = reactive<PendingAttachment>({
       key: genKey(),
       file,
       status: 'uploading',
       objectUrl: isImageFile(file) ? URL.createObjectURL(file) : undefined,
-    }
+    })
     attachments.value.push(entry)
     void upload(entry)
   }
 }
 
+const UPLOAD_TIMEOUT_MS = 60_000
+
 async function upload(entry: PendingAttachment) {
   try {
-    entry.record = await mediaApi.upload(props.projectId, props.conversationId, entry.file)
+    entry.record = await mediaApi.upload(
+      props.projectId,
+      props.conversationId,
+      entry.file,
+      AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
+    )
     entry.status = 'ready'
   } catch (e) {
     entry.status = 'error'
-    entry.error = e instanceof ApiError ? e.message : '上传失败'
+    entry.error = e instanceof ApiError
+      ? e.message
+      : e instanceof DOMException && e.name === 'TimeoutError'
+        ? '上传超时'
+        : '上传失败'
   }
 }
 
@@ -180,19 +196,21 @@ function removeAttachment(key: string) {
   attachments.value = attachments.value.filter(a => a.key !== key)
 }
 
+/** Local-only clear after submit — the server consumes uploads itself. */
 function clearAttachments() {
   attachments.value.forEach(a => a.objectUrl && URL.revokeObjectURL(a.objectUrl))
   attachments.value = []
 }
+
+// Clear pending attachments when switching conversations. Uploaded bytes live
+// in the server's in-memory store and expire via TTL — nothing to clean up.
+watch(() => props.conversationId, clearAttachments)
 
 function onFileInput(e: Event) {
   const input = e.target as HTMLInputElement
   if (input.files?.length) addFiles(input.files)
   input.value = ''  // allow re-picking the same file
 }
-
-// Clear pending attachments when switching conversations
-watch(() => props.conversationId, clearAttachments)
 
 // --- Editor ----------------------------------------------------------------
 

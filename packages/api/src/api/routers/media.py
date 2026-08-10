@@ -1,14 +1,22 @@
-"""Media file serving and upload — screenshots, generated images, user attachments."""
+"""Media file serving and upload — screenshots, generated images, user attachments.
+
+User attachments are never written to disk: the upload endpoint reads the
+bytes into an in-memory store (process-local; uvicorn runs single-worker),
+the WS handler consumes the content during the turn and drops it from the
+store when done. Only agent-generated images (screenshots, tool outputs)
+live on disk under `.tmp/media/`.
+"""
 from __future__ import annotations
 
-import asyncio
+import io
 import re
+import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
-import aiofiles
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.config import get_settings
@@ -32,13 +40,60 @@ _MIME_BY_SUFFIX = {
     ".gif": "image/gif",
 }
 
+# --- In-memory upload store -------------------------------------------------
+# Uploaded user attachments live here (keyed by conversation) until the agent
+# turn consumes them; entries also expire via TTL so abandoned uploads never
+# linger. Nothing user-uploaded is ever written to disk.
 
-def _image_size(path: Path) -> tuple[int, int] | None:
-    """Read image dimensions with Pillow. Returns None on any failure."""
+_UPLOAD_TTL_SECONDS = 60 * 60  # upload → send window
+
+
+@dataclass
+class _UploadEntry:
+    data: bytes
+    expires_at: float
+
+
+_uploads: dict[tuple[str, str], _UploadEntry] = {}  # (conversation_id, filename) -> entry
+
+
+def _sweep_expired() -> None:
+    now = time.time()
+    expired = [k for k, e in _uploads.items() if e.expires_at <= now]
+    for k in expired:
+        _uploads.pop(k, None)
+
+
+def store_upload(conversation_id: str, filename: str, data: bytes) -> None:
+    """Keep upload bytes in memory until the turn consumes them."""
+    _sweep_expired()
+    _uploads[(conversation_id, filename)] = _UploadEntry(data, time.time() + _UPLOAD_TTL_SECONDS)
+
+
+def get_upload(conversation_id: str, filename: str) -> bytes | None:
+    _sweep_expired()
+    entry = _uploads.get((conversation_id, filename))
+    if entry is None:
+        return None
+    if entry.expires_at <= time.time():
+        _uploads.pop((conversation_id, filename), None)
+        return None
+    return entry.data
+
+
+def pop_upload(conversation_id: str, filename: str) -> bytes | None:
+    """Consume the upload — used by the WS turn once the content is read."""
+    _sweep_expired()
+    entry = _uploads.pop((conversation_id, filename), None)
+    return entry.data if entry and entry.expires_at > time.time() else None
+
+
+def _image_size_bytes(data: bytes) -> tuple[int, int] | None:
+    """Read image dimensions from bytes with Pillow. None on any failure."""
     try:
         from PIL import Image
 
-        with Image.open(path) as img:
+        with Image.open(io.BytesIO(data)) as img:
             return img.width, img.height
     except Exception:
         return None
@@ -54,9 +109,11 @@ async def upload_media(
     project: Project = Depends(authorize_project),
     conversation: Conversation = Depends(authorize_conversation),
 ):
-    """Upload a user attachment (image or file) into the conversation's media dir.
+    """Upload a user attachment (image or file) into memory.
 
-    Storage name is a server-generated uuid — the client filename is display-only.
+    Bytes are held in the in-memory store until the agent turn consumes
+    them — nothing is written to disk. Storage name is a server-generated
+    uuid; the client filename is display-only.
     """
     if str(conversation.project_id) != project_id:
         raise HTTPException(status_code=404, detail="Conversation not found")
@@ -73,43 +130,24 @@ async def upload_media(
         suffix = ""
     storage_name = f"{uuid.uuid4().hex}{suffix}"
 
-    from api.paths import resolve_project_fs_path
-    try:
-        project_path = Path(await resolve_project_fs_path(project_id, db))
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    media_dir = project_path / ".tmp" / "media" / conversation_id
-    media_dir.mkdir(parents=True, exist_ok=True)
-    dest = media_dir / storage_name
-
-    size = 0
-    try:
-        async with aiofiles.open(dest, "wb") as out:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > max_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File exceeds the {settings.max_upload_size_mb}MB limit",
-                    )
-                await out.write(chunk)
-    except HTTPException:
-        dest.unlink(missing_ok=True)
-        raise
-    except Exception:
-        dest.unlink(missing_ok=True)
-        raise
+    # Read with a size cap: no partial file to clean up, no disk involved.
+    data = await file.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds the {settings.max_upload_size_mb}MB limit",
+        )
+    store_upload(conversation_id, storage_name, data)
 
     record = {
-        "id": dest.stem,
-        "url": f"/api/media/{project_id}/{conversation_id}/{dest.name}",
-        "name": (file.filename or dest.name)[:255],
+        "id": storage_name[:32],
+        "url": f"/api/media/{project_id}/{conversation_id}/{storage_name}",
+        "name": (file.filename or storage_name)[:255],
         "media_type": _MIME_BY_SUFFIX.get(suffix, file.content_type or "application/octet-stream"),
-        "size": size,
+        "size": len(data),
     }
     if suffix in _IMAGE_SUFFIXES:
-        dims = await asyncio.to_thread(_image_size, dest)
+        dims = _image_size_bytes(data)
         if dims:
             record["width"], record["height"] = dims
     return record
@@ -132,6 +170,16 @@ async def serve_media(
     if ".." in conversation_id or "/" in conversation_id or "\\" in conversation_id or "\x00" in conversation_id:
         raise HTTPException(status_code=400, detail="Invalid conversation ID")
 
+    # User uploads live in memory until consumed — serve from the store first.
+    data = get_upload(conversation_id, filename)
+    if data is not None:
+        suffix = Path(filename).suffix.lower()
+        return Response(
+            content=data,
+            media_type=_MIME_BY_SUFFIX.get(suffix, "application/octet-stream"),
+        )
+
+    # Fallback: agent-generated images (screenshots, tool outputs) on disk.
     from api.paths import resolve_project_fs_path
     try:
         project_path = Path(await resolve_project_fs_path(project_id, db))

@@ -241,9 +241,10 @@ def _validate_attachment_url(att: dict, project_id: str, conversation_id: str, m
 
     Security gate for client-supplied refs: the media URL's project and
     conversation must match the current conversation, and the filename must
-    resolve inside the conversation's media dir.
+    resolve inside the conversation's media dir. The file itself may live in
+    the in-memory upload store (user uploads are never written to disk).
     """
-    from api.routers.media import _FILENAME_RE
+    from api.routers.media import _FILENAME_RE, get_upload
     url = str(att.get("url") or "")
     marker = url.find(_MEDIA_URL_MARKER)
     if marker < 0:
@@ -258,9 +259,11 @@ def _validate_attachment_url(att: dict, project_id: str, conversation_id: str, m
         return None
     base = media_dir.resolve()
     path = (base / fname).resolve()
-    if not path.is_relative_to(base) or not path.is_file():
+    if not path.is_relative_to(base):
         return None
-    return path
+    if path.is_file() or get_upload(conversation_id, fname) is not None:
+        return path
+    return None
 
 
 def _attachment_ref_text(att: dict, conversation_id: str) -> str:
@@ -272,29 +275,43 @@ def _attachment_ref_text(att: dict, conversation_id: str) -> str:
     return f"Attachment: {name} ({media_type}, {size} bytes) — file path: .tmp/media/{conversation_id}/{fname}"
 
 
-async def _prepare_attachment(att: dict, media_path: Path, conversation_id: str) -> dict:
-    """Read inline text / image base64 from disk for an attachment.
+async def _prepare_attachment(att: dict, media_path: Path, conversation_id: str, data: bytes | None = None) -> dict:
+    """Read inline text / image base64 for an attachment.
 
-    Content is re-derived per turn — nothing here is persisted. Text-ish files
-    get up to _MAX_INLINE_TEXT_CHARS chars inline; images up to
-    _MAX_VISION_IMAGE_BYTES get base64 data; everything else degrades to a
-    path reference (agent tools can still read the file).
+    Content is re-derived per turn — nothing here is persisted. When the
+    attachment is a user upload, `data` carries the in-memory bytes and the
+    store entry is popped once consumed; text-ish files get up to
+    _MAX_INLINE_TEXT_CHARS chars inline, images up to _MAX_VISION_IMAGE_BYTES
+    get base64 data, everything else degrades to a path reference.
     """
     from api.routers.media import _IMAGE_SUFFIXES, _MIME_BY_SUFFIX
     prepared = {**att, "rel_path": f".tmp/media/{conversation_id}/{media_path.name}"}
     suffix = media_path.suffix.lower()
-    if suffix in _TEXTISH_SUFFIXES:
-        try:
-            text = await asyncio.to_thread(media_path.read_text, "utf-8")
-            if len(text) > _MAX_INLINE_TEXT_CHARS:
-                text = text[:_MAX_INLINE_TEXT_CHARS] + "\n[... truncated ...]"
-            prepared["inline_text"] = text
-        except (UnicodeDecodeError, OSError):
-            pass  # falls back to a path reference
-    elif suffix in _IMAGE_SUFFIXES and media_path.stat().st_size <= _MAX_VISION_IMAGE_BYTES:
-        raw = await asyncio.to_thread(media_path.read_bytes)
-        prepared["image_data"] = base64.b64encode(raw).decode("ascii")
-        prepared["image_media_type"] = _MIME_BY_SUFFIX.get(suffix, "image/png")
+    if data is None:
+        if not media_path.is_file():
+            return prepared  # degraded to a path reference
+        if suffix in _TEXTISH_SUFFIXES:
+            try:
+                data = await asyncio.to_thread(media_path.read_bytes)
+            except OSError:
+                data = None
+        elif suffix in _IMAGE_SUFFIXES:
+            try:
+                data = await asyncio.to_thread(media_path.read_bytes)
+            except OSError:
+                data = None
+    if data is not None:
+        if suffix in _TEXTISH_SUFFIXES:
+            try:
+                text = data.decode("utf-8")
+                if len(text) > _MAX_INLINE_TEXT_CHARS:
+                    text = text[:_MAX_INLINE_TEXT_CHARS] + "\n[... truncated ...]"
+                prepared["inline_text"] = text
+            except UnicodeDecodeError:
+                pass  # falls back to a path reference
+        elif suffix in _IMAGE_SUFFIXES and len(data) <= _MAX_VISION_IMAGE_BYTES:
+            prepared["image_data"] = base64.b64encode(data).decode("ascii")
+            prepared["image_media_type"] = _MIME_BY_SUFFIX.get(suffix, "image/png")
     return prepared
 
 
@@ -629,10 +646,13 @@ async def _handle_message(
 
             content = msg.get("content", "")
 
-            # Validate + prepare user attachments (uploaded earlier via POST /api/media).
-            # image_records / user_attachments are clean records persisted with the
-            # message; attachment_records carry derived content (inline_text /
-            # image_data / rel_path) for agent.run.
+            # Validate + prepare user attachments (uploaded earlier via POST
+            # /api/media into the in-memory store). image_records /
+            # user_attachments are clean records persisted with the message;
+            # attachment_records carry derived content (inline_text /
+            # image_data / rel_path) for agent.run. Store entries are popped
+            # as they're consumed — nothing is written to disk.
+            from api.routers.media import pop_upload
             media_dir = Path(fs_path) / ".tmp" / "media" / conversation_id
             attachment_records: list[dict] = []
             user_attachments: list[dict] = []
@@ -642,7 +662,11 @@ async def _handle_message(
                 if path is None:
                     await ws.send_json({"type": "error", "message": f"Invalid attachment: {att.get('url', '')}"})
                     return
-                prepared = await _prepare_attachment(att, path, conversation_id)
+                data = pop_upload(conversation_id, path.name)
+                if data is None and not path.is_file():
+                    await ws.send_json({"type": "error", "message": f"Attachment expired: {att.get('name', '')}"})
+                    return
+                prepared = await _prepare_attachment(att, path, conversation_id, data=data)
                 record = {k: prepared[k] for k in ("id", "url", "name", "media_type", "size")}
                 if prepared.get("image_data"):
                     attachment_records.append(prepared)
@@ -1037,6 +1061,8 @@ async def _handle_message(
         except Exception:
             _log.debug("Failed to send outer error to client for %s", conversation_id)
     finally:
+        # Uploaded attachments live in the in-memory store and were popped as
+        # they were consumed; nothing remains on disk to clean up.
         request_id_var.reset(req_token)
         correlation_ctx_var.reset(ctx_token)
 

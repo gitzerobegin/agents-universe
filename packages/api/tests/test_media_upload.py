@@ -83,11 +83,33 @@ async def test_upload_too_large_rejected(client, make_project, monkeypatch):
     )
     assert resp.status_code == 413
 
-    # No partial file left behind
+    # Nothing was written to disk (uploads are in-memory only)
     from api.paths import PROJECTS_ROOT
     media_dir = PROJECTS_ROOT / project.slug / ".tmp" / "media" / cid
-    assert media_dir.exists()
-    assert not any(media_dir.iterdir())
+    assert not media_dir.exists() or not any(media_dir.iterdir())
+
+
+async def test_upload_never_written_to_disk(client, make_project):
+    """User uploads are held in memory — no file lands in the project workspace."""
+    from api.paths import PROJECTS_ROOT
+    from api.routers.media import get_upload
+
+    project = await make_project()
+    cid = await _make_conversation(client, str(project.project_id))
+
+    resp = await client.post(
+        f"/api/media/{project.project_id}/{cid}",
+        files={"file": ("notes.txt", b"hello world", "text/plain")},
+    )
+    assert resp.status_code == 200
+    stored_name = resp.json()["url"].rsplit("/", 1)[-1]
+
+    media_dir = PROJECTS_ROOT / project.slug / ".tmp" / "media" / cid
+    assert not media_dir.exists() or not any(media_dir.iterdir())
+
+    # Bytes are served from the in-memory store
+    assert get_upload(cid, stored_name) == b"hello world"
+    assert (await client.get(resp.json()["url"])).content == b"hello world"
 
 
 async def test_upload_other_users_conversation_forbidden(client, db, make_project):
