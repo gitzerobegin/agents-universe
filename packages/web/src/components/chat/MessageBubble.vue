@@ -2,6 +2,7 @@
   <div class="message" :class="['message-' + message.role, { 'message-error': message.isError, 'has-diagram': mermaidBlocks.length > 0 }]">
     <!-- Role label -->
     <div class="message-meta">
+      <span v-if="message.role === 'assistant'" class="message-avatar-dot" />
       <span class="message-role">{{ roleLabel }}</span>
       <span v-if="message.modelTier" class="model-tier-badge">{{ message.modelTier }}</span>
       <span class="message-time">{{ relativeTime(new Date(message.timestamp).toISOString()) }}</span>
