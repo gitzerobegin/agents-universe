@@ -2,8 +2,9 @@
 
 User attachments are never written to disk: the upload endpoint reads the
 bytes into an in-memory store (process-local; uvicorn runs single-worker),
-the WS handler consumes the content during the turn and drops it from the
-store when done. Only agent-generated images (screenshots, tool outputs)
+the WS handler reads the content during the turn — and tools can re-read
+it via the filesystem tool — then the conversation's entries are dropped
+when the turn ends. Only agent-generated images (screenshots, tool outputs)
 live on disk under `.tmp/media/`.
 """
 from __future__ import annotations
@@ -81,11 +82,17 @@ def get_upload(conversation_id: str, filename: str) -> bytes | None:
     return entry.data
 
 
-def pop_upload(conversation_id: str, filename: str) -> bytes | None:
-    """Consume the upload — used by the WS turn once the content is read."""
+def list_upload_names(conversation_id: str) -> list[str]:
+    """Filenames currently held for a conversation (tool discovery)."""
     _sweep_expired()
-    entry = _uploads.pop((conversation_id, filename), None)
-    return entry.data if entry and entry.expires_at > time.time() else None
+    return [fname for (cid, fname) in _uploads if cid == conversation_id]
+
+
+def drop_uploads(conversation_id: str) -> None:
+    """Release all uploads for a conversation — called when the turn ends."""
+    _sweep_expired()
+    for key in [k for k in _uploads if k[0] == conversation_id]:
+        _uploads.pop(key, None)
 
 
 def _image_size_bytes(data: bytes) -> tuple[int, int] | None:

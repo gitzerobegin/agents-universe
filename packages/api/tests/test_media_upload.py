@@ -131,6 +131,22 @@ async def test_upload_other_users_conversation_forbidden(client, db, make_projec
     assert resp.status_code == 404
 
 
+def test_store_drop_releases_conversation_uploads():
+    """Turn-end cleanup drops only the owning conversation's entries."""
+    from api.routers.media import drop_uploads, get_upload, list_upload_names, store_upload
+
+    store_upload("c1", "a.txt", b"1")
+    store_upload("c1", "b.txt", b"2")
+    store_upload("c2", "c.txt", b"3")
+    assert sorted(list_upload_names("c1")) == ["a.txt", "b.txt"]
+
+    drop_uploads("c1")
+    assert list_upload_names("c1") == []
+    assert get_upload("c1", "a.txt") is None
+    # Other conversations are untouched
+    assert get_upload("c2", "c.txt") == b"3"
+
+
 async def test_weird_client_filenames_safe(client, make_project):
     project = await make_project()
     cid = await _make_conversation(client, str(project.project_id))

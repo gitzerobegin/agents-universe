@@ -279,10 +279,12 @@ async def _prepare_attachment(att: dict, media_path: Path, conversation_id: str,
     """Read inline text / image base64 for an attachment.
 
     Content is re-derived per turn — nothing here is persisted. When the
-    attachment is a user upload, `data` carries the in-memory bytes and the
-    store entry is popped once consumed; text-ish files get up to
+    attachment is a user upload, `data` carries the in-memory bytes: any
+    UTF-8-decodable file (whatever the suffix — .ps1, .bat, ...) gets up to
     _MAX_INLINE_TEXT_CHARS chars inline, images up to _MAX_VISION_IMAGE_BYTES
-    get base64 data, everything else degrades to a path reference.
+    get base64 data, binary files degrade to a path reference. Disk files
+    (data is None) keep the old behavior: only known text-ish / image
+    suffixes are read.
     """
     from api.routers.media import _IMAGE_SUFFIXES, _MIME_BY_SUFFIX
     prepared = {**att, "rel_path": f".tmp/media/{conversation_id}/{media_path.name}"}
@@ -301,15 +303,17 @@ async def _prepare_attachment(att: dict, media_path: Path, conversation_id: str,
             except OSError:
                 data = None
     if data is not None:
-        if suffix in _TEXTISH_SUFFIXES:
+        if suffix not in _IMAGE_SUFFIXES:
+            # Uploads arrive with bytes in hand — inline any UTF-8 file so
+            # the agent gets the content without a tool read.
             try:
                 text = data.decode("utf-8")
                 if len(text) > _MAX_INLINE_TEXT_CHARS:
                     text = text[:_MAX_INLINE_TEXT_CHARS] + "\n[... truncated ...]"
                 prepared["inline_text"] = text
             except UnicodeDecodeError:
-                pass  # falls back to a path reference
-        elif suffix in _IMAGE_SUFFIXES and len(data) <= _MAX_VISION_IMAGE_BYTES:
+                pass  # binary (xlsx, zip, ...) — falls back to a path reference
+        elif len(data) <= _MAX_VISION_IMAGE_BYTES:
             prepared["image_data"] = base64.b64encode(data).decode("ascii")
             prepared["image_media_type"] = _MIME_BY_SUFFIX.get(suffix, "image/png")
     return prepared
@@ -576,6 +580,13 @@ async def _handle_message(
             )
             tool_context.ssl_verify = _ssl_verify
             tool_context.browser_ssl_verify = _settings.browser_ssl_verify
+            # User attachments live in the in-memory upload store (never on
+            # disk) for the duration of this turn — expose it to filesystem
+            # tools so read_file can serve full content when the inline
+            # preview was truncated or omitted.
+            from api.routers.media import list_upload_names as _list_upload_names
+            tool_context.upload_file_lookup = lambda fname: get_upload(conversation_id, fname)
+            tool_context.upload_file_names = lambda: _list_upload_names(conversation_id)
             tool_context.integration_settings = {
                 "ATLASSIAN_BASE_URL":   _s.atlassian_base_url,
                 "ATLASSIAN_AUTH_TYPE":  _s.atlassian_auth_type,
@@ -650,9 +661,10 @@ async def _handle_message(
             # /api/media into the in-memory store). image_records /
             # user_attachments are clean records persisted with the message;
             # attachment_records carry derived content (inline_text /
-            # image_data / rel_path) for agent.run. Store entries are popped
-            # as they're consumed — nothing is written to disk.
-            from api.routers.media import pop_upload
+            # image_data / rel_path) for agent.run. Store entries stay alive
+            # for the duration of the turn so tools can re-read the bytes,
+            # and are dropped when the turn ends — nothing is written to disk.
+            from api.routers.media import get_upload
             media_dir = Path(fs_path) / ".tmp" / "media" / conversation_id
             attachment_records: list[dict] = []
             user_attachments: list[dict] = []
@@ -662,7 +674,7 @@ async def _handle_message(
                 if path is None:
                     await ws.send_json({"type": "error", "message": f"Invalid attachment: {att.get('url', '')}"})
                     return
-                data = pop_upload(conversation_id, path.name)
+                data = get_upload(conversation_id, path.name)
                 if data is None and not path.is_file():
                     await ws.send_json({"type": "error", "message": f"Attachment expired: {att.get('name', '')}"})
                     return
@@ -1061,8 +1073,10 @@ async def _handle_message(
         except Exception:
             _log.debug("Failed to send outer error to client for %s", conversation_id)
     finally:
-        # Uploaded attachments live in the in-memory store and were popped as
-        # they were consumed; nothing remains on disk to clean up.
+        # In-memory uploads live only for the duration of the turn — release
+        # this conversation's entries once the agent is done with them.
+        from api.routers.media import drop_uploads
+        drop_uploads(conversation_id)
         request_id_var.reset(req_token)
         correlation_ctx_var.reset(ctx_token)
 

@@ -83,6 +83,35 @@ def _list_dir(target: Path, rel_path: str) -> dict[str, Any]:
     return {"entries": entries, "count": len(entries)}
 
 
+def _media_parts(rel_path: str) -> list[str] | None:
+    """Split a .tmp/media/... path into segments, or None if it isn't one.
+
+    User attachments are never written to disk — they live in the API's
+    in-memory upload store for the duration of the turn. The filesystem
+    tool serves those bytes through ToolContext's optional upload hooks.
+    """
+    parts = rel_path.replace("\\", "/").split("/")
+    if len(parts) < 3 or parts[:2] != [".tmp", "media"]:
+        return None
+    return parts
+
+
+def _upload_store_lookup(parts: list[str], context: ToolContext) -> bytes | None:
+    """Bytes for a .tmp/media/{conversation}/{file} path from the store."""
+    if len(parts) != 4:
+        return None
+    lookup = getattr(context, "upload_file_lookup", None)
+    return lookup(parts[3]) if lookup else None
+
+
+def _upload_store_names(parts: list[str], context: ToolContext) -> list[str]:
+    """Upload filenames for a .tmp/media/{conversation} directory."""
+    if len(parts) != 3:
+        return []
+    names = getattr(context, "upload_file_names", None)
+    return sorted(names()) if names else []
+
+
 class FilesystemTool(Tool):
     name = "filesystem"
     description = (
@@ -165,14 +194,30 @@ class FilesystemTool(Tool):
             return {"error": f"Access denied: path {rel_path!r} is outside project scope"}
 
         if operation == "read_file":
-            if not target.exists():
-                parent = target.parent
-                hint: dict[str, Any] = {"error": f"File not found: {rel_path}"}
-                if parent.is_dir():
-                    names = sorted(e.name for e in parent.iterdir())
-                    hint["available_in_parent"] = names[:30]
-                return hint
-            return _read_file(target, rel_path)
+            parent = target.parent
+            if target.exists():
+                return _read_file(target, rel_path)
+            # User attachments live in the in-memory upload store (never on
+            # disk) — serve those bytes so the agent can re-read full content
+            # when the inline preview was truncated or omitted.
+            media_parts = _media_parts(rel_path)
+            store_data = _upload_store_lookup(media_parts, context) if media_parts else None
+            if store_data is not None:
+                try:
+                    content = store_data.decode("utf-8")
+                except UnicodeDecodeError:
+                    _log.warning("filesystem read_file: store upload not UTF-8: %s", rel_path)
+                    return {"error": f"Cannot read {rel_path}: file is not valid UTF-8 (binary?)"}
+                return {"content": content, "path": rel_path, "size_bytes": len(content.encode())}
+            hint: dict[str, Any] = {"error": f"File not found: {rel_path}"}
+            names = []
+            if parent.is_dir():
+                names = sorted(e.name for e in parent.iterdir())
+            if media_parts:
+                names = sorted(set(names + _upload_store_names(media_parts[:-1], context)))
+            if names:
+                hint["available_in_parent"] = names[:30]
+            return hint
 
         elif operation == "write_file":
             content = params.get("content", "")
@@ -188,7 +233,32 @@ class FilesystemTool(Tool):
             return {"success": True, "path": rel_path, "bytes_written": len(content.encode())}
 
         elif operation == "list_dir":
-            return _list_dir(target, rel_path)
+            media_parts = _media_parts(rel_path)
+            store_names = _upload_store_names(media_parts, context) if media_parts else []
+            if not target.exists() and not store_names:
+                return {"error": f"Directory not found: {rel_path}"}
+            if target.exists() and not target.is_dir():
+                return {"error": f"Not a directory: {rel_path}"}
+            entries = []
+            if target.is_dir():
+                for entry in sorted(target.iterdir()):
+                    entries.append({
+                        "name": entry.name,
+                        "type": "dir" if entry.is_dir() else "file",
+                        "size_bytes": entry.stat().st_size if entry.is_file() else 0,
+                    })
+            if store_names:
+                # Merge in-memory uploads into the media dir listing.
+                lookup = getattr(context, "upload_file_lookup", None)
+                for name in store_names:
+                    data = lookup(name) if lookup else None
+                    entries.append({
+                        "name": name,
+                        "type": "file",
+                        "size_bytes": len(data) if data else 0,
+                    })
+                entries.sort(key=lambda e: e["name"])
+            return {"entries": entries, "count": len(entries)}
 
         elif operation == "delete_file":
             if not target.exists():

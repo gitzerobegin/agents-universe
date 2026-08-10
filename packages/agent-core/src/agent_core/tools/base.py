@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, Callable
 
 _log = logging.getLogger("agent_core.tools")
 
@@ -65,6 +65,8 @@ class ToolContext:
         framework_root: str | None = None,
         secret_key: str = "",
         session_memories: list | None = None,
+        upload_file_lookup: Callable[[str], bytes | None] | None = None,
+        upload_file_names: Callable[[], list[str]] | None = None,
     ) -> None:
         self.project_id = project_id
         self.project_fs_path = project_fs_path
@@ -81,6 +83,8 @@ class ToolContext:
         self.framework_root = framework_root
         self.secret_key = secret_key
         self.session_memories: list[dict] = session_memories if session_memories is not None else []
+        self.upload_file_lookup = upload_file_lookup
+        self.upload_file_names = upload_file_names
         self.ssl_verify: bool = False
         self.browser_ssl_verify: bool = True
         self.integration_settings: dict[str, str] = {}

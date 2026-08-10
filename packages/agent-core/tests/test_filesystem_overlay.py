@@ -105,3 +105,84 @@ async def test_path_traversal_rejected(tmp_path):
         _ctx(proj, fw),
     )
     assert "Access denied" in result.get("error", "")
+
+
+# --- In-memory upload store -------------------------------------------------
+# User attachments never land on disk — the API holds the bytes in memory for
+# the turn and exposes them via ToolContext upload hooks. read_file/list_dir
+# must serve those bytes as if the file existed.
+
+
+def _ctx_with_uploads(project_root: Path, framework_root: Path) -> ToolContext:
+    ctx = _ctx(project_root, framework_root)
+    store = {
+        "db9a8f11cb014974bec3e99b72cd1b9f.ps1": b"Write-Host 'hello'\r\n",
+        "notes.txt": b"hello world",
+        "blob.bin": b"\x89PNG\r\n\x1a\n" + bytes(range(128, 256)),
+    }
+    ctx.upload_file_lookup = lambda fname: store.get(fname)
+    ctx.upload_file_names = lambda: list(store)
+    return ctx
+
+
+async def test_read_file_serves_in_memory_upload(tmp_path):
+    proj = tmp_path / "proj"
+    fw = tmp_path / "fw"
+    _mkdir(proj, fw)
+    tool = FilesystemTool()
+
+    result = await tool.execute(
+        {"operation": "read_file", "path": ".tmp/media/c1/db9a8f11cb014974bec3e99b72cd1b9f.ps1"},
+        _ctx_with_uploads(proj, fw),
+    )
+    assert result["content"] == "Write-Host 'hello'\r\n"
+    assert result["size_bytes"] == len(b"Write-Host 'hello'\r\n")
+    assert not (proj / ".tmp" / "media" / "c1").exists()  # nothing hit the disk
+
+
+async def test_read_file_binary_upload_reports_binary_error(tmp_path):
+    proj = tmp_path / "proj"
+    fw = tmp_path / "fw"
+    _mkdir(proj, fw)
+    tool = FilesystemTool()
+
+    result = await tool.execute(
+        {"operation": "read_file", "path": ".tmp/media/c1/blob.bin"},
+        _ctx_with_uploads(proj, fw),
+    )
+    assert "not valid UTF-8" in result.get("error", "")
+
+
+async def test_read_file_missing_upload_hint_lists_store_names(tmp_path):
+    proj = tmp_path / "proj"
+    fw = tmp_path / "fw"
+    _mkdir(proj, fw)
+    tool = FilesystemTool()
+
+    result = await tool.execute(
+        {"operation": "read_file", "path": ".tmp/media/c1/nope.ps1"},
+        _ctx_with_uploads(proj, fw),
+    )
+    assert "File not found" in result["error"]
+    assert "db9a8f11cb014974bec3e99b72cd1b9f.ps1" in result["available_in_parent"]
+    assert "notes.txt" in result["available_in_parent"]
+
+
+async def test_list_dir_merges_store_uploads(tmp_path):
+    proj = tmp_path / "proj"
+    fw = tmp_path / "fw"
+    _mkdir(proj, fw)
+    (proj / ".tmp" / "media" / "c1").mkdir(parents=True)
+    (proj / ".tmp" / "media" / "c1" / "legacy.txt").write_text("x", encoding="utf-8")
+    tool = FilesystemTool()
+
+    result = await tool.execute(
+        {"operation": "list_dir", "path": ".tmp/media/c1"},
+        _ctx_with_uploads(proj, fw),
+    )
+    names = [e["name"] for e in result["entries"]]
+    assert "db9a8f11cb014974bec3e99b72cd1b9f.ps1" in names
+    assert "notes.txt" in names
+    assert "legacy.txt" in names
+    sizes = {e["name"]: e["size_bytes"] for e in result["entries"]}
+    assert sizes["notes.txt"] == len(b"hello world")

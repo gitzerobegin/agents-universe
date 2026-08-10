@@ -132,6 +132,36 @@ async def test_prepare_binary_no_inline(tmp_path):
     assert "image_data" not in prepared
 
 
+async def test_prepare_upload_any_utf8_suffix_gets_inline(tmp_path):
+    """In-memory uploads of any UTF-8 file (e.g. .ps1, .bat) get inline text,
+    not just _TEXTISH_SUFFIXES — the agent must not need a tool read."""
+    script = tmp_path / "deploy.ps1"
+    script.write_bytes(b"Write-Host 'hello'\r\n")
+    prepared = await _prepare_attachment(
+        {"id": "a6", "url": "u", "name": "deploy.ps1", "media_type": "text/plain", "size": 20},
+        script,
+        "conv-1",
+        data=b"Write-Host 'hello'\r\n",
+    )
+    assert prepared["inline_text"] == "Write-Host 'hello'\r\n"
+    assert prepared["rel_path"] == ".tmp/media/conv-1/deploy.ps1"
+
+
+async def test_prepare_upload_binary_falls_back_to_path_ref(tmp_path):
+    """Binary uploads (not UTF-8) degrade to a path reference — no inline text."""
+    blob = tmp_path / "data.xlsx"
+    blob.write_bytes(b"PK\x03\x04" + bytes(range(128, 256)))
+    prepared = await _prepare_attachment(
+        {"id": "a7", "url": "u", "name": "data.xlsx", "media_type": "application/octet-stream", "size": 130},
+        blob,
+        "conv-1",
+        data=b"PK\x03\x04" + bytes(range(128, 256)),
+    )
+    assert "inline_text" not in prepared
+    assert "image_data" not in prepared
+    assert prepared["rel_path"] == ".tmp/media/conv-1/data.xlsx"
+
+
 async def test_prepare_image_base64(tmp_path):
     img = tmp_path / "shot.png"
     img.write_bytes(_png_bytes())
