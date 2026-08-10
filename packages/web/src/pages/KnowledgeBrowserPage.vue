@@ -2,7 +2,7 @@
   <div class="knowledge-browser-page">
     <div class="knowledge-browser-sidebar">
       <div class="knowledge-browser-header">
-        <h2 class="page-title">知识库</h2>
+        <h2 class="page-title">知识条目</h2>
       </div>
       <div class="knowledge-tree">
         <div

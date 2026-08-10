@@ -67,7 +67,7 @@ def get_categories() -> list[dict]:
                 continue
             templates = [str(t).strip() for t in entry.get("templates", [])]
             available = _available_template_slugs()
-            for t in templates:  # 容错:不存在的模板仅告警
+            for t in templates:  # 容错:不存在的知识条目仅告警
                 if t not in available:
                     _log.warning("category %s references unknown template %r", slug, t)
             out.append({
@@ -88,7 +88,7 @@ def get_categories() -> list[dict]:
         return [{
             "slug": DEFAULT_CATEGORY,
             "label": "软件项目",
-            "description": "全部模板",
+            "description": "全部知识条目",
             "templates": [],
         }]
 

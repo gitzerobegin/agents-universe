@@ -60,6 +60,8 @@ Agents Universe 是一个开源的企业级 AI Agent 平台。它不是又一个
 - **像人一样工作** — 多 LLM 提供商（Anthropic / OpenAI / Azure OpenAI / Gemini），用户自配模型，AES-256-GCM 加密令牌，个人身份执行
 - **像人一样汇报** — WebSocket 实时推送思考、工具调用与结果，执行全程可见可审计
 - **像人一样传承** — 四类技能（guidance / template / executable / composite）+ Markdown 工作流，经验即资产
+- **开箱即用的角色** — 内置 Product Owner / Tech Lead / QA / 数据分析专家等智能体，选定即用；数据分析专家对齐项目指标口径取数（业务库 + 本地文件），覆盖异动归因、例行报告与图表看板
+- **分类知识条目** — 创建项目时选择分类（软件项目 / 数据分析 / 文档知识条目 / 其他），自动初始化对应的知识条目子集，新项目第一天就带着领域骨架
 - **企业就绪** — 项目隔离、最小权限、可追责，SQL Server + Redis，Docker 一键部署
 
 ## 零代码共建：用对话为项目做贡献
@@ -191,12 +193,13 @@ agents-universe/
 │           ├── composables/      # WebSocket、路由等组合式函数
 │           └── router/           # Vue Router 路由定义
 │
-├── agents/               # Agent 定义 (*.agent.md)
+├── agents/               # Agent 定义 (*.agent.md) + 技能 (skills/**/*.md)
 ├── workflows/            # 工作流定义 (*.workflow.md)
 ├── knowledge/            # 全局知识库
 │   ├── system/           # 系统级知识
 │   ├── technical/        # 技术知识
-│   └── _template/        # 新项目知识模板
+│   ├── categories.yaml   # 项目分类注册表（各分类的知识条目子集）
+│   └── _template/        # 新项目知识条目源文件
 ├── docker-compose.yml    # 完整容器编排
 └── Dockerfile            # Multi-stage 构建
 ```
@@ -245,14 +248,17 @@ agents-universe/
 
 ```
 {PROJECTS_ROOT}/{slug}/
-├── knowledge/      ← 从 knowledge/_template/ 初始化
+├── agents/         ← 项目级 Agent 定义（{slug}--{name}.agent.md，懒同步，可覆盖全局）
+├── skills/         ← 项目级技能（同名覆盖全局技能）
+├── workflows/      ← 项目级工作流
+├── knowledge/      ← 按项目分类初始化知识条目子集
 ├── tests/          ← QA Agent 生成测试脚本
 └── .tmp/
     ├── media/{conversation_id}/   ← 截图和生成的图片
     └── work/                      ← 临时工作文件
 ```
 
-`PROJECTS_ROOT` 是必需的环境变量，指向仓库外部的目录。
+创建项目时按分类（软件项目 / 数据分析 / 文档知识条目 / 其他）从 `knowledge/_template/` 初始化对应的知识条目子集——例如「数据分析」项目自动带上数据源清单、指标口径字典、分析场景、SQL 模式等 11 个知识条目；「其他」分类则进入项目定制专家访谈，由对话逐步填充知识。`PROJECTS_ROOT` 是必需的环境变量，指向仓库外部的目录。
 
 ## 安全设计
 
@@ -288,7 +294,7 @@ cd packages/web && npm test
 
 - **技能** — `agents/skills/**/*.md`，四类技能：指引、模板、可执行、复合
 - **工作流** — `workflows/*.workflow.md`，把完整工作方法沉淀为可复用的步骤
-- **知识** — `knowledge/`，系统文档、技术文档、项目模板
+- **知识** — `knowledge/`，系统文档、技术文档、项目知识条目
 - **Agent 定义** — `agents/*.agent.md`，定义新角色的行为与边界
 
 每个人写下一个技能，就是为所有人解除一份门槛。

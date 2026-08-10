@@ -13,7 +13,7 @@
       >
         <span class="category-card-name">{{ cat.label }}</span>
         <span class="category-card-desc">{{ cat.description }}</span>
-        <span class="category-card-count">{{ cat.template_count }} 个模板</span>
+        <span class="category-card-count">{{ cat.template_count }} 个知识条目</span>
       </button>
     </div>
     <select
@@ -23,7 +23,7 @@
       @change="emit('update:modelValue', ($event.target as HTMLSelectElement).value)"
     >
       <option v-for="cat in categories" :key="cat.slug" :value="cat.slug">
-        {{ cat.label }}（{{ cat.template_count }} 个模板）
+        {{ cat.label }}（{{ cat.template_count }} 个知识条目）
       </option>
     </select>
   </div>

@@ -14,7 +14,7 @@
           </button>
         </div>
 
-        <p class="modal-hint">创建一个新的工作项目以组织对话与知识库</p>
+        <p class="modal-hint">创建一个新的工作项目以组织对话与知识条目</p>
 
         <div class="modal-body">
           <label class="input-label" for="project-name">项目名称</label>

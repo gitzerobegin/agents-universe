@@ -37,6 +37,7 @@
           >
             <Folder :size="14" class="picker-item-icon" />
             <span class="picker-item-name">{{ project.display_name }}</span>
+            <span v-if="project.category_label" class="picker-category-tag">{{ project.category_label }}</span>
             <button
               class="picker-star"
               :class="{ favorited: favoritesStore.isProjectFavorited(project.project_id) }"

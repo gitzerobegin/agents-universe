@@ -20,6 +20,7 @@
       >
         <Folder :size="14" class="project-icon" />
         <span class="project-name">{{ project.display_name }}</span>
+        <span v-if="project.category_label" class="project-category-tag">{{ project.category_label }}</span>
       </div>
     </div>
 

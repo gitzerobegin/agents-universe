@@ -25,7 +25,7 @@
             <BookOpen :size="20" />
           </span>
           <div class="feature-card-body">
-            <h3 class="feature-card-title">知识库</h3>
+            <h3 class="feature-card-title">知识条目</h3>
             <p class="feature-card-desc">为每个项目维护独立的知识文档，精准注入上下文</p>
           </div>
         </div>

@@ -46,7 +46,7 @@ token_budget: 100000
 | 接入新系统 / 新增集成 / OpenAPI 导入 | `agents/skills/integration/custom-api-onboarding.md` |
 | 调用已有集成（所有 api_request 场景） | `agents/skills/integration/custom-api-consumer.md` |
 | 通过 Kong 网关调用 | `agents/skills/integration/kong-reader.md` |
-| 把验证结论写回知识库 | `agents/skills/knowledge/knowledge-manager.md` |
+| 把验证结论写回知识条目 | `agents/skills/knowledge/knowledge-manager.md` |
 | 收集配置与密钥 | `agents/skills/interaction/user-confirm.md` |
 
 ## 标准流程

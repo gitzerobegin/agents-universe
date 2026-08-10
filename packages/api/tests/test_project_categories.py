@@ -40,8 +40,8 @@ async def test_create_software_default_all_templates(client):
 
     files = set(_knowledge_files(body["slug"]))
     assert len(files) == EXPECTED_COUNTS["software"]
-    # software 在 categories.yaml 中显式列出 15 个模板,按注册表断言;
-    # 其他分类的专用模板(如 data-analysis 的数据模板)不应混入
+    # software 在 categories.yaml 中显式列出 15 个知识条目,按注册表断言;
+    # 其他分类的专用知识条目(如 data-analysis 的数据条目)不应混入
     expected = {f"{s}.md" for s in (get_template_slugs("software") or set())}
     assert files == expected
 
@@ -59,7 +59,7 @@ async def test_create_docs_subset(client):
     assert "system/history.md" in files
     assert "environment/environment.md" in files
     assert "technical/system-architecture.md" in files
-    # 软件向模板不应出现
+    # 软件向知识条目不应出现
     assert "technical/api-map.md" not in files
     assert "technical/technical-stack.md" not in files
     assert "integrations/custom-api.md" not in files
@@ -96,7 +96,7 @@ async def test_create_data_analysis_subset(client):
     assert "technical/data-pipelines.md" in files
     assert "skills/sql-patterns.md" in files
     assert "skills/analysis-patterns.md" in files
-    # 软件向模板不应出现
+    # 软件向知识条目不应出现
     assert "technical/api-map.md" not in files
     assert "technical/page-map.md" not in files
     assert "technical/technical-stack.md" not in files
@@ -118,7 +118,7 @@ async def test_categories_endpoint(client):
     assert resp.status_code == 200
     cats = resp.json()
     assert [c["slug"] for c in cats] == ["software", "data-analysis", "docs", "other"]
-    assert [c["label"] for c in cats] == ["软件项目", "数据分析", "文档知识库", "其他"]
+    assert [c["label"] for c in cats] == ["软件项目", "数据分析", "文档知识条目", "其他"]
     assert [c["template_count"] for c in cats] == [15, 11, 5, 2]
     assert all(c["description"] for c in cats)
 
@@ -131,4 +131,29 @@ async def test_category_persisted_and_serialized(client):
     assert got.status_code == 200
     body = got.json()
     assert body["category"] == "docs"
-    assert body["category_label"] == "文档知识库"
+    assert body["category_label"] == "文档知识条目"
+
+
+async def test_list_projects_includes_category_and_label(client):
+    await _create(client, "list-cat", "data-analysis")
+
+    listing = await client.get("/api/projects")
+    assert listing.status_code == 200
+    item = next(p for p in listing.json() if p["display_name"] == "list-cat")
+    assert item["category"] == "data-analysis"
+    assert item["category_label"] == "数据分析"
+
+
+async def test_list_projects_defaults_missing_category_to_software(client):
+    # 直接写库绕过创建接口:category 列有 server_default,序列化必须回退到默认分类
+    from api.database import AsyncSessionLocal
+    from api.models.project import Project
+
+    async with AsyncSessionLocal() as db:
+        db.add(Project(display_name="no-cat-row", slug="no-cat-row"))
+        await db.commit()
+
+    listing = await client.get("/api/projects")
+    item = next(p for p in listing.json() if p["display_name"] == "no-cat-row")
+    assert item["category"] == "software"
+    assert item["category_label"] == "软件项目"

@@ -56,7 +56,7 @@
     <div class="knowledge-panel-section">
       <div class="section-label">
         <Library :size="12" class="section-label-icon" />
-        知识库
+        知识条目
       </div>
       <div class="knowledge-item-list">
         <div

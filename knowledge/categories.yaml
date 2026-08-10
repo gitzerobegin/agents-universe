@@ -1,6 +1,6 @@
 # 项目分类注册表 —— 前后端共用(api 加载;web 通过 GET /api/projects/categories 读取)。
-# templates 列表项为 knowledge/_template/ 下模板文件的 frontmatter slug。
-# software 未列出模板时为"全量拷贝 _template/"语义,此处写全便于核对。
+# templates 列表项为 knowledge/_template/ 下知识条目的 frontmatter slug。
+# software 未列出知识条目时为"全量拷贝 _template/"语义,此处写全便于核对。
 categories:
   - slug: software
     label: 软件项目
@@ -37,7 +37,7 @@ categories:
       - skills/sql-patterns
       - skills/analysis-patterns
   - slug: docs
-    label: 文档知识库
+    label: 文档知识条目
     description: 以文档沉淀、规范、知识整理为主的非工程类项目
     templates:
       - domain/context

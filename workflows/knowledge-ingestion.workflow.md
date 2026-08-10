@@ -4,7 +4,7 @@ description: "Ingest content from a URL into the current project's knowledge bas
 triggers:
   - "ingest this URL"
   - "add this page to knowledge"
-  - "把这个页面加入知识库"
+  - "把这个页面加入知识条目"
 tools:
   - web_fetch
   - knowledge_rw

@@ -16,7 +16,7 @@
           <p class="delete-warning-title">此操作不可撤销，将永久删除以下所有数据：</p>
           <ul class="delete-warning-list">
             <li>全部会话、消息和 Agent 任务</li>
-            <li>项目知识库及所有历史版本</li>
+            <li>项目知识条目及所有历史版本</li>
             <li>项目记忆和情节记忆</li>
             <li>自动化脚本及运行记录</li>
             <li>项目密钥</li>
