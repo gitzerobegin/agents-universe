@@ -48,6 +48,8 @@
       :is-streaming="convStore.isStreaming || convStore.isThinking"
       :agent-slug="agentSlug"
       :ws-status="wsStatus"
+      :project-id="projectId"
+      :conversation-id="props.conversationId"
       @submit="handleSubmit"
       @abort="handleAbort"
     />
@@ -58,8 +60,10 @@
 import { ref, computed, watch, nextTick } from 'vue'
 import { useConversationStore } from '@/stores/conversation'
 import { useAgentStore } from '@/stores/agent'
+import { useProjectStore } from '@/stores/project'
 import { useWebSocket } from '@/composables/useWebSocket'
 import { renderMarkdown } from '@/utils/markdown'
+import type { AttachmentRecord, ImageRecord } from '@/types'
 import MessageBubble from './MessageBubble.vue'
 import StreamingStatus from './StreamingStatus.vue'
 import ToolCallCard from './ToolCallCard.vue'
@@ -74,7 +78,10 @@ const props = defineProps<{
 
 const convStore = useConversationStore()
 const agentStore = useAgentStore()
+const projectStore = useProjectStore()
 const scrollEl = ref<HTMLElement | null>(null)
+
+const projectId = computed(() => projectStore.currentProject?.project_id ?? '')
 
 const untaskedToolCalls = computed(() =>
   convStore.activeToolCalls.filter((tc) => !tc.taskId),
@@ -100,13 +107,21 @@ watch(
   }),
 )
 
-function handleSubmit(payload: { content: string; config_id?: string }) {
+function handleSubmit(payload: { content: string; config_id?: string; attachments?: AttachmentRecord[] }) {
   if (!props.conversationId) return
+
+  const attachments = payload.attachments ?? []
+  const imageRecords: ImageRecord[] = attachments
+    .filter(a => a.media_type.startsWith('image/'))
+    .map(a => ({ id: a.id, url: a.url, alt: a.name }))
+  const fileAttachments = attachments.filter(a => !a.media_type.startsWith('image/'))
 
   convStore.addMessage({
     id: `user-${Date.now()}`,
     role: 'user',
     content: payload.content,
+    images: imageRecords.length ? imageRecords : undefined,
+    attachments: fileAttachments.length ? fileAttachments : undefined,
     timestamp: Date.now(),
   })
   convStore.startThinking()
@@ -116,6 +131,7 @@ function handleSubmit(payload: { content: string; config_id?: string }) {
     content: payload.content,
     agent_id: agentStore.currentAgent?.slug,
     config_id: payload.config_id ?? agentStore.selectedConfigId,
+    ...(attachments.length ? { attachments } : {}),
   })
   if (!sent) {
     convStore.stopThinking()

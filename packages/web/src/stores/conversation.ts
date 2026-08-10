@@ -206,6 +206,7 @@ export const useConversationStore = defineStore('conversation', () => {
           ...img,
           id: img.id || img.url,
         })) : undefined,
+        attachments: m.attachments?.length ? m.attachments : undefined,
         timestamp: new Date(m.created_at).getTime(),
       }))
 

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import uuid as _uuid_mod
 from datetime import date, datetime
+from pathlib import Path
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -31,7 +33,8 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
     by the browser on same-origin requests).
 
     Message types FROM client:
-      {"type": "message", "content": "...", "agent_id": "..."}
+      {"type": "message", "content": "...", "agent_id": "...",
+       "attachments": [{"url", "name", "media_type", "size"}, ...]}
       {"type": "abort"}
       {"type": "ping"}
       {"type": "user_selection_response", "prompt_id": "...", "value": "..."}
@@ -212,6 +215,87 @@ def _on_task_done(task: asyncio.Task, ws: WebSocket) -> None:
         logging.getLogger("agents_universe.ws").error(
             "Agent task failed (unhandled): %s", exc, exc_info=exc
         )
+
+
+# --- Attachment handling ----------------------------------------------------
+#
+# User attachments are uploaded via POST /api/media (stored in the
+# conversation's .tmp/media dir), then referenced from the WS message frame.
+# The helpers below validate client-supplied refs and re-derive file content
+# (inline text / image base64) from disk — content is never persisted in the
+# message row, only references.
+
+_MEDIA_URL_MARKER = "/api/media/"
+_MAX_INLINE_TEXT_CHARS = 20_000       # inline text cap per attachment
+_MAX_VISION_IMAGE_BYTES = 3 * 1024 * 1024   # larger images stay out of context
+_REHYDRATE_IMAGE_TURNS = 4            # only the last N attachment turns get vision
+_TEXTISH_SUFFIXES = {
+    ".txt", ".md", ".csv", ".json", ".log", ".py", ".js", ".ts", ".tsx",
+    ".vue", ".html", ".css", ".yaml", ".yml", ".toml", ".xml", ".sh",
+    ".sql", ".rs", ".go", ".java", ".c", ".h", ".cpp", ".ini", ".cfg",
+}
+
+
+def _validate_attachment_url(att: dict, project_id: str, conversation_id: str, media_dir: Path) -> Path | None:
+    """Return the resolved attachment path, or None.
+
+    Security gate for client-supplied refs: the media URL's project and
+    conversation must match the current conversation, and the filename must
+    resolve inside the conversation's media dir.
+    """
+    from api.routers.media import _FILENAME_RE
+    url = str(att.get("url") or "")
+    marker = url.find(_MEDIA_URL_MARKER)
+    if marker < 0:
+        return None
+    segs = url[marker + len(_MEDIA_URL_MARKER):].split("/")
+    if len(segs) != 3:
+        return None
+    pid, cid, fname = segs
+    if pid != project_id or cid != conversation_id:
+        return None
+    if ".." in fname or not _FILENAME_RE.match(fname):
+        return None
+    base = media_dir.resolve()
+    path = (base / fname).resolve()
+    if not path.is_relative_to(base) or not path.is_file():
+        return None
+    return path
+
+
+def _attachment_ref_text(att: dict, conversation_id: str) -> str:
+    """Text representation of an attachment (name + relative path) for the LLM."""
+    name = att.get("name", "unknown")
+    media_type = att.get("media_type", "")
+    size = att.get("size", 0)
+    fname = Path(str(att.get("url", ""))).name or name
+    return f"Attachment: {name} ({media_type}, {size} bytes) — file path: .tmp/media/{conversation_id}/{fname}"
+
+
+async def _prepare_attachment(att: dict, media_path: Path, conversation_id: str) -> dict:
+    """Read inline text / image base64 from disk for an attachment.
+
+    Content is re-derived per turn — nothing here is persisted. Text-ish files
+    get up to _MAX_INLINE_TEXT_CHARS chars inline; images up to
+    _MAX_VISION_IMAGE_BYTES get base64 data; everything else degrades to a
+    path reference (agent tools can still read the file).
+    """
+    from api.routers.media import _IMAGE_SUFFIXES, _MIME_BY_SUFFIX
+    prepared = {**att, "rel_path": f".tmp/media/{conversation_id}/{media_path.name}"}
+    suffix = media_path.suffix.lower()
+    if suffix in _TEXTISH_SUFFIXES:
+        try:
+            text = await asyncio.to_thread(media_path.read_text, "utf-8")
+            if len(text) > _MAX_INLINE_TEXT_CHARS:
+                text = text[:_MAX_INLINE_TEXT_CHARS] + "\n[... truncated ...]"
+            prepared["inline_text"] = text
+        except (UnicodeDecodeError, OSError):
+            pass  # falls back to a path reference
+    elif suffix in _IMAGE_SUFFIXES and media_path.stat().st_size <= _MAX_VISION_IMAGE_BYTES:
+        raw = await asyncio.to_thread(media_path.read_bytes)
+        prepared["image_data"] = base64.b64encode(raw).decode("ascii")
+        prepared["image_media_type"] = _MIME_BY_SUFFIX.get(suffix, "image/png")
+    return prepared
 
 
 async def _handle_message(
@@ -515,8 +599,8 @@ async def _handle_message(
                 knowledge_dir=Path(fs_path) / "knowledge",
             )
 
-            # Load conversation history from DB
-            history = await _load_history(db, conversation_id)
+            # Load conversation history from DB (media_dir enables attachment rehydration)
+            history = await _load_history(db, conversation_id, Path(fs_path) / ".tmp" / "media" / conversation_id)
 
             # Load personal memories for this user (scoped to current project)
             personal_memory_ctx = await _load_personal_memories(db, user_id, project_id)
@@ -545,6 +629,32 @@ async def _handle_message(
 
             content = msg.get("content", "")
 
+            # Validate + prepare user attachments (uploaded earlier via POST /api/media).
+            # image_records / user_attachments are clean records persisted with the
+            # message; attachment_records carry derived content (inline_text /
+            # image_data / rel_path) for agent.run.
+            media_dir = Path(fs_path) / ".tmp" / "media" / conversation_id
+            attachment_records: list[dict] = []
+            user_attachments: list[dict] = []
+            image_records: list[dict] = []
+            for att in msg.get("attachments") or []:
+                path = _validate_attachment_url(att, project_id, conversation_id, media_dir)
+                if path is None:
+                    await ws.send_json({"type": "error", "message": f"Invalid attachment: {att.get('url', '')}"})
+                    return
+                prepared = await _prepare_attachment(att, path, conversation_id)
+                record = {k: prepared[k] for k in ("id", "url", "name", "media_type", "size")}
+                if prepared.get("image_data"):
+                    attachment_records.append(prepared)
+                    image_records.append({**record, "alt": record["name"]})
+                else:
+                    attachment_records.append(prepared)
+                    if str(record["media_type"]).startswith("image/"):
+                        # Image file but too large for vision context — still shown in UI
+                        image_records.append({**record, "alt": record["name"]})
+                    else:
+                        user_attachments.append(record)
+
             # Persist user message immediately so it survives agent crashes
             from sqlalchemy import func
             # Lock conversation row to serialize concurrent sequence number assignment
@@ -562,6 +672,10 @@ async def _handle_message(
                 conversation_id=conversation_id,
                 role="user",
                 content=content,
+                knowledge_refs=(
+                    json.dumps({"images": image_records, "attachments": user_attachments})
+                    if image_records or user_attachments else None
+                ),
                 sequence_num=next_seq,
             )
             db.add(user_msg_record)
@@ -622,6 +736,7 @@ async def _handle_message(
                         history=history,
                         session=session,
                         provider_override=provider_override,
+                        attachments=attachment_records,
                     )
                 finally:
                     await session.close()
@@ -926,14 +1041,16 @@ async def _handle_message(
         correlation_ctx_var.reset(ctx_token)
 
 
-async def _load_history(db, conversation_id: str, max_messages: int = 200) -> list:
+async def _load_history(db, conversation_id: str, media_dir: Path, max_messages: int = 200) -> list:
     """Load conversation messages from DB as provider Message objects.
 
     Loads the most recent max_messages to avoid unbounded memory usage on
     long conversations. The agent's history compressor handles summarization.
     Reconstructs tool_calls and tool_call_id for correct LLM round-trips.
+    Rehydrates user attachment references into multimodal content parts.
     """
     import json as _json
+    from pathlib import Path
     from sqlalchemy import select
     from agent_core.providers.base import Message
     from api.models.conversation import Message as DbMessage
@@ -969,6 +1086,7 @@ async def _load_history(db, conversation_id: str, max_messages: int = 200) -> li
             content=f"[{dropped_count} earlier messages were removed from context due to size limits. The conversation below is a partial history.]",
         ))
         history.append(Message(role="assistant", content="Understood, I'll continue from the available context."))
+    rehydrated_image_turns = 0
     for m in db_messages:
         tool_calls = None
         tool_outputs: list[tuple[str, str, str]] = []  # (call_id, tool_name, output_json)
@@ -1009,9 +1127,51 @@ async def _load_history(db, conversation_id: str, max_messages: int = 200) -> li
             except (ValueError, TypeError):
                 pass
 
+        # Rehydrate user attachment references into multimodal content parts.
+        # Images become vision blocks only for the most recent
+        # _REHYDRATE_IMAGE_TURNS attachment turns (protects the context
+        # budget); older attachments and missing files degrade to text refs.
+        content: str | list = m.content or ""
+        refs = None
+        if m.knowledge_refs:
+            try:
+                refs = _json.loads(m.knowledge_refs)
+            except (ValueError, TypeError):
+                refs = None
+        if m.role == "user" and isinstance(refs, dict) and (refs.get("attachments") or refs.get("images")):
+            atts = refs.get("attachments") or []
+            imgs = refs.get("images") or []
+            parts: list[dict] = []
+            if m.content:
+                parts.append({"type": "text", "text": m.content})
+            for a in atts:
+                if not isinstance(a, dict) or not a.get("url"):
+                    continue
+                fp = media_dir / Path(str(a["url"])).name
+                if fp.is_file():
+                    prepared = await _prepare_attachment(a, fp, conversation_id)
+                    if prepared.get("inline_text"):
+                        parts.append({"type": "text", "text": f"### Attachment: {prepared['name']}\n{prepared['inline_text']}"})
+                        continue
+                parts.append({"type": "text", "text": _attachment_ref_text(a, conversation_id)})
+            hydrate_imgs = rehydrated_image_turns < _REHYDRATE_IMAGE_TURNS
+            for img in imgs:
+                if not isinstance(img, dict) or not img.get("url"):
+                    continue
+                fp = media_dir / Path(str(img["url"])).name
+                if hydrate_imgs and fp.is_file():
+                    prepared = await _prepare_attachment(img, fp, conversation_id)
+                    if prepared.get("image_data"):
+                        parts.append({"type": "image", "media_type": prepared["image_media_type"], "data": prepared["image_data"]})
+                        continue
+                parts.append({"type": "text", "text": f"Attachment image: {img.get('alt', img.get('url', ''))} — file path: .tmp/media/{conversation_id}/{fp.name}"})
+            if imgs:
+                rehydrated_image_turns += 1
+            content = parts
+
         history.append(Message(
             role=m.role,
-            content=m.content or "",
+            content=content,
             tool_calls=tool_calls,
             tool_call_id=tool_call_id,
             name=name,

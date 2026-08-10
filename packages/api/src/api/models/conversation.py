@@ -37,7 +37,7 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(UnicodeText, nullable=False)
     tool_calls: Mapped[str | None] = mapped_column(UnicodeText)      # JSON
-    knowledge_refs: Mapped[str | None] = mapped_column(Unicode(2000))  # JSON
+    knowledge_refs: Mapped[str | None] = mapped_column(UnicodeText)  # JSON
     token_count: Mapped[int | None] = mapped_column(Integer)
     sequence_num: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)

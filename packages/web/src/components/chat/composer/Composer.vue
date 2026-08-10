@@ -11,6 +11,25 @@
       >{{ opt.label }}</button>
     </div>
 
+    <!-- Attachments (pending uploads) -->
+    <div v-if="attachments.length" class="composer-attachments">
+      <div
+        v-for="att in attachments"
+        :key="att.key"
+        class="composer-attachment"
+        :class="'status-' + att.status"
+      >
+        <span v-if="att.status === 'uploading'" class="attachment-spinner" />
+        <img v-else-if="att.objectUrl" :src="att.objectUrl" class="attachment-thumb" :alt="att.file.name" />
+        <FileText v-else :size="14" class="attachment-file-icon" />
+        <span class="attachment-name" :title="att.file.name">{{ att.file.name }}</span>
+        <span v-if="att.error" class="attachment-error" :title="att.error">上传失败</span>
+        <button class="attachment-remove" type="button" title="移除" @click="removeAttachment(att.key)">
+          <X :size="12" />
+        </button>
+      </div>
+    </div>
+
     <!-- Editor -->
     <div class="composer-editor" ref="editorWrap" />
 
@@ -20,9 +39,17 @@
 
     <!-- Actions -->
     <div class="composer-toolbar">
-      <button class="composer-attach" type="button" title="附件功能暂未实现" disabled>
+      <button class="composer-attach" type="button" title="上传附件" @click="fileInput?.click()">
         <Paperclip :size="16" />
       </button>
+      <input
+        ref="fileInput"
+        type="file"
+        multiple
+        class="composer-file-input"
+        accept="image/*,text/*,.md,.csv,.json,.log,.xlsx,.xls,.pdf,.zip,.docx,.doc"
+        @change="onFileInput"
+      />
       <button
         v-if="isStreaming"
         class="submit-btn abort"
@@ -34,9 +61,9 @@
       <button
         v-else
         class="submit-btn"
-        :disabled="isEmpty"
+        :disabled="isEmpty || hasPending"
         @click="submit"
-        title="发送 (Enter)"
+        :title="hasPending ? '附件上传中…' : '发送 (Enter)'"
       >
         <Send :size="14" />
       </button>
@@ -46,24 +73,46 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { Send, Square, Paperclip } from 'lucide-vue-next'
+import { Send, Square, Paperclip, FileText, X } from 'lucide-vue-next'
 import { EditorView, keymap } from '@codemirror/view'
 import { EditorState } from '@codemirror/state'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { markdown } from '@codemirror/lang-markdown'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { useAgentStore } from '@/stores/agent'
+import { mediaApi } from '@/api/media'
+import { ApiError } from '@/api/client'
+import type { AttachmentRecord } from '@/types'
 import MentionPopup from './MentionPopup.vue'
 import SlashPopup from './SlashPopup.vue'
+
+const MAX_UPLOAD_MB = 10
+
+interface PendingAttachment {
+  key: string
+  file: File
+  status: 'uploading' | 'ready' | 'error'
+  record?: AttachmentRecord
+  error?: string
+  objectUrl?: string
+}
+
+// crypto.randomUUID is unavailable in non-secure contexts (e.g. LAN http)
+function genKey(): string {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID()
+  return `att-${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
 
 const props = defineProps<{
   isStreaming: boolean
   agentSlug?: string
   wsStatus?: string
+  projectId: string
+  conversationId: string
 }>()
 
 const emit = defineEmits<{
-  submit: [{ content: string; config_id?: string }]
+  submit: [{ content: string; config_id?: string; attachments?: AttachmentRecord[] }]
   abort: []
 }>()
 
@@ -82,6 +131,70 @@ const modelOptions = computed(() =>
     label: c.is_system ? `${c.model_id} Default` : c.model_id,
   }))
 )
+
+// --- Attachments -----------------------------------------------------------
+
+const attachments = ref<PendingAttachment[]>([])
+const fileInput = ref<HTMLInputElement | null>(null)
+const hasPending = computed(() => attachments.value.some(a => a.status !== 'ready'))
+
+function isImageFile(f: File) {
+  return f.type.startsWith('image/')
+}
+
+function addFiles(files: FileList | File[]) {
+  for (const file of Array.from(files)) {
+    if (file.size > MAX_UPLOAD_MB * 1024 * 1024) {
+      attachments.value.push({
+        key: genKey(),
+        file,
+        status: 'error',
+        error: `超过 ${MAX_UPLOAD_MB}MB 限制`,
+      })
+      continue
+    }
+    const entry: PendingAttachment = {
+      key: genKey(),
+      file,
+      status: 'uploading',
+      objectUrl: isImageFile(file) ? URL.createObjectURL(file) : undefined,
+    }
+    attachments.value.push(entry)
+    void upload(entry)
+  }
+}
+
+async function upload(entry: PendingAttachment) {
+  try {
+    entry.record = await mediaApi.upload(props.projectId, props.conversationId, entry.file)
+    entry.status = 'ready'
+  } catch (e) {
+    entry.status = 'error'
+    entry.error = e instanceof ApiError ? e.message : '上传失败'
+  }
+}
+
+function removeAttachment(key: string) {
+  const entry = attachments.value.find(a => a.key === key)
+  if (entry?.objectUrl) URL.revokeObjectURL(entry.objectUrl)
+  attachments.value = attachments.value.filter(a => a.key !== key)
+}
+
+function clearAttachments() {
+  attachments.value.forEach(a => a.objectUrl && URL.revokeObjectURL(a.objectUrl))
+  attachments.value = []
+}
+
+function onFileInput(e: Event) {
+  const input = e.target as HTMLInputElement
+  if (input.files?.length) addFiles(input.files)
+  input.value = ''  // allow re-picking the same file
+}
+
+// Clear pending attachments when switching conversations
+watch(() => props.conversationId, clearAttachments)
+
+// --- Editor ----------------------------------------------------------------
 
 watch(
   [() => agentStore.selectedConfigId, modelOptions],
@@ -131,6 +244,28 @@ onMounted(() => {
     else if (lastChar === '/' && text.trim() === '/') { showSlash.value = true; showMention.value = false }
   })
 
+  // Paste images / files from clipboard, and drag-and-drop files onto the editor
+  const attachmentHandlers = EditorView.domEventHandlers({
+    paste(event) {
+      const files = Array.from(event.clipboardData?.files ?? [])
+      if (files.length) {
+        event.preventDefault()
+        addFiles(files)
+        return true
+      }
+      return false
+    },
+    drop(event) {
+      const files = Array.from(event.dataTransfer?.files ?? [])
+      if (files.length) {
+        event.preventDefault()
+        addFiles(files)
+        return true
+      }
+      return false
+    },
+  })
+
   if (!editorWrap.value) return
   view = new EditorView({
     state: EditorState.create({
@@ -141,6 +276,7 @@ onMounted(() => {
         markdown(),
         oneDark,
         updateListener,
+        attachmentHandlers,
         EditorView.lineWrapping,
         EditorView.theme({
           '&': { background: 'transparent', fontSize: '14px' },
@@ -161,14 +297,22 @@ function selectConfig(configId: string) {
 }
 
 function submit() {
-  if (props.isStreaming || !view) return
+  if (props.isStreaming || !view || hasPending.value) return
   const content = view.state.doc.toString().trim()
-  if (!content) return
+  const ready = attachments.value
+    .filter(a => a.status === 'ready' && a.record)
+    .map(a => a.record!)
+  if (!content && !ready.length) return
 
   view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: '' } })
   isEmpty.value = true
+  clearAttachments()
 
-  emit('submit', { content, config_id: selectedConfigId.value ?? undefined })
+  emit('submit', {
+    content,
+    config_id: selectedConfigId.value ?? undefined,
+    attachments: ready.length ? ready : undefined,
+  })
 }
 
 function insertMention(slug: string) {

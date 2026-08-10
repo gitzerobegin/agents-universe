@@ -76,6 +76,16 @@ export interface ImageRecord {
   annotations?: Annotation[]
 }
 
+export interface AttachmentRecord {
+  id: string
+  url: string
+  name: string
+  media_type: string
+  size: number
+  width?: number
+  height?: number
+}
+
 export interface ToolCallRecord {
   callId: string
   tool: string
@@ -93,6 +103,7 @@ export interface Message {
   content: string
   toolCalls?: ToolCallRecord[]
   images?: ImageRecord[]
+  attachments?: AttachmentRecord[]
   knowledgeLoaded?: string[]
   modelTier?: string
   modelName?: string
@@ -153,6 +164,7 @@ export interface DbMessage {
     task_id?: string | null
   }>
   images?: ImageRecord[] | null
+  attachments?: AttachmentRecord[] | null
   created_at: string
 }
 

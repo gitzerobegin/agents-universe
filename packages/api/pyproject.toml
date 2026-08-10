@@ -33,6 +33,8 @@ dependencies = [
     # Utils
     "python-frontmatter>=1.1.0",
     "aiofiles>=24.1.0",
+    # Image metadata (dimensions for uploaded attachments)
+    "Pillow>=10.4.0",
 ]
 
 [project.optional-dependencies]

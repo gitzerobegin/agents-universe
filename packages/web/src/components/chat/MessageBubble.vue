@@ -55,6 +55,23 @@
       </div>
     </div>
 
+    <!-- Attachments (non-image files) -->
+    <div v-if="message.attachments?.length" class="message-attachments">
+      <a
+        v-for="att in message.attachments"
+        :key="att.id"
+        class="attachment-chip"
+        :href="withApi(att.url)"
+        target="_blank"
+        rel="noopener"
+        :title="att.name"
+      >
+        <FileText :size="14" />
+        <span class="attachment-name">{{ att.name }}</span>
+        <span class="attachment-size">{{ formatSize(att.size) }}</span>
+      </a>
+    </div>
+
     <!-- Knowledge loaded -->
     <div v-if="message.knowledgeLoaded?.length" class="knowledge-loaded-bar">
       <span class="knowledge-loaded-label">已加载知识：</span>
@@ -82,6 +99,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { FileText } from 'lucide-vue-next'
 import { renderMarkdown } from '@/utils/markdown'
 import { relativeTime } from '@/utils/time'
 import { withApi } from '@/utils/basePath'
@@ -91,6 +109,12 @@ import TaskPlanCard from './TaskPlanCard.vue'
 import MermaidBlock from './MermaidBlock.vue'
 
 const props = defineProps<{ message: Message }>()
+
+function formatSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
 
 const lightboxImg = ref<ImageRecord | null>(null)
 const lightboxEl = ref<HTMLElement | null>(null)

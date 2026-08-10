@@ -37,6 +37,39 @@ _log = logging.getLogger("agent_core.agent")
 _MAX_TOOL_ARGS_CHARS = 2_000_000
 
 
+def _attachment_ref(a: dict) -> str:
+    """Text representation of an attachment (name + relative path) for the LLM."""
+    return (
+        f"Attachment: {a.get('name', 'unknown')} ({a.get('media_type', '')}, "
+        f"{a.get('size', 0)} bytes) — file path: {a.get('rel_path', '')}"
+    )
+
+
+def build_user_content(user_message: str, attachments: list[dict] | None, supports_vision: bool) -> str | list:
+    """Build the user message content for the LLM.
+
+    Without attachments the raw string is returned unchanged. With attachments
+    content becomes a multimodal part list: text parts (original message,
+    inline-text attachments, path references) followed by image parts — the
+    convention all three provider adapters accept. Images are only sent as
+    vision blocks when the provider supports it; binary files and oversized
+    images degrade to path references so the agent can read them with tools.
+    """
+    if not attachments:
+        return user_message
+    parts: list[dict] = []
+    if user_message:
+        parts.append({"type": "text", "text": user_message})
+    for a in attachments:
+        if a.get("inline_text"):
+            parts.append({"type": "text", "text": f"### Attachment: {a['name']}\n{a['inline_text']}"})
+        elif a.get("image_data") and supports_vision:
+            parts.append({"type": "image", "media_type": a["image_media_type"], "data": a["image_data"]})
+        else:
+            parts.append({"type": "text", "text": _attachment_ref(a)})
+    return parts
+
+
 @dataclass
 class AgentConfig:
     slug: str
@@ -250,8 +283,14 @@ class Agent:
         history: list[Message],
         session: ConversationSession,
         provider_override: str | None = None,
+        attachments: list[dict] | None = None,
     ) -> None:
-        """Entry point for a single user turn. Emits events to session."""
+        """Entry point for a single user turn. Emits events to session.
+
+        attachments: prepared attachment records ({name, media_type, size,
+        rel_path, inline_text?, image_data?, image_media_type?}) — the API
+        handler validates them and derives file content from disk.
+        """
         from .compressor import compress_history, estimate_history_tokens
 
         # Advance turn counter and sync to tool context
@@ -314,9 +353,10 @@ class Agent:
             _log.warning("History compression failed, using full history: %s", e, exc_info=True)
             await session.emit("warning", message=f"History compression failed, using full history: {e}")
 
-        # 6. Build messages
+        # 6. Build messages (attachments make user content a multimodal part list)
+        provider = self._get_provider(config_id)
         messages = [Message(role="system", content=system)] + history + [
-            Message(role="user", content=user_message)
+            Message(role="user", content=build_user_content(user_message, attachments, provider.supports_vision))
         ]
 
         # 7. Build tool definitions
@@ -324,7 +364,6 @@ class Agent:
 
         # 8. Run the appropriate loop
         _log.info("agent.run: step8 _run_loop start, provider=%s", provider_key)
-        provider = self._get_provider(config_id)
         await self._run_loop(messages, tool_defs, provider, session, config_id)
         _log.info("agent.run: step8 _run_loop done")
 

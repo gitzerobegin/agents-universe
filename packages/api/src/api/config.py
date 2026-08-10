@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     # Project workspaces — required outside tests. Each project lives under this root.
     projects_root: str = ""
 
+    # Uploads
+    max_upload_size_mb: int = 10
+
 
     # Atlassian (base URL is system-level; tokens are per-user in DB)
     # Cloud:  https://your-org.atlassian.net  → basic auth, no sub-paths

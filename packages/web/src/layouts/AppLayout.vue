@@ -23,7 +23,7 @@
     <!-- Left Sidebar -->
     <aside class="sidebar-left" :class="{ collapsed: leftCollapsed }">
       <div class="sidebar-header">
-        <span class="sidebar-title"><Bot :size="16" class="sidebar-title-icon" /> Agents Universe</span>
+        <span v-if="!leftCollapsed" class="sidebar-title"><Bot :size="16" class="sidebar-title-icon" /> Agents Universe</span>
         <button class="sidebar-toggle" @click="toggleLeft" title="Toggle sidebar">
           <ChevronLeft v-if="!leftCollapsed" :size="16" />
           <ChevronRight v-else :size="16" />

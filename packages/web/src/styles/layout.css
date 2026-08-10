@@ -95,24 +95,32 @@
 }
 
 .app-layout:has(.sidebar-left.collapsed) {
-  grid-template-columns: 0px 1fr 284px;
+  grid-template-columns: 40px 1fr 284px;
 }
 
 .app-layout:has(.panel-right.collapsed) {
-  grid-template-columns: 224px 1fr 0px;
+  grid-template-columns: 224px 1fr 40px;
 }
 
 .app-layout:has(.sidebar-left.collapsed):has(.panel-right.collapsed) {
-  grid-template-columns: 0px 1fr 0px;
+  grid-template-columns: 40px 1fr 40px;
 }
 
 .sidebar-left.collapsed,
 .panel-right.collapsed {
-  opacity: 0;
   overflow: hidden;
-  pointer-events: none;
-  border: none;
-  transition: opacity 0.2s ease;
+}
+
+/* Collapsed header: center the toggle button, hide bottom border */
+.sidebar-left.collapsed .sidebar-header {
+  justify-content: center;
+  padding: 14px 8px 12px;
+  border-bottom: none;
+}
+
+.panel-right.collapsed .panel-right-header {
+  justify-content: center;
+  border-bottom: none;
 }
 
 /* Left sidebar */
@@ -2552,6 +2560,126 @@
 .composer-attach:hover {
   color: var(--text-primary);
   background: var(--bg-tertiary);
+}
+
+/* Composer attachment bar (pending uploads) */
+.composer-file-input {
+  display: none;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px 0;
+}
+
+.composer-attachment {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  font-size: 12px;
+  max-width: 260px;
+}
+
+.composer-attachment.status-error {
+  border-color: rgba(220, 53, 69, 0.5);
+}
+
+.composer-attachment .attachment-thumb {
+  width: 28px;
+  height: 28px;
+  object-fit: cover;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.composer-attachment .attachment-file-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.composer-attachment .attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-attachment .attachment-error {
+  color: #f87171;
+  flex-shrink: 0;
+}
+
+.composer-attachment .attachment-remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.composer-attachment .attachment-remove:hover {
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+}
+
+.attachment-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--border);
+  border-top-color: #60a5fa;
+  border-radius: 50%;
+  animation: attachment-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes attachment-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Message attachment chips (non-image files) */
+.message-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 12px;
+  max-width: 320px;
+  text-decoration: none;
+  transition: background 0.15s, color 0.15s;
+}
+
+.attachment-chip:hover {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+.attachment-chip .attachment-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chip .attachment-size {
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 /* Memory panel */

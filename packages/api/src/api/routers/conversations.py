@@ -183,12 +183,12 @@ async def list_messages(
         .order_by(DbMessage.sequence_num)
     )
     messages = result.scalars().all()
-    def _parse_images(m):
+    def _parse_refs(m):
         if not m.knowledge_refs:
             return None
         try:
             refs = json.loads(m.knowledge_refs)
-            return refs.get("images") if isinstance(refs, dict) else None
+            return refs if isinstance(refs, dict) else None
         except (ValueError, TypeError):
             return None
 
@@ -198,7 +198,8 @@ async def list_messages(
             "role": m.role,
             "content": m.content or "",
             "tool_calls": json.loads(m.tool_calls) if m.tool_calls else [],
-            "images": _parse_images(m),
+            "images": (refs := _parse_refs(m)) and refs.get("images") or None,
+            "attachments": refs and refs.get("attachments") or None,
             "sequence_num": m.sequence_num,
             "created_at": m.created_at.isoformat(),
         }
