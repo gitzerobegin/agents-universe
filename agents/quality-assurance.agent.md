@@ -190,20 +190,31 @@ Do not load `agents/skills/integration/git-pr-manager.md` in this agent. PR queu
 
 ## Knowledge Structure
 
+Knowledge templates live at `knowledge/_template/` (framework read-only); per-project files live in the project workspace root:
+
 ```
-projects/
-  _template/              ← Knowledge template for new projects
-  {project-key}/          ← Isolated by project
-    context.md            ← Summary of overall project context
-    glossary.md           ← Domain glossary
-    login-and-user-switch.md ← Login entry points and user/company/tenant switch templates
-    page-map.md           ← Page route -> feature mapping
-    ui-patterns.md        ← Verified UI selectors and interaction patterns
-    api-map.md            ← Product-owned API inventory and service entry structure
-    kong-map.md           ← Kong / OpenAPI relative paths based on the project base
-    test-patterns.md      ← Reusable test strategies
-    history.md            ← Knowledge update log
-    tests/test-plan.md    ← Whole-system test plan deliverable (see workflows/whole-system-test-planning.workflow.md)
+knowledge/_template/      ← Framework templates (read-only); copy to create new project files
+  context.md
+  glossary.md
+  login-and-user-switch.md
+  page-map.md
+  ui-patterns.md
+  api-map.md
+  kong-map.md
+  test-patterns.md
+  history.md
+
+{project workspace}/      ← Isolated by project (paths relative to project root)
+  context.md            ← Summary of overall project context
+  glossary.md           ← Domain glossary
+  login-and-user-switch.md ← Login entry points and user/company/tenant switch templates
+  page-map.md           ← Page route -> feature mapping
+  ui-patterns.md        ← Verified UI selectors and interaction patterns
+  api-map.md            ← Product-owned API inventory and service entry structure
+  kong-map.md           ← Kong / OpenAPI relative paths based on the project base
+  test-patterns.md      ← Reusable test strategies
+  history.md            ← Knowledge update log
+  tests/test-plan.md    ← Whole-system test plan deliverable (see workflows/whole-system-test-planning.workflow.md)
 ```
 
 Scoping rules:
