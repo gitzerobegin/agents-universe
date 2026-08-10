@@ -12,7 +12,7 @@ Full-stack enterprise AI agent framework running in Linux containers: autonomous
 - `packages/api/` — Python 3.12 FastAPI web service: auth, DB, WebSocket
 - `packages/web/` — TypeScript + Vue 3 Codex-style browser UI
 - `agents/` — agent definitions (`*.agent.md`) and skills (`skills/**/*.md`)
-- `knowledge/` — global framework knowledge base (system/, technical/, _template/)
+- `knowledge/` — global framework knowledge base (system/, technical/, _template/); `categories.yaml` — project category registry (template subsets per category)
 - `workflows/` — workflow definitions (`*.workflow.md`); agent reads and follows
 
 ## Development Commands
@@ -60,7 +60,7 @@ docker compose up --build
     ├── agents/        ← project-scoped agent definitions (*.agent.md)
     ├── skills/        ← project-scoped skills (shadow global same-slug)
     ├── workflows/     ← project-scoped workflows (shadow global same-slug)
-    ├── knowledge/      ← initialized from knowledge/_template/
+    ├── knowledge/      ← initialized from knowledge/_template/ (subset by category, see knowledge/categories.yaml)
     ├── tests/          ← QA agent generates test scripts here
     └── .tmp/
         ├── media/{conversation_id}/   ← screenshots and generated images

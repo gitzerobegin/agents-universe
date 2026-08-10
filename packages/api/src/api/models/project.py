@@ -21,6 +21,9 @@ class Project(Base):
     slug: Mapped[str] = mapped_column(String(100), nullable=False)
     display_name: Mapped[str] = mapped_column(Unicode(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Unicode(2000))
+    category: Mapped[str] = mapped_column(
+        Unicode(50), nullable=False, default="software", server_default="software"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
     created_by: Mapped[str | None] = mapped_column(String(100))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)

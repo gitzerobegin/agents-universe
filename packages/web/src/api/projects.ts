@@ -1,14 +1,17 @@
 import { apiFetch } from './client'
-import type { Project } from '@/types'
+import type { Project, ProjectCategory } from '@/types'
 
 export const projectsApi = {
   getProjects: () =>
     apiFetch<Project[]>('/api/projects'),
 
-  createProject: (displayName: string) =>
+  getCategories: () =>
+    apiFetch<ProjectCategory[]>('/api/projects/categories'),
+
+  createProject: (displayName: string, category = 'software') =>
     apiFetch<Project>('/api/projects', {
       method: 'POST',
-      body: JSON.stringify({ display_name: displayName }),
+      body: JSON.stringify({ display_name: displayName, category }),
     }),
 
   deleteProject: (projectId: string, confirmation: string) =>

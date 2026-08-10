@@ -12,7 +12,7 @@ tools:
 
 Maintain the knowledge files under `knowledge/` so the agent keeps getting smarter across repeated runs.
 
-Use `knowledge/_template/` as the baseline file set. If a project knowledge directory contains additional established files, keep this reference table in sync rather than treating them as ad hoc notes.
+Use `knowledge/_template/` as the baseline file set. Projects are initialized with a per-category subset of the templates (see `knowledge/categories.yaml` — `software` gets all files, `docs`/`other` get fewer); a project may add or remove files freely afterwards. If a project knowledge directory contains additional established files, keep this reference table in sync rather than treating them as ad hoc notes.
 
 To initialize a project knowledge directory, use `filesystem(operation="create_dir", path="knowledge")` then create the template files via `knowledge_rw(operation="write", ...)`. For routine updates, read/write Markdown files directly with `knowledge_rw` and append to `history.md`.
 
@@ -31,6 +31,13 @@ To initialize a project knowledge directory, use `filesystem(operation="create_d
 | `permission-matrix.md` | Entitlement -> menu, page action, API, data-scope, or masking mappings | After permission docs, UI observation, API/code discovery, or role-difference checks |
 | `role-matrix.md` | Executable role archetypes, observed accounts, capability bundles, minimum entitlements | After account discovery, role exploration, or permission-baseline corrections |
 | `test-patterns.md` | Reusable testing strategies and patterns | Extract after design is completed |
+| `data-source-map.md` | Data source inventory: type, environment, access via `secret_ref`, owner, refresh frequency (data-analysis projects) | During onboarding; when sources or access change |
+| `data-model.md` | Core tables with layer/granularity, fact-dimension relationships, data quality rules | When table model or quality rules change |
+| `data-pipelines.md` | ETL/ELT job inventory, schedules, dependencies, backfill and failure handling | When jobs or schedules change |
+| `metric-catalog.md` | Authoritative metric definitions (formula, dimensions, source tables) and conflict rulings | When metric definitions are added/changed or conflicts ruled |
+| `analysis-scenarios.md` | Recurring reports/dashboards inventory and ad-hoc analysis log | When reports change; append after each thematic analysis |
+| `sql-patterns.md` | SQL dialect/engine, conventions, reusable snippets (retention/funnel/sessionization), performance notes | Extract after recurring query patterns are verified |
+| `analysis-patterns.md` | Analysis method selection, chart selection rules, report structure | When methodology conventions are established or corrected |
 | `history.md` | Knowledge update log | Append on every change |
 
 ## Knowledge Sources

@@ -15,6 +15,15 @@ export interface Project {
   fs_path: string | null
   onboarding_recommended?: boolean
   can_delete: boolean
+  category: string
+  category_label?: string
+}
+
+export interface ProjectCategory {
+  slug: string
+  label: string
+  description: string
+  template_count: number
 }
 
 // ── Agent ─────────────────────────────────────────────────────────────────────

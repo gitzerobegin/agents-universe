@@ -22,13 +22,16 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useConversationStore } from '@/stores/conversation'
 import { useAgentStore } from '@/stores/agent'
+import { useProjectStore } from '@/stores/project'
 import { conversationsApi } from '@/api/conversations'
+import { buildOnboardingKickoff } from '@/utils/onboarding'
 import ChatPanel from '@/components/chat/ChatPanel.vue'
 
 const route = useRoute()
 const router = useRouter()
 const convStore = useConversationStore()
 const agentStore = useAgentStore()
+const projectStore = useProjectStore()
 
 const loading = ref(false)
 const pendingOnboarding = ref(false)
@@ -81,7 +84,7 @@ async function startChat() {
     convStore.startConversation(data.conversation_id)
     if (pendingOnboarding.value) {
       pendingOnboarding.value = false
-      convStore.pendingOnboardingMessage = ONBOARDING_KICKOFF
+      convStore.pendingOnboardingMessage = buildOnboardingKickoff(projectStore.currentProject?.category)
     }
   } catch (e) {
     console.error('Failed to start conversation', e)
@@ -89,13 +92,4 @@ async function startChat() {
     loading.value = false
   }
 }
-
-const ONBOARDING_KICKOFF = [
-  'This is a newly created project. Run project onboarding:',
-  '1. Check existing project-scoped personal memories — only ask for items not already saved.',
-  '2. Ask for non-secret customer/project config (issue tracker key, source control host, API base URLs, etc.) and save each as project_setting memory.',
-  '3. For secrets/tokens, use secure prompts (user_confirm with secret=true) that save to project secrets — never ask for plaintext.',
-  '4. For third-party API integrations, help the user populate integrations/custom-api knowledge with endpoint catalogs.',
-  '5. Do NOT write customer info into framework templates or knowledge files — only shared durable project facts go into project knowledge.',
-].join('\n')
 </script>

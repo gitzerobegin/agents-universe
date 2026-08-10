@@ -83,6 +83,13 @@
               {{ creating ? '…' : '创建' }}
             </button>
           </div>
+          <div v-if="categories.length" class="picker-create-category">
+            <CategoryPicker
+              v-model="newCategory"
+              variant="select"
+              :categories="categories"
+            />
+          </div>
           <p v-if="createError" class="modal-error">{{ createError }}</p>
         </div>
       </div>
@@ -98,19 +105,23 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, watch } from 'vue'
+import { ref, computed, nextTick, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Folder, FolderHeart, Star, Search, Plus, X, Trash2 } from 'lucide-vue-next'
 import { useProjectStore } from '@/stores/project'
 import { useFavoritesStore } from '@/stores/favorites'
+import { useAgentStore } from '@/stores/agent'
 import { projectsApi } from '@/api/projects'
-import type { Project } from '@/types'
+import type { Project, ProjectCategory } from '@/types'
+import { CUSTOMIZATION_EXPERT_SLUG } from '@/utils/onboarding'
 import DeleteProjectDialog from './DeleteProjectDialog.vue'
+import CategoryPicker from './CategoryPicker.vue'
 
 const emit = defineEmits<{ close: [] }>()
 
 const projectStore = useProjectStore()
 const favoritesStore = useFavoritesStore()
+const agentStore = useAgentStore()
 const router = useRouter()
 
 const search = ref('')
@@ -120,6 +131,16 @@ const creating = ref(false)
 const createError = ref('')
 const createInput = ref<HTMLInputElement | null>(null)
 const deletingProject = ref<Project | null>(null)
+const categories = ref<ProjectCategory[]>([])
+const newCategory = ref('software')
+
+onMounted(async () => {
+  try {
+    categories.value = await projectsApi.getCategories()
+  } catch {
+    // 静默降级:保持仅 software 默认分类
+  }
+})
 
 function openDeleteDialog(project: Project) {
   deletingProject.value = project
@@ -169,11 +190,22 @@ async function createProject() {
   creating.value = true
   createError.value = ''
   try {
-    const project = await projectsApi.createProject(newName.value.trim())
+    const project = await projectsApi.createProject(newName.value.trim(), newCategory.value)
     projectStore.addProject(project)
     favoritesStore.toggleProjectFavorite(project.project_id)
     projectStore.setCurrentProject(project)
-    router.push(`/projects/${project.project_id}/chat`)
+    // 「其他」分类:自动路由到项目定制专家
+    if (project.category === 'other') {
+      try {
+        await agentStore.fetchAgents(project.project_id)
+        const expert = agentStore.agents.find(a => a.slug === CUSTOMIZATION_EXPERT_SLUG && !a.project_id)
+        if (expert) agentStore.setCurrentAgent(expert)
+      } catch {
+        // 非致命:保留默认 agent
+      }
+    }
+    const query = project.onboarding_recommended || project.category === 'other' ? '?onboarding=1' : ''
+    router.push(`/projects/${project.project_id}/chat${query}`)
     emit('close')
   } catch (e) {
     createError.value = e instanceof Error ? e.message : '创建失败'

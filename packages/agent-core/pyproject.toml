@@ -24,6 +24,11 @@ dependencies = [
     "pydantic>=2.8.0",
     # DB (tools/_auth.py reads tokens via context.db_session)
     "sqlalchemy>=2.0.0",
+    # Data analysis (code_executor / shell run user analyses in this env)
+    "pandas>=2.2.0",
+    "matplotlib>=3.9.0",
+    "openpyxl>=3.1.0",
+    "pyarrow>=17.0.0",
     # Utils
     "tenacity>=8.5.0",
 ]

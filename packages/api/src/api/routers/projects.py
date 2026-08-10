@@ -18,6 +18,7 @@ from api.database import get_db
 from api.dependencies.auth import UserInfo, authorize_project, get_current_user
 from api.models.project import Project
 from api.paths import KNOWLEDGE_TEMPLATE_DIR, PROJECTS_ROOT, PACKAGE_ROOT
+from api.project_categories import DEFAULT_CATEGORY, get_categories, get_category, get_template_slugs
 
 router = APIRouter(prefix="/api/projects")
 
@@ -28,6 +29,7 @@ def _to_slug(name: str) -> str:
 
 class ProjectCreateBody(BaseModel):
     display_name: str
+    category: str = DEFAULT_CATEGORY
 
 
 class ProjectDeleteBody(BaseModel):
@@ -48,11 +50,14 @@ def _error(exc) -> HTTPException:
 
 async def _serialize_project(project: Project, db: AsyncSession, user_id: str) -> dict:
     child = await db.execute(select(Project.project_id).where(Project.parent_id == project.project_id).limit(1))
+    category = project.category or DEFAULT_CATEGORY
     return {
         "project_id": str(project.project_id),
         "slug": project.slug,
         "display_name": project.display_name,
         "description": project.description,
+        "category": category,
+        "category_label": (get_category(category) or {}).get("label", category),
         "parent_id": str(project.parent_id) if project.parent_id else None,
         "can_delete": project.created_by is not None and project.created_by == user_id and child.first() is None,
         "fs_path": str(PROJECTS_ROOT / project.slug),
@@ -66,6 +71,19 @@ async def create_project(
     current_user: UserInfo = Depends(get_current_user),
 ):
     """Create a new project with initialized knowledge from templates."""
+    # 0. Validate category before any DB/filesystem writes
+    category = body.category or DEFAULT_CATEGORY
+    if get_category(category) is None:
+        valid = [c["slug"] for c in get_categories()]
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "unknown_category",
+                "message": f"未知项目分类: '{category}',可选: {', '.join(valid)}",
+                "valid_categories": valid,
+            },
+        )
+
     # 1. Generate unique slug
     base_slug = _to_slug(body.display_name)
     slug = base_slug
@@ -86,6 +104,7 @@ async def create_project(
     project = Project(
         slug=slug,
         display_name=body.display_name,
+        category=category,
         created_by=current_user.user_id,
     )
     db.add(project)
@@ -116,9 +135,19 @@ async def create_project(
 
         if KNOWLEDGE_TEMPLATE_DIR.exists():
             import frontmatter
+            allowed = get_template_slugs(category)  # None = 全量拷贝(software 默认)
             for template_file in KNOWLEDGE_TEMPLATE_DIR.rglob("*.md"):
                 post = frontmatter.loads(template_file.read_text("utf-8"))
                 slug_val = post.metadata.get("slug")
+                if allowed is not None:
+                    if slug_val:
+                        if slug_val not in allowed:
+                            continue
+                    elif not any(
+                        t == template_file.stem or t.endswith(f"/{template_file.stem}")
+                        for t in allowed
+                    ):
+                        continue  # 无 slug 时按文件名 stem 容错匹配
                 if slug_val:
                     dest = knowledge_dir / f"{slug_val}.md"
                 else:
@@ -174,6 +203,27 @@ async def list_projects(
         [(p.slug, p.created_by, p.is_active) for p in projects],
     )
     return [await _serialize_project(p, db, current_user.user_id) for p in projects]
+
+
+def _all_template_count() -> int:
+    if not KNOWLEDGE_TEMPLATE_DIR.exists():
+        return 0
+    return sum(1 for _ in KNOWLEDGE_TEMPLATE_DIR.rglob("*.md"))
+
+
+# NOTE: must stay registered before GET /{project_id} (bare-str path param).
+@router.get("/categories")
+async def list_categories(current_user: UserInfo = Depends(get_current_user)):
+    """List available project categories for the creation dialog."""
+    return [
+        {
+            "slug": c["slug"],
+            "label": c["label"],
+            "description": c["description"],
+            "template_count": len(get_template_slugs(c["slug"]) or _all_template_count()),
+        }
+        for c in get_categories()
+    ]
 
 
 @router.get("/{project_id}")

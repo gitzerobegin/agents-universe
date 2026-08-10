@@ -56,9 +56,22 @@ token_budget: 100000
 
 根据回答继续追问直到信息足够，不替用户做假设；用户不确定的部分标记 `[待确认]`。
 
+### 第 2.5 步：项目分类识别
+
+项目创建时选择了分类（注册表 `knowledge/categories.yaml`，`software` 软件项目 / `data-analysis` 数据分析 / `docs` 文档知识库 / `other` 其他），知识库模板按分类复制子集：
+
+- **software**：全部 15 个模板（`domain/context`、`technical/technical-stack`、`technical/api-map` 等）
+- **data-analysis**：11 个模板（背景、词汇表、历史、第三方 API 集成 + 7 个数据专用模板：`technical/data-source-map`、`technical/data-model`、`technical/data-pipelines`、`domain/metric-catalog`、`domain/analysis-scenarios`、`skills/sql-patterns`、`skills/analysis-patterns`）
+- **docs**：精简 5 个模板（背景、词汇表、历史、环境、系统架构）
+- **other**：仅 `domain/context` + `system/history` 两个基础模板
+
+**`other` 分类是本文档的主场**——知识库几乎空白，无需做模板裁剪，直接从第 2 步访谈结论创建自定义知识文件（第 3 步非软件项目分支），访谈时用户提到"软件模板没有的东西"正是要新建的文件。
+
 ### 第 3 步：领域适配判断
 
 **软件/测试项目**：使用现有模板矩阵，按优先级深入：`domain/context`、`technical/technical-stack`、`environment/environment`、`technical/system-architecture`、`technical/api-map` / `technical/page-map` / `technical/kong-map`、`technical/permission-matrix` / `domain/role-matrix`、`skills/test-patterns` / `skills/ui-patterns`、`domain/glossary`。
+
+**数据分析项目**：使用数据分析模板矩阵，按优先级深入：`domain/metric-catalog`（指标口径是核心，优先确认）、`technical/data-source-map`（数据源与凭据 secret_ref）、`technical/data-model`（表模型与分层）、`domain/context`、`technical/data-pipelines`（加工链路与调度）、`domain/analysis-scenarios`（固定报表与专题）、`skills/sql-patterns` / `skills/analysis-patterns`、`domain/glossary`。连接凭据一律走 project_secrets，禁止明文写入知识。
 
 **非软件项目**：识别所需知识类别，创建自定义知识文件。例如：
 - 法律：`domain/legal-framework`、`domain/case-index`、`domain/compliance-checklist`
