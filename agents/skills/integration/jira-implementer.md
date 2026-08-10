@@ -52,7 +52,7 @@ For each file changed, keep a running list: `{repo} → {file path} → {what ch
 
 ### Step 6: First Test and Exact-Path Commit
 
-1. Run the first applicable test; record the exact command and result. Database/Redis setup failures may be `environment-blocked` — disclose the dependency and skipped coverage and continue when the test itself cannot run; compilation, assertion, and unknown failures block.
+1. Run the first applicable test; record the exact command and result. Database/Redis setup failures may be `environment-blocked` — disclose the dependency and skipped coverage and continue when the test itself cannot run; compilation, assertion, and unknown failures block by default — report them and ask the user; with explicit user confirmation, continue with mandatory disclosure.
 2. Stage only the intended files; commit with an exact path list, never a blanket `git add -A`:
    ```json
    git_repo(operation="commit", repository="<repo>", paths=["path/to/file.py", "path/to/test_file.py"], message="<JIRA-KEY>: <concise imperative description>")
@@ -66,7 +66,7 @@ Commit message: `<JIRA-KEY>: <imperative verb> <what changed>`, e.g. `PROJ-456: 
 Before opening a PR, per repository:
 
 1. Sync: `git_repo(operation="sync_branch", repository="<repo>", branch="feature/{JIRA}")` — fetches `origin/main` and `origin/feature/{JIRA}`, merges, reports conflicts explicitly; resolve manually, then re-run.
-2. Final test suite, same classification: DB/Redis failures `environment-blocked` (proceed only with disclosure); compilation, assertion, unknown failures block the PR.
+2. Final test suite, same classification: DB/Redis failures `environment-blocked` (proceed only with disclosure); compilation, assertion, unknown failures block the PR by default — report them to the user and ask for confirmation, then proceed with explicit consent and disclosure.
 3. Push: `git_repo(operation="push", repository="<repo>", branch="feature/{JIRA}")` — never `--force`, `--force-with-lease`, or rebase; on rejection, sync_branch again and retry.
 
 Then per repository:
@@ -122,7 +122,8 @@ Summarize: **PRs created** (per repo: number, URL, title, head branch), **Files 
 
 ## Error Handling
 
-- Dirty clean gate, non-fast-forward main update, unresolvable conflict, compilation/assertion/unknown test failure → blocks the repository; report.
+- Dirty clean gate, non-fast-forward main update, unresolvable conflict → blocks the repository; report.
+- Compilation/assertion/unknown test failure → blocks the repository by default; report the failures and ask the user — with explicit user confirmation, delivery may proceed with mandatory disclosure.
 - DB/Redis dependency setup failures → `environment-blocked`; continue to PR only after recording the affected test and disclosing the limitation.
 - Ordinary push rejected → stop; never force push or rebase to make it pass.
 - Push/PR creation returns `403` (`Permission denied` / `Resource not accessible by personal access token`) → the configured Git token lacks write permission. **Do not retry** — report and tell the user: GitHub → Settings → Developer settings → Personal access tokens. Classic token: generate with the `repo` scope checked. Fine-grained token: select the target repository, grant **Contents: Read-only** (Read and write for write operations) plus **Pull requests: Read and write**. The account must be a Write-or-above collaborator. After regenerating, the user updates the token in Settings → Integrations → Git (service key `git`), then retry. Never ask the user to paste the token into chat or knowledge — it lives only in Settings → Integrations.

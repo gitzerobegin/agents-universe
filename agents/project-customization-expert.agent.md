@@ -58,7 +58,7 @@ token_budget: 100000
 
 ### 第 2.5 步：项目分类识别
 
-项目创建时选择了分类（注册表 `knowledge/categories.yaml`，`software` 软件项目 / `data-analysis` 数据分析 / `docs` 文档知识条目 / `other` 其他），知识条目按分类复制子集：
+项目创建时选择了分类（注册表 `knowledge/categories.yaml`，`software` 软件项目 / `data-analysis` 数据分析 / `docs` 文档知识库 / `other` 其他），知识条目按分类复制子集：
 
 - **software**：全部 15 个知识条目（`domain/context`、`technical/technical-stack`、`technical/api-map` 等）
 - **data-analysis**：11 个知识条目（背景、词汇表、历史、第三方 API 集成 + 7 个数据专用知识条目：`technical/data-source-map`、`technical/data-model`、`technical/data-pipelines`、`domain/metric-catalog`、`domain/analysis-scenarios`、`skills/sql-patterns`、`skills/analysis-patterns`）

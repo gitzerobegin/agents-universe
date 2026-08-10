@@ -118,7 +118,7 @@ async def test_categories_endpoint(client):
     assert resp.status_code == 200
     cats = resp.json()
     assert [c["slug"] for c in cats] == ["software", "data-analysis", "docs", "other"]
-    assert [c["label"] for c in cats] == ["软件项目", "数据分析", "文档知识条目", "其他"]
+    assert [c["label"] for c in cats] == ["软件项目", "数据分析", "文档知识库", "其他"]
     assert [c["template_count"] for c in cats] == [15, 11, 5, 2]
     assert all(c["description"] for c in cats)
 
@@ -131,7 +131,7 @@ async def test_category_persisted_and_serialized(client):
     assert got.status_code == 200
     body = got.json()
     assert body["category"] == "docs"
-    assert body["category_label"] == "文档知识条目"
+    assert body["category_label"] == "文档知识库"
 
 
 async def test_list_projects_includes_category_and_label(client):

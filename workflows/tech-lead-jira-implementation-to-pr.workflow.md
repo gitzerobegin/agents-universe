@@ -42,7 +42,7 @@ Never use a user-name branch. Never force-update `main`.
 
 1. Run the first applicable test immediately after implementation and record the command and result.
 2. A database or Redis setup/dependency failure may be classified as `environment-blocked`; record the affected test, skipped coverage, and dependency limitation, then continue only if no blocking failure remains.
-3. Compilation failures, assertion failures, and unknown failures block delivery.
+3. Compilation failures, assertion failures, and unknown failures block delivery by default. Report them to the user and ask for confirmation; with explicit user consent, delivery may continue with mandatory disclosure in the report and PR body.
 4. Immediately before the commit, call `user_confirm` for the exact paths and commit message. After confirmation, stage only those paths and commit; never use a blanket add.
 
 ## 5. Final synchronization and PR
@@ -50,7 +50,7 @@ Never use a user-name branch. Never force-update `main`.
 Before opening a PR:
 
 1. Synchronize the feature branch with `git_repo(operation="sync_branch", repository="<owner/repo>", branch="feature/{JIRA}")`. This tool fetches `origin/main` and `origin/feature/{JIRA}`, merges them into the local branch, and reports conflicts explicitly. Resolve conflicts manually if reported, then re-run sync. Never rebase.
-2. Run the final applicable tests with the same failure classification. `environment-blocked` must be disclosed; compilation, assertion, and unknown failures block the PR.
+2. Run the final applicable tests with the same failure classification. `environment-blocked` must be disclosed; compilation, assertion, and unknown failures block the PR by default — report them to the user and ask for confirmation, and proceed only with explicit user consent plus mandatory disclosure.
 3. Push with `git_repo(operation="push", repository="<owner/repo>", branch="feature/{JIRA}")`. Never use `--force`, `--force-with-lease`, or rebase on `main` or a shared branch. If push is rejected, run sync_branch again and retry.
 4. Call `github(operation="create_pr", head_branch="feature/{JIRA}", base_branch="main")` only after a successful push.
 

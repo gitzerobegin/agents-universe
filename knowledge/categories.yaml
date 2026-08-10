@@ -37,7 +37,7 @@ categories:
       - skills/sql-patterns
       - skills/analysis-patterns
   - slug: docs
-    label: 文档知识条目
+    label: 文档知识库
     description: 以文档沉淀、规范、知识整理为主的非工程类项目
     templates:
       - domain/context
