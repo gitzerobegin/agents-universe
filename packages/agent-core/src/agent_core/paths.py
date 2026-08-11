@@ -7,7 +7,15 @@ All comparisons go through canonical() so Windows drive-letter casing and
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
+
+# Knowledge slug validation, shared by agent_core.tools.knowledge_rw and the
+# API knowledge router. Hierarchical slugs with uppercase letters and dots
+# (e.g. "API-Gateway", "notes.v2") are legitimate — the indexer derives slugs
+# verbatim from filenames. Rejected: "." / ".." segments anywhere (traversal),
+# backslashes (Windows separator variants), and leading non-alphanumerics.
+KNOWLEDGE_SLUG_RE = re.compile(r"^(?!.*(?:^|/)\.\.?(?:/|$))[A-Za-z0-9][A-Za-z0-9_./-]*$")
 
 
 class PathEscapeError(ValueError):

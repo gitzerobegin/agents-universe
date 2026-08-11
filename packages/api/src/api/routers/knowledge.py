@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_core.paths import PathEscapeError, is_within, resolve_within
+from agent_core.paths import KNOWLEDGE_SLUG_RE, PathEscapeError, is_within, resolve_within
 from api.database import get_db
 from api.dependencies.auth import UserInfo, authorize_project, get_current_user
 from api.models.knowledge import KnowledgeMetadata
@@ -30,9 +30,10 @@ _log = logging.getLogger(__name__)
 
 _CROSS_REF_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
-# Mirrors agent_core.tools.knowledge_rw._SLUG_RE. Rejects "." segments and
-# backslashes, blocking Windows separator variants and traversal attempts.
-_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_/-]*$")
+# Shared with agent_core.tools.knowledge_rw via agent_core.paths. Allows
+# uppercase/dots (legacy filenames are indexed verbatim) but rejects "."
+# and ".." segments and backslashes, blocking traversal attempts.
+_SLUG_RE = KNOWLEDGE_SLUG_RE
 
 
 def _resolve_slug_file(knowledge_dir: Path, slug: str) -> Path:

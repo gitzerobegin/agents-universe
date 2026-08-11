@@ -315,3 +315,64 @@ async def test_bash_multiline_script_in_project(sibling_projects, guarded_temp):
     )
     assert result.get("exit_code") == 0, result
     assert "3" in result["stdout"]
+
+
+async def test_bash_multiline_quoted_string(sibling_projects, guarded_temp):
+    """A quoted string spanning physical lines is valid bash and must not be
+    rejected by the per-line validator."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": 'echo "line one\nline two"', "language": "bash"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert "line one" in result["stdout"] and "line two" in result["stdout"]
+
+
+async def test_bash_unclosed_quote_still_rejected(sibling_projects, guarded_temp):
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": 'echo "never closed', "language": "bash"},
+        make_context(str(proj_a)),
+    )
+    assert "error" in result
+
+
+async def test_bash_slash_data_args_allowed(sibling_projects, guarded_temp):
+    """awk/cut/tr separators and patterns are data, not paths."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "echo 'a/b/c' | awk -F '/' '{print $2}'", "language": "bash"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert result["stdout"].strip() == "b"
+
+
+async def test_bash_bare_cat_does_not_swallow_script(sibling_projects, guarded_temp):
+    """Scripts run from a FILE with DEVNULL stdin: a bare `cat` gets EOF
+    instead of consuming the remaining script lines (bash -s regression)."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "cat\necho after", "language": "bash"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert "after" in result["stdout"]
+
+
+def test_bash_validate_allows_temp_redirect(tmp_path):
+    import tempfile
+
+    target = Path(tempfile.gettempdir()) / "ce-redirect-test.log"
+    assert CodeExecutorTool._validate_bash(f"echo hi > {target.as_posix()}", tmp_path) is None
+
+
+def test_bash_validate_denies_project_escape_redirect(tmp_path):
+    proj = tmp_path / "proj-a"
+    proj.mkdir()
+    assert CodeExecutorTool._validate_bash("echo hi > ../other/x", proj) is not None

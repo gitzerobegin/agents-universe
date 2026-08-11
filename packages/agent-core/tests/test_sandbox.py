@@ -112,6 +112,35 @@ ALLOWED = [
     "mkdir -p a/b",
     "cat <<EOF",
     "./mvnw -q",
+    # Data strings must not trip the path checks (regression matrix):
+    "git commit -m \"revert ../../x change\"",
+    "git tag -a v1 -m \"~/plan\"",
+    "grep -rn \"~/.config\" src/",
+    "python -c \"print('a/../b')\"",
+    # git workflow subcommands and repo-local config:
+    "git config user.email a@b.c",
+    "git -c user.email=a@b.c commit -m x",
+    "git -C sub status",
+    "git remote add origin url",
+    "git reset --hard HEAD~1",
+    "git rebase main",
+    "git rm old.txt",
+    "git mv a.txt b.txt",
+    "git revert HEAD",
+    "git cherry-pick abc123",
+    "git clean -fd",
+    "git submodule update --init",
+    "git stash push -m \"wip\"",
+    # python/node script argv belongs to the script, not the interpreter:
+    "python script.py -S fast",
+    "python tool.py -I input -E extra",
+    "echo python -I hello",
+    # Data-processing tools: pattern/program args and option values are data:
+    "awk -F \"/\" \"{print $2}\" paths.txt",
+    "cut -d / -f 2 data.txt",
+    "tr '/' '-' names.txt",
+    "jq --arg name value data.json",
+    "git commit -F message.txt",
 ]
 
 DENIED = [
@@ -127,14 +156,12 @@ DENIED = [
     "cat $(printf '../proj-b/secret.txt')",
     "cat `printf ../proj-b/secret.txt`",
     "git -C ../proj-b status",
-    "git -C sub status",           # -C rejected even for in-project targets
     "git --git-dir=/abs/x status",
     "git --git-dir=rel/x status",
     "git --work-tree=../x status",
-    "git -c core.x=y status",
+    "git config --global user.name x",   # would write ~/.gitconfig
+    "git config --system core.x y",
     "git clone https://example.com/repo.git",
-    "git config user.name x",
-    "git remote add origin url",
     "node -e \"console.log(1)\"",
     "node --eval=console.log(1)",
     "node -p \"1+1\"",
@@ -144,6 +171,9 @@ DENIED = [
     "python -IS x.py",
     "python3 -E -c \"print(1)\"",
     "python3.12 -I x.py",
+    "jq -f ../prog.jq data.json",        # path-valued options stay checked
+    "awk -f ../prog.awk data.txt",
+    "sort -o ../out.txt data.txt",
     "cat \"unclosed",
 ]
 
@@ -173,6 +203,18 @@ def test_validate_command_allows_in_project_subdir(tmp_path):
     (proj / "src" / "pkg").mkdir(parents=True)
     assert validate_command("cat src/pkg/mod.py", cwd=proj, project_root=proj) is None
     assert validate_command("cat pkg/mod.py", cwd=proj / "src", project_root=proj) is None
+
+
+def test_validate_command_allows_redirect_into_system_temp(tmp_path):
+    import tempfile
+
+    target = Path(tempfile.gettempdir()) / "sandbox-redirect-test.log"
+    command = f"echo hi > {target.as_posix()}"
+    assert validate_command(command, cwd=tmp_path, project_root=tmp_path) is None
+
+
+def test_validate_command_denies_redirect_outside_project_and_temp(tmp_path):
+    assert validate_command("echo hi > /etc/x", cwd=tmp_path, project_root=tmp_path) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -298,3 +340,45 @@ def test_guard_keeps_pytest_working(sandbox_dirs):
     )
     assert r.returncode == 0, r.stderr + r.stdout
     assert "1 passed" in r.stdout
+
+
+def test_guard_allows_home_tool_caches(sandbox_dirs, tmp_path):
+    """node-gyp/matplotlib-style cache writes under $HOME must pass the guard
+    (npm native builds spawn Python via the shell tool), while writing to
+    $HOME itself stays denied."""
+    proj_a, _, fake_temp = sandbox_dirs
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    env = guarded_env(proj_a, fake_temp)
+    env["HOME"] = str(fake_home)
+    env["USERPROFILE"] = str(fake_home)  # Windows expanduser fallback
+    r = run_python(
+        "import os; p = os.path.expanduser('~/.cache/node-gyp');"
+        "os.makedirs(p, exist_ok=True);"
+        "open(os.path.join(p, 'x'), 'w').write('y'); print('cache-ok')",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "cache-ok" in r.stdout
+
+    r = run_python(
+        "import os; open(os.path.expanduser('~/evil.txt'), 'w').write('x')",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    assert not (fake_home / "evil.txt").exists()
+
+
+def test_guard_chains_shadowed_sitecustomize(sandbox_dirs):
+    """A pre-existing sitecustomize on PYTHONPATH (e.g. a corporate SSL shim)
+    must still load even though GUARD_DIR shadows it."""
+    proj_a, _, fake_temp = sandbox_dirs
+    # Put the shim inside fake_temp so the guard's read roots allow the exec.
+    shim_dir = fake_temp / "shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text("print('SHIM-LOADED')", encoding="utf-8")
+    env = guarded_env(proj_a, fake_temp)
+    env["PYTHONPATH"] = env["PYTHONPATH"] + os.pathsep + str(shim_dir)
+    r = run_python("print('main-ok')", cwd=proj_a, env=env)
+    assert r.returncode == 0, r.stderr
+    assert "SHIM-LOADED" in r.stdout and "main-ok" in r.stdout

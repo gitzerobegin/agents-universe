@@ -79,6 +79,31 @@ async def test_put_normal_slug_regression(client, make_project):
     assert target.read_text(encoding="utf-8") == "after"
 
 
+async def test_get_legacy_uppercase_slug(client, make_project):
+    """Filenames are indexed verbatim: a manually added API-Gateway.md must
+    remain readable/writable (regression: the slug regex was lowercase-only)."""
+    project = await make_project()
+    _write(project.slug, "domain/API-Gateway.md", "---\ntitle: GW\n---\nlegacy doc")
+    resp = await client.get(f"/api/projects/{project.project_id}/knowledge/domain/API-Gateway")
+    assert resp.status_code == 200
+    assert "legacy doc" in resp.json()["content"]
+
+
+async def test_get_dotted_slug(client, make_project):
+    project = await make_project()
+    _write(project.slug, "notes.v2.md", "v2 notes")
+    resp = await client.get(f"/api/projects/{project.project_id}/knowledge/notes.v2")
+    assert resp.status_code == 200
+    assert "v2 notes" in resp.json()["content"]
+
+
+async def test_dot_segments_still_rejected(client, make_project):
+    project = await make_project()
+    for slug in ("a/./b", "a/../b"):
+        resp = await client.get(f"/api/projects/{project.project_id}/knowledge/{slug}")
+        assert resp.status_code in (400, 404), (slug, resp.status_code)
+
+
 # ---------------------------------------------------------------------------
 # DB branch — fs_path ownership
 # ---------------------------------------------------------------------------

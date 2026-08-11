@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..sandbox import python_guard_env, validate_command
+from ..sandbox import has_unclosed_quote, python_guard_env, validate_command
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
@@ -106,9 +106,14 @@ class CodeExecutorTool(Tool):
                 code_file.write_text(code, encoding="utf-8")
                 cmd = [sys.executable, str(code_file)]
             else:
-                # Bash: pipe code via stdin to avoid Windows path issues
-                # (MSYS2 bash can't open C:/... script paths passed as args).
-                cmd = ["bash", "-s"]
+                # Bash runs from a script FILE (not `bash -s` via stdin) so the
+                # script's own stdin stays free: a bare `cat`/`read` gets EOF
+                # instead of swallowing the remaining script lines.  The path
+                # is relative to the cwd (project root) so it works identically
+                # in Linux bash, Git Bash, and WSL — no drive-letter mapping.
+                code_file = work_dir / "script.sh"
+                code_file.write_text(code, encoding="utf-8")
+                cmd = ["bash", code_file.relative_to(project_cwd).as_posix()]
 
             # safe_env() strips SECRET_KEY, DB connection strings, etc.
             # python_guard_env arms the sitecustomize audit hook in the child
@@ -125,18 +130,15 @@ class CodeExecutorTool(Tool):
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
-                    stdin=asyncio.subprocess.PIPE if language == "bash" else None,
+                    # DEVNULL stdin: scripts reading stdin get a clean EOF,
+                    # matching "run a script file" semantics.
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=str(project_cwd),
                     env=context.safe_env(extra=extra),
                 )
-                if language == "bash":
-                    stdout, stderr = await asyncio.wait_for(
-                        proc.communicate(input=code.encode("utf-8")), timeout=_TIMEOUT
-                    )
-                else:
-                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_TIMEOUT)
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_TIMEOUT)
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
@@ -185,21 +187,35 @@ class CodeExecutorTool(Tool):
         """Best-effort line-by-line path-escape check for bash scripts.
 
         Skips comments, control-structure keywords, variable assignments, and
-        heredoc bodies.  Command substitution is allowed (the _BLOCKED_BASH
-        regex already strips external commands that could abuse it); the
-        remaining path tokens are checked by validate_command.
+        heredoc bodies.  Physical lines whose quotes don't close are joined
+        with the following lines first — a quoted string may legitimately
+        span multiple lines.  Command substitution is allowed (the
+        _BLOCKED_BASH regex already strips external commands that could abuse
+        it); the remaining path tokens are checked by validate_command.
         """
         in_heredoc = False
         heredoc_delim: str | None = None
+        buffer = ""
+        buffer_start = 0
         for line_num, line in enumerate(code.splitlines(), 1):
             if in_heredoc:
                 if line.strip() == heredoc_delim:
                     in_heredoc = False
                     heredoc_delim = None
                 continue
-            stripped = line.strip()
+            candidate = f"{buffer}\n{line}" if buffer else line
+            if not buffer:
+                buffer_start = line_num
+            stripped = candidate.strip()
             if not stripped or stripped.startswith("#"):
+                buffer = ""
                 continue
+            if has_unclosed_quote(candidate):
+                # Multi-line quoted string — accumulate and retry with the
+                # next physical line before validating.
+                buffer = candidate
+                continue
+            buffer = ""
             # Detect heredoc start to skip body lines on subsequent iterations.
             m = _HEREDOC_RE.search(stripped)
             if m:
@@ -217,5 +233,7 @@ class CodeExecutorTool(Tool):
                 allow_substitution=True,
             )
             if reason:
-                return f"Line {line_num}: {reason}\n  -> {stripped}"
+                return f"Line {buffer_start}: {reason}\n  -> {stripped}"
+        if buffer:
+            return f"Line {buffer_start}: command could not be parsed safely (unclosed quotation)\n  -> {buffer.strip()}"
         return None

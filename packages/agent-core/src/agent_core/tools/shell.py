@@ -66,6 +66,13 @@ def _build_env(context: ToolContext, *, extra: dict[str, str] | None = None) -> 
         path = env.get("PATH", "")
         if java_bin not in path.split(os.pathsep):
             env["PATH"] = java_bin + os.pathsep + path
+    # Stock containers ship no git identity, so `git commit` would fail with
+    # "Please tell me who you are". Inject a clearly-synthetic default; real
+    # GIT_AUTHOR_*/GIT_COMMITTER_* env vars (or repo-local `git config`) win.
+    env.setdefault("GIT_AUTHOR_NAME", "Agents Universe")
+    env.setdefault("GIT_AUTHOR_EMAIL", "agents-universe@localhost")
+    env.setdefault("GIT_COMMITTER_NAME", "Agents Universe")
+    env.setdefault("GIT_COMMITTER_EMAIL", "agents-universe@localhost")
     # Arm the sitecustomize file-access guard for any Python this command
     # (or its children) spawns. Inherits through the whole process tree.
     env.update(python_guard_env(context.project_fs_path))
@@ -131,13 +138,18 @@ class ShellTool(Tool):
     description = (
         "Run shell commands (bash) in a restricted environment. "
         "Allowed: git, ls, cat, grep, find, jq, echo, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
-        "All paths must stay inside the current project: absolute paths, '~', and '..' segments are rejected, "
-        "and redirection targets are validated the same way. "
-        "git supports common subcommands only (status/diff/log/show/add/commit/push/pull/fetch/checkout/switch/restore/branch/tag/stash/blame/rev-parse/ls-files/merge/init "
-        "plus read-only 'git remote'); -C, -c, --git-dir, --work-tree and --exec-path are not allowed. "
+        "All paths must stay inside the current project: absolute paths, '~', and '..' segments are rejected "
+        "for file arguments, and redirection targets are validated the same way (the system temp dir is also allowed). "
+        "Data arguments are NOT path-checked: commit messages (git -m), grep patterns, python -c code, and similar "
+        "option values may freely contain '/', '~', or '..'. "
+        "git supports common subcommands (status/diff/log/show/add/commit/push/pull/fetch/checkout/switch/restore/"
+        "branch/tag/stash/blame/reset/rm/mv/revert/rebase/clean/cherry-pick/apply/am/config/submodule/worktree/remote "
+        "and more); --git-dir/--work-tree/--exec-path are not allowed, git config is repo-local only (no --global/--system), "
+        "and git clone is blocked. A default git identity is injected so commits work out of the box. "
         "python runs under a runtime file-access guard: scripts and 'python -m pytest' work normally, "
         "but reading or writing files outside the project is denied; -S/-I/-E flags are rejected. "
         "node does not support -e/--eval/-p/--print; write a script file and run it instead. "
+        "Command substitution ($(...) or backticks) is not allowed — compute values in a first command, then use them. "
         "Blocked: rm -rf, sudo, curl, wget, pip install, find -delete. "
         "Secrets injected via env_refs are resolved server-side and never appear in returned output; "
         "the command fails without running if any referenced secret is missing."

@@ -15,17 +15,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import re
 from pathlib import Path
 from typing import Any
 
 import frontmatter
 
+from ..paths import KNOWLEDGE_SLUG_RE
 from .base import Tool, ToolContext
 
 _log = logging.getLogger("agent_core.knowledge_rw")
 
-_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_/-]*$")
+_SLUG_RE = KNOWLEDGE_SLUG_RE
 
 
 def _safe_resolve(slug: str, knowledge_dir: Path) -> Path | None:
@@ -232,7 +232,7 @@ class KnowledgeRWTool(Tool):
         if not slug:
             return {"error": "slug is required for write operation"}
         if not _SLUG_RE.match(slug):
-            return {"error": f"Invalid slug format: {slug!r}. Use lowercase kebab-case with slashes."}
+            return {"error": f"Invalid slug format: {slug!r}. Use path-safe segments (letters, digits, '-', '_', '.') joined by slashes."}
 
         file_path = knowledge_dir / f"{slug}.md"
 

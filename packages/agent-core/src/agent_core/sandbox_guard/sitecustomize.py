@@ -10,7 +10,9 @@ Zero-dependency and self-contained on purpose: it must not import agent_core
 
 Root sets (computed in-process):
   - write roots = the project workspace + the system temp dir (pytest tmp_path,
-    pip/npm scratch). TEMP/TMP/TMPDIR are intentionally NOT modified.
+    pip/npm scratch) + per-user tool caches under $HOME (.cache, .matplotlib,
+    .npm, .node-gyp) so npm native builds (node-gyp) and plotting libraries
+    keep working. TEMP/TMP/TMPDIR are intentionally NOT modified.
   - read roots  = write roots + Python installation dirs (sys.base_prefix,
     sys.prefix, site-packages) so stdlib/3rd-party imports and
     ``python -m pytest`` keep working.
@@ -40,6 +42,36 @@ import sys
 _ROOT_ENV = "_AGENT_PROJECT_ROOT"
 _BLOCK_SUBPROCESS_ENV = "_AGENT_BLOCK_SUBPROCESS"
 
+
+def _canon(p: str) -> str:
+    """normcase(realpath(p)) — inline copy of agent_core.paths.canonical."""
+    return os.path.normcase(os.path.realpath(p))
+
+
+def _load_chained_sitecustomize() -> None:
+    """Exec the sitecustomize.py our PYTHONPATH prepend would otherwise shadow.
+
+    python_guard_env() puts this directory first on PYTHONPATH. Without
+    chaining, a pre-existing sitecustomize (e.g. a corporate SSL/cert shim in
+    site-packages) would silently stop loading for every tool-spawned Python.
+    Best-effort: a broken shim must never break interpreter startup.
+    """
+    own = _canon(os.path.abspath(__file__))
+    for entry in sys.path:
+        if not entry:
+            continue
+        try:
+            cand = os.path.join(entry, "sitecustomize.py")
+            if not os.path.isfile(cand) or _canon(cand) == own:
+                continue
+            with open(cand, "rb") as fh:
+                code = compile(fh.read(), cand, "exec")
+            exec(code, {"__name__": "sitecustomize_chained", "__file__": cand})
+            return
+        except Exception:
+            continue
+
+
 _project_root = os.environ.get(_ROOT_ENV)
 
 if _project_root:
@@ -47,13 +79,25 @@ if _project_root:
     import tempfile
     import threading
 
-    def _canon(p: str) -> str:
-        """normcase(realpath(p)) — inline copy of agent_core.paths.canonical."""
-        return os.path.normcase(os.path.realpath(p))
-
     def _collect_roots() -> tuple[frozenset, frozenset]:
         write = {_canon(_project_root), _canon(tempfile.gettempdir())}
         read = set(write)
+        # Per-user tool caches: node-gyp downloads/builds under ~/.cache
+        # (npm native modules spawned via the shell tool), matplotlib keeps
+        # its font cache there, npm/node-gyp also use ~/.npm and ~/.node-gyp.
+        # These are not project data, so write access here does not weaken
+        # cross-project isolation.
+        home = os.path.expanduser("~")
+        if home and home != "~":
+            for sub in (".cache", ".matplotlib", ".npm", ".node-gyp"):
+                p = _canon(os.path.join(home, sub))
+                write.add(p)
+                read.add(p)
+        xdg_cache = os.environ.get("XDG_CACHE_HOME")
+        if xdg_cache:
+            p = _canon(xdg_cache)
+            write.add(p)
+            read.add(p)
         # This guard's own directory is prepended to PYTHONPATH; the import
         # machinery stats it on every post-hook import, so it must be readable.
         read.add(_canon(os.path.dirname(os.path.abspath(__file__))))
@@ -215,3 +259,6 @@ if _project_root:
             return
 
     sys.addaudithook(_audit_hook)
+
+
+_load_chained_sitecustomize()

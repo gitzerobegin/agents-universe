@@ -330,9 +330,8 @@ ESCAPE_COMMANDS = [
     "cat $(printf '../proj-b/secret.txt')",
     "cat `printf ../proj-b/secret.txt`",
     "git -C ../proj-b status",
-    "git -C sub status",            # -C rejected even for in-project targets
     "git --git-dir=/abs/x status",
-    "git -c core.x=y status",
+    "git config --global user.name x",  # writes ~/.gitconfig, outside the project
     "git clone https://example.com/repo.git",
     'node -e "console.log(1)"',
     "grep --exclude-dir=../x pat .",
@@ -483,3 +482,55 @@ async def test_python_guard_keeps_pytest_working(sibling_projects, guarded_temp)
     )
     assert result.get("exit_code") == 0, result
     assert "1 passed" in result["stdout"]
+
+
+# ---------------------------------------------------------------------------
+# Git identity injection + git workflow regression
+# ---------------------------------------------------------------------------
+
+
+def test_build_env_injects_default_git_identity(monkeypatch):
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(var, raising=False)
+    env = shell_module._build_env(make_context())
+    assert env["GIT_AUTHOR_NAME"] == "Agents Universe"
+    assert env["GIT_AUTHOR_EMAIL"] == "agents-universe@localhost"
+    assert env["GIT_COMMITTER_NAME"] == "Agents Universe"
+    assert env["GIT_COMMITTER_EMAIL"] == "agents-universe@localhost"
+
+
+def test_build_env_respects_existing_git_identity(monkeypatch):
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Real User")
+    env = shell_module._build_env(make_context())
+    assert env["GIT_COMMITTER_NAME"] == "Real User"
+
+
+async def test_git_commit_works_out_of_the_box(sibling_projects, guarded_temp, monkeypatch):
+    """Stock containers have no git identity; the injected default must make
+    `git commit` work without any `git config` call. Also covers repo-local
+    config, -c overrides, -C into a subdir, and data strings with ../."""
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(var, raising=False)
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+
+    result = await tool.execute({"command": "git init"}, ctx)
+    assert result.get("exit_code") == 0, result
+    result = await tool.execute({"command": "git add local.txt"}, ctx)
+    assert "error" not in result, result
+    # Commit message containing a ../ data string must not trip path checks.
+    result = await tool.execute({"command": 'git commit -m "revert ../../x regression"'}, ctx)
+    assert result.get("exit_code") == 0, result
+
+    # Repo-local config and -c overrides are allowed.
+    result = await tool.execute({"command": "git config user.name Tester"}, ctx)
+    assert "error" not in result, result
+    result = await tool.execute({"command": "git -c user.name=Other log --oneline"}, ctx)
+    assert "error" not in result, result
+    # -C into an in-project subdirectory is allowed.
+    result = await tool.execute({"command": "git -C sub rev-parse --show-toplevel"}, ctx)
+    assert "error" not in result, result
+    # reset/rebase-class subcommands pass validation.
+    result = await tool.execute({"command": "git reset --hard HEAD"}, ctx)
+    assert "error" not in result, result
