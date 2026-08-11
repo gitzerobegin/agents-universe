@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from pathlib import Path
 
@@ -11,10 +12,12 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_core.paths import PathEscapeError, is_within, resolve_within
 from api.database import get_db
 from api.dependencies.auth import UserInfo, authorize_project, get_current_user
 from api.models.knowledge import KnowledgeMetadata
 from api.models.project import Project
+from api.paths import FRAMEWORK_KNOWLEDGE_DIR
 from api.services.knowledge_service import (
     get_project_fs_path,
     reindex_knowledge,
@@ -23,7 +26,46 @@ from api.services.knowledge_service import (
 
 router = APIRouter(prefix="/api/projects/{project_id}")
 
+_log = logging.getLogger(__name__)
+
 _CROSS_REF_RE = re.compile(r"\[\[([^\]]+)\]\]")
+
+# Mirrors agent_core.tools.knowledge_rw._SLUG_RE. Rejects "." segments and
+# backslashes, blocking Windows separator variants and traversal attempts.
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_/-]*$")
+
+
+def _resolve_slug_file(knowledge_dir: Path, slug: str) -> Path:
+    """Validate a knowledge slug and resolve it to a file inside knowledge_dir."""
+    if not _SLUG_RE.match(slug):
+        raise HTTPException(status_code=400, detail=f"Invalid slug: {slug!r}")
+    try:
+        return resolve_within(knowledge_dir, f"{slug}.md")
+    except PathEscapeError:
+        raise HTTPException(status_code=400, detail=f"Invalid slug: {slug!r}")
+
+
+def _checked_db_fs_path(km: KnowledgeMetadata, project_knowledge_dir: Path) -> Path | None:
+    """Return km.fs_path as a Path after verifying directory ownership.
+
+    Global rows (project_id NULL) must live under the framework knowledge
+    directory; project rows under the project's own knowledge/ directory.
+    Raises 400 on any violation — a DB row pointing elsewhere is treated as
+    tampered data, never as a read/write target.
+    """
+    if not km.fs_path:
+        return None
+    if km.project_id is None:
+        allowed = is_within(FRAMEWORK_KNOWLEDGE_DIR, km.fs_path)
+    else:
+        allowed = is_within(project_knowledge_dir, km.fs_path)
+    if not allowed:
+        _log.warning(
+            "Refusing knowledge fs_path outside its owning directory: slug=%s project_id=%s",
+            km.slug, km.project_id,
+        )
+        raise HTTPException(status_code=400, detail="Invalid knowledge file location")
+    return Path(km.fs_path)
 
 
 @router.get("/knowledge")
@@ -200,6 +242,9 @@ async def get_knowledge(
 ):
     _MAX_READ_SIZE = 10 * 1024 * 1024  # 10 MB
 
+    project_fs_path = await get_project_fs_path(project_id, db)
+    knowledge_dir = Path(project_fs_path) / "knowledge"
+
     # First try DB (detail files)
     result = await db.execute(
         select(KnowledgeMetadata).where(
@@ -211,7 +256,7 @@ async def get_knowledge(
 
     if km:
         content = ""
-        fs_path = Path(km.fs_path) if km.fs_path else None
+        fs_path = _checked_db_fs_path(km, knowledge_dir)
         if fs_path and await asyncio.to_thread(fs_path.exists):
             stat = await asyncio.to_thread(fs_path.stat)
             if stat.st_size > _MAX_READ_SIZE:
@@ -238,9 +283,7 @@ async def get_knowledge(
         }
 
     # Not in DB — try reading primary file from disk
-    project_fs_path = await get_project_fs_path(project_id, db)
-    knowledge_dir = Path(project_fs_path) / "knowledge"
-    file_path = knowledge_dir / f"{slug}.md"
+    file_path = _resolve_slug_file(knowledge_dir, slug)
 
     if not await asyncio.to_thread(file_path.exists):
         raise HTTPException(status_code=404, detail=f"Knowledge file not found: {slug}")
@@ -301,6 +344,9 @@ async def update_knowledge(
     if len(body.content.encode("utf-8")) > _MAX_WRITE_SIZE:
         raise HTTPException(status_code=413, detail="Content too large")
 
+    project_fs_path = await get_project_fs_path(project_id, db)
+    knowledge_dir = Path(project_fs_path) / "knowledge"
+
     # Try DB first (detail files)
     result = await db.execute(
         select(KnowledgeMetadata).where(
@@ -311,7 +357,10 @@ async def update_knowledge(
     km = result.scalar_one_or_none()
 
     if km and km.fs_path:
-        fs_path = Path(km.fs_path)
+        # Project-owned rows only (query above): writes must stay inside the
+        # project's own knowledge/ directory. Global knowledge is never
+        # writable through a project-scoped API.
+        fs_path = _checked_db_fs_path(km, knowledge_dir)
         old_content = ""
         if await asyncio.to_thread(fs_path.exists):
             old_content = await asyncio.to_thread(fs_path.read_text, "utf-8")
@@ -338,9 +387,8 @@ async def update_knowledge(
         background_tasks.add_task(_reindex_in_new_session)
         return {"slug": slug, "updated": True}
 
-    # Primary file — write directly to disk
-    project_fs_path = await get_project_fs_path(project_id, db)
-    file_path = Path(project_fs_path) / "knowledge" / f"{slug}.md"
+    # Primary file — write directly to disk (confined to this project)
+    file_path = _resolve_slug_file(knowledge_dir, slug)
 
     if not await asyncio.to_thread(file_path.exists):
         raise HTTPException(status_code=404, detail=f"Knowledge file not found: {slug}")

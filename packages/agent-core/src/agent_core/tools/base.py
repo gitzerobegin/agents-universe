@@ -153,6 +153,9 @@ class ToolContext:
         "DB_", "DATABASE", "REDIS", "SECRET", "PASSWORD",
         "TOKEN", "CREDENTIAL", "AUTH", "API_KEY", "PRIVATE",
     )
+    # Exact-match keys: PROJECTS_ROOT would reveal sibling-project locations
+    # to LLM-generated code, enabling cross-project path construction.
+    _ENV_DENY_EXACT = frozenset({"PROJECTS_ROOT"})
 
     def safe_env(self, *, extra: dict[str, str] | None = None) -> dict[str, str]:
         """Return os.environ with credential-like keys stripped.
@@ -164,6 +167,8 @@ class ToolContext:
         env: dict[str, str] = {}
         for key, value in os.environ.items():
             upper = key.upper()
+            if upper in self._ENV_DENY_EXACT:
+                continue
             if upper.rsplit("_", 1)[-1] in self._ENV_DENY_SUFFIXES:
                 continue
             if any(upper.startswith(p) for p in self._ENV_DENY_PREFIXES):

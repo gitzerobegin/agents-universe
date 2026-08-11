@@ -1,0 +1,300 @@
+"""Tests for agent_core.sandbox: python_guard_env + validate_command + the
+sitecustomize runtime guard (via real Python subprocesses)."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_core.sandbox import GUARD_DIR, python_guard_env, validate_command
+
+
+@pytest.fixture
+def sandbox_dirs(tmp_path):
+    """Sibling proj-a/proj-b workspaces plus a dedicated fake system temp dir.
+
+    The fake temp dir matters: tempfile.gettempdir() is a guard write root, so
+    projects placed under the real system temp would all be readable/writable.
+    """
+    proj_a = tmp_path / "projects" / "proj-a"
+    proj_b = tmp_path / "projects" / "proj-b"
+    (proj_a / "sub").mkdir(parents=True)
+    proj_b.mkdir(parents=True)
+    (proj_a / "local.txt").write_text("local-data", encoding="utf-8")
+    (proj_b / "secret.txt").write_text("secret-data", encoding="utf-8")
+    fake_temp = tmp_path / "fake-temp"
+    fake_temp.mkdir()
+    return proj_a, proj_b, fake_temp
+
+
+def run_python(code: str, *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
+    )
+
+
+def guarded_env(project_root: Path, fake_temp: Path, *, strict: bool = False) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("_AGENT_PROJECT_ROOT", None)
+    env.pop("_AGENT_BLOCK_SUBPROCESS", None)
+    env.update(python_guard_env(project_root, strict=strict))
+    # Relocate the child's tempfile.gettempdir() so sandbox_dirs stay outside it.
+    for var in ("TEMP", "TMP", "TMPDIR"):
+        env[var] = str(fake_temp)
+    return env
+
+
+# ---------------------------------------------------------------------------
+# python_guard_env
+# ---------------------------------------------------------------------------
+
+
+def test_guard_env_sets_project_root_resolved(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    env = python_guard_env(tmp_path / "proj")
+    assert env["_AGENT_PROJECT_ROOT"] == str((tmp_path / "proj").resolve())
+    assert env["PYTHONPATH"] == str(GUARD_DIR)
+    assert "_AGENT_BLOCK_SUBPROCESS" not in env
+
+
+def test_guard_env_prepends_to_existing_pythonpath(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "/orig/lib")
+    env = python_guard_env(tmp_path)
+    assert env["PYTHONPATH"] == str(GUARD_DIR) + os.pathsep + "/orig/lib"
+
+
+def test_guard_env_strict_blocks_subprocess(tmp_path):
+    assert python_guard_env(tmp_path, strict=True)["_AGENT_BLOCK_SUBPROCESS"] == "1"
+
+
+def test_guard_dir_contains_sitecustomize():
+    assert (GUARD_DIR / "sitecustomize.py").is_file()
+
+
+# ---------------------------------------------------------------------------
+# validate_command — pure function matrix (no subprocess)
+# ---------------------------------------------------------------------------
+
+ALLOWED = [
+    "cat local.txt",
+    "echo hi > local.log",
+    "echo hi 2>/dev/null",
+    "echo hi >> local.log",
+    "git status",
+    "git log --oneline",
+    "git commit -m \"fix: message with / slash\"",
+    "git remote get-url origin",
+    "git remote -v",
+    "git remote",
+    "node script.js",
+    "node --test",
+    "node --test tests/",
+    "python -c \"print(1)\"",
+    "python -m pytest",
+    "python3.12 -m pytest tests/",
+    "ls",
+    "ls src",
+    "ls .",
+    "grep -r pat .",
+    "npm test",
+    "npm run build",
+    "npm install",
+    "npx vitest run",
+    "npx tsc",
+    "npx vite build",
+    "npx playwright test",
+    "cat a && cat b",
+    "echo x | grep x",
+    "mkdir -p a/b",
+    "cat <<EOF",
+    "./mvnw -q",
+]
+
+DENIED = [
+    "cat ../proj-b/secret.txt",
+    "cat sub/../../proj-b/secret.txt",
+    "cat /abs/path",
+    "cat ~/x",
+    "ls ..",
+    "ls ../proj-b",
+    "cat x>../proj-b/y",          # redirect without spaces
+    "echo hi > ../proj-b/y",
+    "cat < ../proj-b/secret.txt",
+    "cat $(printf '../proj-b/secret.txt')",
+    "cat `printf ../proj-b/secret.txt`",
+    "git -C ../proj-b status",
+    "git -C sub status",           # -C rejected even for in-project targets
+    "git --git-dir=/abs/x status",
+    "git --git-dir=rel/x status",
+    "git --work-tree=../x status",
+    "git -c core.x=y status",
+    "git clone https://example.com/repo.git",
+    "git config user.name x",
+    "git remote add origin url",
+    "node -e \"console.log(1)\"",
+    "node --eval=console.log(1)",
+    "node -p \"1+1\"",
+    "grep --exclude-dir=../x pat .",
+    "npm --prefix=../proj-b install",
+    "python -S x.py",
+    "python -IS x.py",
+    "python3 -E -c \"print(1)\"",
+    "python3.12 -I x.py",
+    "cat \"unclosed",
+]
+
+
+@pytest.mark.parametrize("command", ALLOWED)
+def test_validate_command_allows(command, tmp_path):
+    assert validate_command(command, cwd=tmp_path, project_root=tmp_path) is None
+
+
+@pytest.mark.parametrize("command", DENIED)
+def test_validate_command_denies(command, tmp_path):
+    assert validate_command(command, cwd=tmp_path, project_root=tmp_path) is not None
+
+
+def test_validate_command_denies_absolute_path_to_sibling(tmp_path):
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    secret = (proj_b / "secret.txt").as_posix()  # forward slashes for bash parity
+    reason = validate_command(f"cat {secret}", cwd=proj_a, project_root=proj_a)
+    assert reason is not None
+
+
+def test_validate_command_allows_in_project_subdir(tmp_path):
+    proj = tmp_path / "proj"
+    (proj / "src" / "pkg").mkdir(parents=True)
+    assert validate_command("cat src/pkg/mod.py", cwd=proj, project_root=proj) is None
+    assert validate_command("cat pkg/mod.py", cwd=proj / "src", project_root=proj) is None
+
+
+# ---------------------------------------------------------------------------
+# sitecustomize runtime guard — real subprocesses
+# ---------------------------------------------------------------------------
+
+
+def test_guard_allows_project_and_temp_access(sandbox_dirs):
+    proj_a, _, fake_temp = sandbox_dirs
+    env = guarded_env(proj_a, fake_temp)
+    r = run_python(
+        "import tempfile, pathlib;"
+        "print(pathlib.Path('local.txt').read_text());"
+        "f = tempfile.NamedTemporaryFile(delete=False); f.write(b'x'); f.close();"
+        "print('tmp-ok')",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "local-data" in r.stdout and "tmp-ok" in r.stdout
+
+
+def test_guard_denies_read_outside_project(sandbox_dirs):
+    proj_a, _, fake_temp = sandbox_dirs
+    r = run_python("open('../proj-b/secret.txt').read()", cwd=proj_a, env=guarded_env(proj_a, fake_temp))
+    assert r.returncode != 0
+    assert "agent-guard" in r.stderr and "PermissionError" in r.stderr
+
+
+def test_guard_denies_write_outside_project(sandbox_dirs):
+    proj_a, proj_b, fake_temp = sandbox_dirs
+    r = run_python("open('../proj-b/evil.txt', 'w').write('x')", cwd=proj_a, env=guarded_env(proj_a, fake_temp))
+    assert r.returncode != 0
+    assert "agent-guard" in r.stderr
+    assert not (proj_b / "evil.txt").exists()
+
+
+def test_guard_denies_listdir_outside(sandbox_dirs):
+    proj_a, _, fake_temp = sandbox_dirs
+    env = guarded_env(proj_a, fake_temp)
+    r = run_python("import os; os.listdir('..')", cwd=proj_a, env=env)
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    # NOTE: os.stat emits no audit event in CPython 3.12, so metadata probing
+    # is not blocked; content reads are (see test_guard_denies_read_outside_project).
+
+
+def test_guard_denies_rename_across_projects(sandbox_dirs):
+    proj_a, proj_b, fake_temp = sandbox_dirs
+    r = run_python(
+        "import os; os.rename('local.txt', '../proj-b/moved.txt')",
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp),
+    )
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    assert not (proj_b / "moved.txt").exists()
+
+
+def test_guard_denies_copyfile_outside(sandbox_dirs):
+    proj_a, proj_b, fake_temp = sandbox_dirs
+    r = run_python(
+        "import shutil; shutil.copyfile('local.txt', '../proj-b/copy.txt')",
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp),
+    )
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    assert not (proj_b / "copy.txt").exists()
+
+
+def test_guard_blocks_ctypes_pty_and_os_system(sandbox_dirs):
+    proj_a, _, fake_temp = sandbox_dirs
+    env = guarded_env(proj_a, fake_temp)
+    r = run_python("import ctypes", cwd=proj_a, env=env)
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    r = run_python("import pty", cwd=proj_a, env=env)
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    r = run_python("import os; os.system('echo hi')", cwd=proj_a, env=env)
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    r = run_python("import os; os.execvp('echo', ['echo'])", cwd=proj_a, env=env)
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+
+
+def test_guard_strict_blocks_subprocess_import(sandbox_dirs):
+    proj_a, _, fake_temp = sandbox_dirs
+    r = run_python("import subprocess", cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True))
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    # Non-strict keeps subprocess importable (pytest plugins may need it).
+    r = run_python("import subprocess; print('ok')", cwd=proj_a, env=guarded_env(proj_a, fake_temp))
+    assert r.returncode == 0, r.stderr
+
+
+def test_guard_sets_dont_write_bytecode(sandbox_dirs):
+    proj_a, _, fake_temp = sandbox_dirs
+    r = run_python("import sys; print(sys.dont_write_bytecode)", cwd=proj_a, env=guarded_env(proj_a, fake_temp))
+    assert r.returncode == 0 and "True" in r.stdout
+
+
+def test_guard_noop_without_project_root(sandbox_dirs):
+    """Without _AGENT_PROJECT_ROOT the sitecustomize import is a no-op."""
+    proj_a, proj_b, fake_temp = sandbox_dirs
+    env = dict(os.environ)
+    env.pop("_AGENT_PROJECT_ROOT", None)
+    env.pop("_AGENT_BLOCK_SUBPROCESS", None)
+    env["PYTHONPATH"] = str(GUARD_DIR) + os.pathsep + env.get("PYTHONPATH", "")
+    r = run_python(
+        "import sys; print(sys.dont_write_bytecode); print(open('../proj-b/secret.txt').read())",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "False" in r.stdout and "secret-data" in r.stdout
+
+
+def test_guard_keeps_pytest_working(sandbox_dirs):
+    """python -m pytest must run under the guard (config/cache in project,
+    tmp_path in the temp write root, stdlib/site-packages readable)."""
+    proj_a, _, fake_temp = sandbox_dirs
+    (proj_a / "test_trivial.py").write_text(
+        "def test_ok(tmp_path):\n"
+        "    (tmp_path / 'f.txt').write_text('x')\n"
+        "    assert (tmp_path / 'f.txt').read_text() == 'x'\n",
+        encoding="utf-8",
+    )
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "test_trivial.py", "-q"],
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp),
+        capture_output=True, text=True, timeout=180,
+    )
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "1 passed" in r.stdout

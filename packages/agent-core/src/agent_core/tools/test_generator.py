@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from agent_core.paths import PathEscapeError, resolve_within
+
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
@@ -74,7 +76,10 @@ class TestGeneratorTool(Tool):
             return {"error": "issue_key and test_cases are required"}
 
         output_dir = params.get("output_dir", "tests/generated")
-        out_path = Path(context.project_fs_path) / output_dir
+        try:
+            out_path = resolve_within(context.project_fs_path, output_dir)
+        except PathEscapeError:
+            return {"error": f"Invalid output_dir: path escapes the project workspace: {output_dir!r}"}
         try:
             out_path.mkdir(parents=True, exist_ok=True)
         except OSError as e:

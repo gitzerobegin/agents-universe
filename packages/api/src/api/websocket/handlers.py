@@ -619,12 +619,14 @@ async def _handle_message(
                     tool_context.integration_settings[_setting_key] = _row[1]
 
             # Load project knowledge (after agent is known — agent frontmatter may filter)
+            from api.paths import FRAMEWORK_KNOWLEDGE_DIR
             project_context = await load_project_context(
                 project_id=project_id,
                 db_session=db,
                 cache=knowledge_cache,
                 knowledge_filter=agent_config.knowledge or None,
                 knowledge_dir=Path(fs_path) / "knowledge",
+                framework_knowledge_dir=FRAMEWORK_KNOWLEDGE_DIR,
             )
 
             # Load conversation history from DB (media_dir enables attachment rehydration)

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ..sandbox import python_guard_env, validate_command
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
@@ -65,6 +66,9 @@ def _build_env(context: ToolContext, *, extra: dict[str, str] | None = None) -> 
         path = env.get("PATH", "")
         if java_bin not in path.split(os.pathsep):
             env["PATH"] = java_bin + os.pathsep + path
+    # Arm the sitecustomize file-access guard for any Python this command
+    # (or its children) spawns. Inherits through the whole process tree.
+    env.update(python_guard_env(context.project_fs_path))
     if extra:
         env.update(extra)
     return env
@@ -112,7 +116,7 @@ _WRAPPER_COMMAND = re.compile(r"^\./(?:mvnw|gradlew)(?:\s|$)")
 
 # Blocklist patterns (additional safety net)
 _BLOCKED_PATTERNS = re.compile(
-    r"(rm\s+-rf|rm\s+-r|sudo|chmod\s+[0-7]*7|curl\s+|wget\s+|pip\s+install|apt-get|yum|-exec\b|xargs\b)"
+    r"(rm\s+-rf|rm\s+-r|sudo|chmod\s+[0-7]*7|curl\s+|wget\s+|pip\s+install|apt-get|yum|-exec\b|xargs\b|-delete\b)"
 )
 
 
@@ -121,7 +125,14 @@ class ShellTool(Tool):
     description = (
         "Run shell commands (bash) in a restricted environment. "
         "Allowed: git, ls, cat, grep, find, jq, echo, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
-        "Blocked: rm -rf, sudo, curl, wget, pip install. "
+        "All paths must stay inside the current project: absolute paths, '~', and '..' segments are rejected, "
+        "and redirection targets are validated the same way. "
+        "git supports common subcommands only (status/diff/log/show/add/commit/push/pull/fetch/checkout/switch/restore/branch/tag/stash/blame/rev-parse/ls-files/merge/init "
+        "plus read-only 'git remote'); -C, -c, --git-dir, --work-tree and --exec-path are not allowed. "
+        "python runs under a runtime file-access guard: scripts and 'python -m pytest' work normally, "
+        "but reading or writing files outside the project is denied; -S/-I/-E flags are rejected. "
+        "node does not support -e/--eval/-p/--print; write a script file and run it instead. "
+        "Blocked: rm -rf, sudo, curl, wget, pip install, find -delete. "
         "Secrets injected via env_refs are resolved server-side and never appear in returned output; "
         "the command fails without running if any referenced secret is missing."
     )
@@ -180,21 +191,7 @@ class ShellTool(Tool):
         if not 1 <= timeout_value <= _MAX_TIMEOUT:
             return {"error": f"timeout_seconds must be between 1 and {_MAX_TIMEOUT}"}
 
-        # Block absolute paths outside the project for file-reading commands
-        _FILE_CMDS = {"cat", "grep", "find", "head", "tail", "wc", "diff", "cp", "mv"}
-        if first_token in _FILE_CMDS:
-            for tok in tokens[1:]:
-                if tok.startswith("/") or tok.startswith("~"):
-                    # Allow /dev/null and common safe paths
-                    if tok in ("/dev/null", "-", "."):
-                        continue
-                    return {"error": f"Absolute path {tok!r} is not allowed. Use paths relative to the project directory."}
-
-        # Block find / and find ~ which scan the whole filesystem
-        if first_token == "find" and re.search(r"find\s+[/~]", command):
-            return {"error": "find with / or ~ path is blocked. Search within the project directory instead (e.g. find . ...)."}
-
-        # Resolve working directory
+        # Resolve working directory (must stay inside the project)
         cwd = context.project_fs_path
         if params.get("cwd"):
             base = Path(context.project_fs_path).resolve()
@@ -202,6 +199,14 @@ class ShellTool(Tool):
             if not cwd_path.is_relative_to(base):
                 return {"error": "Working directory must be within project scope"}
             cwd = str(cwd_path)
+
+        # Token-level path/command validation against cross-project escape
+        # ('..' segments, absolute paths, redirects, git -C/--git-dir, etc.).
+        reject_reason = validate_command(
+            command, cwd=Path(cwd), project_root=Path(context.project_fs_path)
+        )
+        if reject_reason:
+            return {"error": f"Command blocked for safety: {reject_reason}"}
 
         # Resolve vault secrets into the subprocess env BEFORE any side effects
         # (npm install) — a command with missing refs must never run, even

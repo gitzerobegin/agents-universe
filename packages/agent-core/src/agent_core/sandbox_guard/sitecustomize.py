@@ -1,0 +1,217 @@
+"""Runtime file-access guard, auto-imported by Python at interpreter startup.
+
+This directory is prepended to PYTHONPATH by ``agent_core.sandbox.python_guard_env``
+for every Python subprocess spawned through the shell tool (and later the
+code_executor). The guard is armed ONLY when the ``_AGENT_PROJECT_ROOT`` env var
+is set; without it this module is a no-op so unrelated Python runs are unaffected.
+
+Zero-dependency and self-contained on purpose: it must not import agent_core
+(the child interpreter may not have it on sys.path).
+
+Root sets (computed in-process):
+  - write roots = the project workspace + the system temp dir (pytest tmp_path,
+    pip/npm scratch). TEMP/TMP/TMPDIR are intentionally NOT modified.
+  - read roots  = write roots + Python installation dirs (sys.base_prefix,
+    sys.prefix, site-packages) so stdlib/3rd-party imports and
+    ``python -m pytest`` keep working.
+
+Enforcement is a CPython audit hook (``sys.addaudithook``), which user code
+cannot remove. Denials raise PermissionError with an ``[agent-guard]`` prefix
+so the calling LLM agent understands the rejection is expected sandbox behavior.
+Blocked imports raise ImportError (pytest's optional colorama import tolerates
+exactly that, so ``python -m pytest`` keeps working even on Windows).
+
+Residual risks (accepted, defense-in-depth only):
+  - Non-Python commands spawned via ``subprocess`` from guarded Python are not
+    covered in non-strict mode (strict mode, ``_AGENT_BLOCK_SUBPROCESS=1``,
+    blocks the subprocess import itself).
+  - ``os.posix_spawn``/``os.spawn*`` and fd-inherited operations are not hooked.
+  - ``os.stat``/``os.lstat``/``os.access``/``os.readlink`` emit NO audit events
+    in CPython 3.12 (verified on Linux and Windows despite the docs table), so
+    pure metadata/existence probing of outside paths is not blocked. File
+    content reads still are — every read goes through the hooked ``open``.
+  - Node.js has no equivalent runtime hook; node scripts can still read ``../``.
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+_ROOT_ENV = "_AGENT_PROJECT_ROOT"
+_BLOCK_SUBPROCESS_ENV = "_AGENT_BLOCK_SUBPROCESS"
+
+_project_root = os.environ.get(_ROOT_ENV)
+
+if _project_root:
+    import site
+    import tempfile
+    import threading
+
+    def _canon(p: str) -> str:
+        """normcase(realpath(p)) — inline copy of agent_core.paths.canonical."""
+        return os.path.normcase(os.path.realpath(p))
+
+    def _collect_roots() -> tuple[frozenset, frozenset]:
+        write = {_canon(_project_root), _canon(tempfile.gettempdir())}
+        read = set(write)
+        # This guard's own directory is prepended to PYTHONPATH; the import
+        # machinery stats it on every post-hook import, so it must be readable.
+        read.add(_canon(os.path.dirname(os.path.abspath(__file__))))
+        for cand in (sys.base_prefix, sys.prefix):
+            try:
+                read.add(_canon(cand))
+            except Exception:
+                pass
+        candidates: list[str] = []
+        try:
+            candidates.extend(site.getsitepackages())
+        except Exception:
+            pass  # some venvs raise for virtualenv-created interpreters
+        try:
+            candidates.append(site.getusersitepackages())
+        except Exception:
+            pass
+        for cand in candidates:
+            try:
+                read.add(_canon(cand))
+            except Exception:
+                pass
+        return frozenset(write), frozenset(read)
+
+    _WRITE_ROOTS, _READ_ROOTS = _collect_roots()
+
+    # Never write .pyc bytecode: site-packages are read roots only, so a
+    # bytecode write there would trip the guard itself.
+    sys.dont_write_bytecode = True
+
+    _BLOCKED_IMPORTS = frozenset({"ctypes", "_ctypes", "pty"})
+    if os.environ.get(_BLOCK_SUBPROCESS_ENV) == "1":
+        _BLOCKED_IMPORTS = _BLOCKED_IMPORTS | {"subprocess"}
+
+    # Reentrancy guard: canonicalizing a path may itself trigger audited
+    # syscalls (e.g. realpath's lstat on Linux). Those inner events must not
+    # be re-checked — the parent components of a legitimate in-project path
+    # are outside the read roots and would otherwise be denied.
+    _local = threading.local()
+
+    _O_WRITE_MASK = 0
+    for _flag in ("O_WRONLY", "O_RDWR", "O_TRUNC", "O_CREAT", "O_APPEND"):
+        _O_WRITE_MASK |= getattr(os, _flag, 0)
+
+    # Write-class events: every path argument must stay in the write roots.
+    _WRITE_ONE_PATH = frozenset({
+        "os.remove", "os.unlink", "os.mkdir", "os.rmdir", "os.chmod", "os.utime",
+    })
+    _WRITE_TWO_PATHS = frozenset({
+        "os.rename", "os.replace", "os.link", "os.symlink", "shutil.copyfile",
+    })
+    # Read-class events: the path argument must stay in the read roots.
+    # NOTE: os.stat/os.access/os.readlink currently emit no audit events in
+    # CPython 3.12; they are listed anyway in case a future version adds them.
+    _READ_ONE_PATH = frozenset({
+        "os.listdir", "os.scandir", "os.stat", "os.access", "os.chdir",
+        "os.readlink", "os.walk",
+    })
+
+    def _deny(action: str, path) -> None:
+        raise PermissionError(
+            f"[agent-guard] {action} access outside project sandbox: {path}"
+        )
+
+    def _is_within(roots: frozenset, canon_path: str) -> bool:
+        for root in roots:
+            if canon_path == root or canon_path.startswith(root + os.sep):
+                return True
+        return False
+
+    def _check(action: str, path, roots: frozenset) -> None:
+        # Defensive: only str/bytes path arguments are checked; anything else
+        # (fd ints, None) is skipped so exotic-but-legitimate calls keep working.
+        if isinstance(path, bytes):
+            try:
+                path = os.fsdecode(path)
+            except Exception:
+                return
+        if not isinstance(path, str):
+            return
+        # The Windows null device (any spelling) is not a real file; tools like
+        # pytest open it for write. Realpath would map it outside every root.
+        base = path.rstrip("\\/").rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+        if path == os.devnull or base.lower() == "nul":
+            return
+        try:
+            if not os.path.isabs(path):
+                path = os.path.join(os.getcwd(), path)
+            canon = _canon(path)
+        except Exception:
+            _deny(action, path)  # resolution failed — fail closed
+        if not _is_within(roots, canon):
+            _deny(action, path)
+
+    def _audit_hook(event: str, args: tuple) -> None:
+        if getattr(_local, "busy", False):
+            return
+        _local.busy = True
+        try:
+            _dispatch(event, args)
+        finally:
+            _local.busy = False
+
+    def _dispatch(event: str, args: tuple) -> None:
+        if event == "open":
+            if not args:
+                return
+            padded = list(args) + [None, None]
+            path, mode, flags = padded[0], padded[1], padded[2]
+            if path is None or isinstance(path, int):
+                return  # fd-based open — nothing to check
+            writing = False
+            if isinstance(flags, int) and flags & _O_WRITE_MASK:
+                writing = True
+            if isinstance(mode, str) and any(c in mode for c in "wax+"):
+                writing = True
+            if writing:
+                _check("write", path, _WRITE_ROOTS)
+            else:
+                _check("read", path, _READ_ROOTS)
+            return
+
+        if event in ("os.system", "os.exec"):
+            raise PermissionError(
+                f"[agent-guard] {event} is blocked in the agent sandbox; "
+                "use the shell tool instead"
+            )
+
+        if event == "import":
+            name = args[0] if args else None
+            if isinstance(name, str) and name.split(".", 1)[0] in _BLOCKED_IMPORTS:
+                raise ImportError(
+                    f"[agent-guard] import of {name.split('.', 1)[0]!r} is "
+                    "blocked in the agent sandbox"
+                )
+            return
+
+        if event in _WRITE_ONE_PATH:
+            if args:
+                _check("write", args[0], _WRITE_ROOTS)
+            return
+
+        if event in _WRITE_TWO_PATHS:
+            if len(args) >= 2:
+                _check("write", args[0], _WRITE_ROOTS)
+                _check("write", args[1], _WRITE_ROOTS)
+            return
+
+        if event == "os.truncate":
+            # Audit signature varies by call form ((fd, path) vs (path,));
+            # check every str/bytes argument, skip fd ints / None.
+            for arg in args:
+                _check("write", arg, _WRITE_ROOTS)
+            return
+
+        if event in _READ_ONE_PATH:
+            if args:
+                _check("read", args[0], _READ_ROOTS)
+            return
+
+    sys.addaudithook(_audit_hook)

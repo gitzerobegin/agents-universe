@@ -29,6 +29,9 @@ PACKAGE_ROOT = _find_package_root()
 AGENTS_DIR = PACKAGE_ROOT / "agents"
 WORKFLOWS_DIR = PACKAGE_ROOT / "workflows"
 KNOWLEDGE_TEMPLATE_DIR = PACKAGE_ROOT / "knowledge" / "_template"
+# Framework (global) knowledge directory — same directory the indexer scans
+# via `python -m agent_core.knowledge.index --global-dir ./knowledge`.
+FRAMEWORK_KNOWLEDGE_DIR = PACKAGE_ROOT / "knowledge"
 
 _settings = get_settings()
 if not _settings.projects_root:

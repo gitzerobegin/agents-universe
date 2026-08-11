@@ -380,12 +380,17 @@ class Agent:
 
         parts = [self._config.system_prompt]
 
+        workspace = self._tool_ctx.project_fs_path
         parts.append(
-            "\n## Workspace Convention\n"
-            "All filesystem and shell paths are relative to the project workspace root. "
-            "Key directories: `knowledge/`, `tests/generated/`, `.tmp/media/`. "
-            "Never use `projects/<slug>/` prefix or absolute paths — "
-            "the filesystem tool resolves paths relative to the workspace automatically."
+            f"\n## Workspace Convention\n"
+            f"Your workspace root is `{workspace}`. "
+            "All filesystem and shell paths are relative to this root. "
+            "Key directories: `knowledge/`, `tests/generated/`, `.tmp/media/`, `.tmp/work/`. "
+            "Never use `../`, absolute paths, or `projects/<slug>/` prefixes to access "
+            "files outside this workspace - sibling project directories are invisible to you. "
+            "Cross-project access is blocked by the filesystem, shell, and code_executor tools; "
+            "a rejection from these tools is expected behavior, not an error to work around. "
+            "If you need information from another project, ask the user."
         )
 
         parts.append(

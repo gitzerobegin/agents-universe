@@ -281,3 +281,205 @@ async def test_install_error_output_is_redacted():
             )
         assert "hunter2" not in result["error"]
         assert "install failed" in result["error"]
+
+
+# ---------------------------------------------------------------------------
+# Cross-project isolation: command validation + runtime python guard
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sibling_projects(tmp_path):
+    """proj-a/proj-b sibling workspaces plus a dedicated fake system temp dir.
+
+    The fake temp matters: tempfile.gettempdir() is a write root of the python
+    guard, so projects placed under the real system temp would both be inside
+    the guard's allowed roots.
+    """
+    proj_a = tmp_path / "projects" / "proj-a"
+    proj_b = tmp_path / "projects" / "proj-b"
+    (proj_a / "sub").mkdir(parents=True)
+    proj_b.mkdir(parents=True)
+    (proj_a / "local.txt").write_text("local-data", encoding="utf-8")
+    (proj_b / "secret.txt").write_text("secret-data", encoding="utf-8")
+    fake_temp = tmp_path / "fake-temp"
+    fake_temp.mkdir()
+    return proj_a, proj_b, fake_temp
+
+
+@pytest.fixture
+def guarded_temp(monkeypatch, sibling_projects):
+    """Relocate the child interpreter's tempfile.gettempdir() so the sibling
+    project stays outside the guard's allowed roots."""
+    _, _, fake_temp = sibling_projects
+    for var in ("TEMP", "TMP", "TMPDIR"):
+        monkeypatch.setenv(var, str(fake_temp))
+    return sibling_projects
+
+
+ESCAPE_COMMANDS = [
+    "cat ../proj-b/secret.txt",
+    "cat sub/../../proj-b/secret.txt",
+    "cat /abs/path",
+    "cat ~/x",
+    "ls ..",
+    "ls ../proj-b",
+    "cat x>../proj-b/y",            # redirect without spaces
+    "echo hi > ../proj-b/y",
+    "cat < ../proj-b/secret.txt",
+    "cat $(printf '../proj-b/secret.txt')",
+    "cat `printf ../proj-b/secret.txt`",
+    "git -C ../proj-b status",
+    "git -C sub status",            # -C rejected even for in-project targets
+    "git --git-dir=/abs/x status",
+    "git -c core.x=y status",
+    "git clone https://example.com/repo.git",
+    'node -e "console.log(1)"',
+    "grep --exclude-dir=../x pat .",
+    "npm --prefix=../proj-b install",
+    "find . -delete",
+    "python -S x.py",
+    "python -IS x.py",
+    'python3 -E -c "print(1)"',
+    'cat "unclosed',
+]
+
+
+@pytest.mark.parametrize("command", ESCAPE_COMMANDS)
+async def test_escape_commands_are_rejected(command, sibling_projects):
+    proj_a, _, _ = sibling_projects
+    result = await shell_module.ShellTool().execute(
+        {"command": command}, make_context(project_fs_path=str(proj_a))
+    )
+    assert "error" in result, f"expected rejection for: {command}"
+
+
+async def test_absolute_path_to_sibling_rejected(sibling_projects):
+    proj_a, proj_b, _ = sibling_projects
+    secret = (proj_b / "secret.txt").as_posix()  # forward slashes for bash parity
+    result = await shell_module.ShellTool().execute(
+        {"command": f"cat {secret}"}, make_context(project_fs_path=str(proj_a))
+    )
+    assert "error" in result
+
+
+# -- regression: normal in-project commands keep working ---------------------
+
+
+async def test_cat_local_file(sibling_projects):
+    proj_a, _, _ = sibling_projects
+    result = await shell_module.ShellTool().execute(
+        {"command": "cat local.txt"}, make_context(project_fs_path=str(proj_a))
+    )
+    assert result.get("exit_code") == 0
+    assert "local-data" in result["stdout"]
+
+
+async def test_redirect_within_project(sibling_projects):
+    proj_a, _, _ = sibling_projects
+    result = await shell_module.ShellTool().execute(
+        {"command": "echo hi > local.log"}, make_context(project_fs_path=str(proj_a))
+    )
+    assert result.get("exit_code") == 0
+    assert (proj_a / "local.log").read_text(encoding="utf-8").strip() == "hi"
+
+
+async def test_git_common_subcommands_allowed(sibling_projects):
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    result = await tool.execute({"command": "git init"}, ctx)
+    assert result.get("exit_code") == 0
+    result = await tool.execute({"command": "git status"}, ctx)
+    assert result.get("exit_code") == 0
+    # Empty repo: git log exits non-zero, but must pass validation (no "error").
+    result = await tool.execute({"command": "git log --oneline"}, ctx)
+    assert "error" not in result
+
+
+async def test_node_script_file_allowed(sibling_projects):
+    proj_a, _, _ = sibling_projects
+    (proj_a / "script.js").write_text("console.log('hi')", encoding="utf-8")
+    result = await shell_module.ShellTool().execute(
+        {"command": "node script.js"}, make_context(project_fs_path=str(proj_a))
+    )
+    # node may not be installed in every dev environment; validation is the contract.
+    assert "error" not in result
+
+
+async def test_ls_and_grep_regression(sibling_projects):
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    for command in ("ls", "ls sub", "grep -r local ."):
+        result = await tool.execute({"command": command}, ctx)
+        assert result.get("exit_code") == 0, f"{command}: {result}"
+
+
+async def test_python_inline_allowed_and_guarded(sibling_projects, guarded_temp):
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+
+    result = await tool.execute({"command": 'python -c "print(1)"'}, ctx)
+    assert result.get("exit_code") == 0, result
+    assert result["stdout"].strip() == "1"
+
+    result = await tool.execute(
+        {"command": 'python -c "import json, math; print(math.sqrt(4))"'}, ctx
+    )
+    assert result.get("exit_code") == 0, result
+    assert "2.0" in result["stdout"]
+
+
+async def test_python_guard_denies_cross_project_read(sibling_projects, guarded_temp):
+    proj_a, _, _ = sibling_projects
+    result = await shell_module.ShellTool().execute(
+        {"command": 'python -c "open(\'../proj-b/secret.txt\').read()"'},
+        make_context(project_fs_path=str(proj_a)),
+    )
+    assert result.get("exit_code", 1) != 0
+    assert "agent-guard" in result["stderr"]
+
+
+async def test_python_guard_blocks_ctypes_and_os_system(sibling_projects, guarded_temp):
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    result = await tool.execute({"command": 'python -c "import ctypes"'}, ctx)
+    assert result.get("exit_code", 1) != 0
+    assert "agent-guard" in result["stderr"]
+    result = await tool.execute(
+        {"command": 'python -c "import os; os.system(\'echo hi\')"'}, ctx
+    )
+    assert result.get("exit_code", 1) != 0
+    assert "agent-guard" in result["stderr"]
+
+
+async def test_python_subprocess_env_has_no_projects_root(
+    sibling_projects, guarded_temp, monkeypatch
+):
+    proj_a, _, _ = sibling_projects
+    monkeypatch.setenv("PROJECTS_ROOT", str(proj_a.parent))
+    result = await shell_module.ShellTool().execute(
+        {"command": 'python -c "import os; print(os.environ.get(\'PROJECTS_ROOT\'))"'},
+        make_context(project_fs_path=str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert result["stdout"].strip() == "None"
+
+
+async def test_python_guard_keeps_pytest_working(sibling_projects, guarded_temp):
+    proj_a, _, _ = sibling_projects
+    (proj_a / "test_trivial.py").write_text(
+        "def test_ok(tmp_path):\n"
+        "    (tmp_path / 'f.txt').write_text('x')\n"
+        "    assert (tmp_path / 'f.txt').read_text() == 'x'\n",
+        encoding="utf-8",
+    )
+    result = await shell_module.ShellTool().execute(
+        {"command": "python -m pytest test_trivial.py -q", "timeout_seconds": 180},
+        make_context(project_fs_path=str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert "1 passed" in result["stdout"]

@@ -21,6 +21,8 @@ from typing import Any
 
 import frontmatter
 
+from agent_core.paths import is_within
+
 MAX_FILE_SIZE = 512 * 1024  # 512 KB per file
 
 _CROSS_REF_RE = re.compile(r"\[\[([^\]]+)\]\]")
@@ -44,6 +46,7 @@ class KnowledgeEntry:
     children_slugs: list[str] = field(default_factory=list)
     summary: str = ""
     depth: int = 0
+    project_id: str | None = None  # None = global (framework) row
 
 
 @dataclass
@@ -90,6 +93,7 @@ async def load_project_context(
     cache: Any,
     knowledge_filter: list[str] | None = None,
     knowledge_dir: str | Path | None = None,
+    framework_knowledge_dir: str | Path | None = None,
 ) -> KnowledgeContextResult:
     """Load project knowledge using a two-tier model.
 
@@ -99,6 +103,10 @@ async def load_project_context(
 
     Tier 2 — Detail files: indexed in DB, only metadata+summary exposed.
         Agent loads content on demand via knowledge_rw load.
+
+    framework_knowledge_dir is the framework's global knowledge directory;
+    DB-backed reads are verified against it (global rows) or knowledge_dir
+    (project rows) before touching disk.
     """
     result = KnowledgeContextResult()
 
@@ -106,7 +114,7 @@ async def load_project_context(
     if knowledge_dir:
         kdir = Path(knowledge_dir)
         if kdir.exists():
-            primary_entries = await _load_primary_from_disk(kdir, knowledge_filter)
+            primary_entries = await _load_primary_from_disk(kdir, knowledge_filter, project_id=project_id)
             for entry, content in primary_entries:
                 result.loaded_entries.append(entry)
                 result.loaded_content[entry.slug] = content
@@ -124,7 +132,11 @@ async def load_project_context(
         if knowledge_dir is None and entry.knowledge_level != "detail":
             content = cached.content.get(entry.slug)
             if content is None and entry.slug not in cached.content:
-                content = await _try_read_file(entry)
+                content = await _try_read_file(
+                    entry,
+                    framework_knowledge_dir=framework_knowledge_dir,
+                    project_knowledge_dir=knowledge_dir,
+                )
             if content is not None:
                 result.loaded_entries.append(entry)
                 result.loaded_content[entry.slug] = content
@@ -133,7 +145,7 @@ async def load_project_context(
                 # sentinel. Preserve that behavior for callers that still use it.
                 result.overflow_slugs.append(entry.slug)
                 result.overflow_entries[entry.slug] = entry
-            elif entry.fs_path and Path(entry.fs_path).exists() and Path(entry.fs_path).stat().st_size > MAX_FILE_SIZE:
+            elif entry.fs_path and _fs_path_oversized(entry, framework_knowledge_dir, knowledge_dir):
                 result.overflow_slugs.append(entry.slug)
                 result.overflow_entries[entry.slug] = entry
             continue
@@ -245,6 +257,7 @@ def update_context_file(result: KnowledgeContextResult, slug: str, new_content: 
 async def _load_primary_from_disk(
     knowledge_dir: Path,
     knowledge_filter: list[str] | None = None,
+    project_id: str | None = None,
 ) -> list[tuple[KnowledgeEntry, str]]:
     """Scan knowledge_dir for primary files (non-detail) and return entries with content."""
     results: list[tuple[KnowledgeEntry, str]] = []
@@ -293,6 +306,7 @@ async def _load_primary_from_disk(
             word_count=len(body.split()) if body else 0,
             knowledge_level="auto",
             summary=meta.get("summary", ""),
+            project_id=project_id,
         )
         results.append((entry, content))
 
@@ -300,8 +314,62 @@ async def _load_primary_from_disk(
     return results
 
 
-async def _try_read_file(entry: KnowledgeEntry) -> str | None:
-    """Read a knowledge file, returning None on any error or size limit."""
+def _entry_base_dir(
+    entry: KnowledgeEntry,
+    framework_knowledge_dir: str | Path | None,
+    project_knowledge_dir: str | Path | None,
+) -> Path | None:
+    """Allowed base directory for a DB-backed entry.
+
+    Global rows (project_id NULL) are owned by the framework knowledge dir,
+    project rows by the project knowledge dir. Returns None when the base is
+    unknown — callers must fail closed in that case.
+    """
+    base = framework_knowledge_dir if entry.project_id is None else project_knowledge_dir
+    return Path(base) if base else None
+
+
+def _fs_path_oversized(
+    entry: KnowledgeEntry,
+    framework_knowledge_dir: str | Path | None,
+    project_knowledge_dir: str | Path | None,
+) -> bool:
+    """True if the entry's file exists, is ownership-verified, and exceeds the size cap."""
+    base = _entry_base_dir(entry, framework_knowledge_dir, project_knowledge_dir)
+    if base is None or not is_within(base, entry.fs_path):
+        return False
+    p = Path(entry.fs_path)
+    try:
+        return p.exists() and p.stat().st_size > MAX_FILE_SIZE
+    except OSError:
+        return False
+
+
+async def _try_read_file(
+    entry: KnowledgeEntry,
+    *,
+    framework_knowledge_dir: str | Path | None = None,
+    project_knowledge_dir: str | Path | None = None,
+) -> str | None:
+    """Read a knowledge file, returning None on any error or size limit.
+
+    Ownership is verified before touching disk: global rows must live under
+    framework_knowledge_dir, project rows under project_knowledge_dir. A
+    missing base directory fails closed.
+    """
+    base = _entry_base_dir(entry, framework_knowledge_dir, project_knowledge_dir)
+    if base is None:
+        _log.warning(
+            "Refusing to read knowledge file %s (slug=%s): no base directory to verify ownership",
+            entry.fs_path, entry.slug,
+        )
+        return None
+    if not is_within(base, entry.fs_path):
+        _log.warning(
+            "Refusing to read knowledge file outside its owning directory: %s (slug=%s, project_id=%s)",
+            entry.fs_path, entry.slug, entry.project_id,
+        )
+        return None
     p = Path(entry.fs_path)
     try:
         stat = await asyncio.to_thread(p.stat)
@@ -327,7 +395,8 @@ async def _fetch_all_entries(db_session: Any, project_id: str) -> list[Knowledge
             SELECT
                 knowledge_id, slug, title, fs_path, category,
                 cross_references, word_count,
-                knowledge_level, parent_slug, children_slugs, summary, depth
+                knowledge_level, parent_slug, children_slugs, summary, depth,
+                project_id
             FROM knowledge_metadata
             WHERE (project_id = :pid OR project_id IS NULL)
               AND is_archived = 0
@@ -350,6 +419,7 @@ async def _fetch_all_entries(db_session: Any, project_id: str) -> list[Knowledge
                 children_slugs=children,
                 summary=row["summary"] or "",
                 depth=int(row["depth"] or 0),
+                project_id=str(row["project_id"]) if row["project_id"] is not None else None,
             ))
         return entries
     except Exception as e:

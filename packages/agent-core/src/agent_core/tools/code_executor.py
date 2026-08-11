@@ -1,20 +1,37 @@
-"""Code executor tool — sandboxed Python/Bash subprocess with 30s timeout."""
+"""Code executor tool - sandboxed Python/Bash subprocess with 30s timeout.
+
+Python code runs under a file-access audit-hook guard (agent_core.sandbox_guard)
+that restricts reads/writes to the project directory.  Bash code is validated
+line-by-line against the same path rules as the shell tool.  The working
+directory and scratch files live inside the project (.tmp/work/) so the guard
+covers them; no TEMP/TMP/TMPDIR injection.
+"""
 from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
+import shutil
 import sys
-import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
+from ..sandbox import python_guard_env, validate_command
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
 _TIMEOUT = 30
 _MAX_OUTPUT = 20_000
+
+# Bash control-structure keywords whose lines are skipped during validation.
+_BASH_CONTROL = frozenset({
+    "if", "then", "else", "elif", "fi", "for", "do", "done",
+    "while", "until", "case", "esac", "function", "select", "in",
+    "{", "}", "!",
+})
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_HEREDOC_RE = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
 
 
 class CodeExecutorTool(Tool):
@@ -22,11 +39,12 @@ class CodeExecutorTool(Tool):
     description = (
         "Execute Python or Bash code in a sandboxed subprocess. "
         "30 second timeout. No network access. "
-        "The working directory is the project root, so code can read and write "
-        "project files via relative paths. The project root is also available "
-        "as the PROJECT_DIR environment variable. "
-        "For image output, write PNG files to the path in OUTPUT_DIR env var "
-        "(e.g., $OUTPUT_DIR/output_0.png, $OUTPUT_DIR/output_1.png)."
+        "Python code runs under a file-access guard that restricts reads/writes to "
+        "the project directory; cross-project access via ../ or absolute paths is blocked. "
+        "The working directory is the project root, available as the PROJECT_DIR env var. "
+        "For image output, write PNG files to OUTPUT_DIR env var "
+        "(e.g., $OUTPUT_DIR/output_0.png, $OUTPUT_DIR/output_1.png). "
+        "Bash mode is for in-project data processing; use the shell tool for external commands."
     )
     parameters = {
         "type": "object",
@@ -57,38 +75,63 @@ class CodeExecutorTool(Tool):
         if language == "bash" and self._BLOCKED_BASH.search(code):
             return {"error": "Bash code_executor is for data processing only. Use the shell tool for external commands."}
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            output_dir = os.path.join(tmpdir, "output")
-            os.makedirs(output_dir)
+        project_cwd = Path(context.project_fs_path)
+
+        # Validate bash code for path escapes before spawning.  Command
+        # substitution is allowed here (unlike the shell tool) because it is
+        # common in data-processing snippets and _BLOCKED_BASH already strips
+        # the external commands that could abuse it.
+        if language == "bash":
+            reason = self._validate_bash(code, project_cwd)
+            if reason:
+                return {"error": reason}
+
+        # Scratch directory inside the project (.tmp/work/) so the Python
+        # file-access guard covers script files and image outputs.  Cleaned up
+        # in finally.  No TEMP/TMP/TMPDIR injection - the user explicitly
+        # requested the temp dir stay inside the project.
+        work_dir = project_cwd / ".tmp" / "work" / f"code-{uuid.uuid4().hex[:8]}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            output_dir = work_dir / "output"
+            output_dir.mkdir(exist_ok=True)
 
             if language == "python":
-                code_file = os.path.join(tmpdir, "script.py")
-                Path(code_file).write_text(code, encoding="utf-8")
-                cmd = [sys.executable, code_file]
+                code_file = work_dir / "script.py"
+                code_file.write_text(code, encoding="utf-8")
+                cmd = [sys.executable, str(code_file)]
             else:
-                code_file = os.path.join(tmpdir, "script.sh")
-                Path(code_file).write_text(code, encoding="utf-8")
-                cmd = ["bash", code_file]
+                # Bash: pipe code via stdin to avoid Windows path issues
+                # (MSYS2 bash can't open C:/... script paths passed as args).
+                cmd = ["bash", "-s"]
 
-            # Run with the project root as cwd so code can access project files.
-            # The temp dir is still used for the script file and image outputs.
-            # Use safe_env() so SECRET_KEY, DB connection strings, etc. are not
-            # exposed to LLM-generated code.
-            project_cwd = context.project_fs_path
+            # safe_env() strips SECRET_KEY, DB connection strings, etc.
+            # python_guard_env arms the sitecustomize audit hook in the child
+            # (strict=True blocks import subprocess/pty, matching the
+            # _BLOCKED_IMPORTS regex above as a second layer).
+            extra: dict[str, str] = {
+                "HOME": str(work_dir),
+                "OUTPUT_DIR": str(output_dir),
+                "PROJECT_DIR": str(project_cwd),
+            }
+            if language == "python":
+                extra.update(python_guard_env(project_cwd, strict=True))
+
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
+                    stdin=asyncio.subprocess.PIPE if language == "bash" else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    cwd=project_cwd,
-                    env=context.safe_env(extra={
-                        "HOME": tmpdir,
-                        "TMPDIR": tmpdir,
-                        "OUTPUT_DIR": output_dir,
-                        "PROJECT_DIR": project_cwd,
-                    }),
+                    cwd=str(project_cwd),
+                    env=context.safe_env(extra=extra),
                 )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_TIMEOUT)
+                if language == "bash":
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(input=code.encode("utf-8")), timeout=_TIMEOUT
+                    )
+                else:
+                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_TIMEOUT)
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
@@ -105,20 +148,19 @@ class CodeExecutorTool(Tool):
                              proc.returncode, language, stderr_text[:500])
 
             # Check for image outputs in the isolated output directory
-            images = []
+            images: list[dict[str, str]] = []
             media_path = Path(context.conversation_media_dir)
             media_path.mkdir(parents=True, exist_ok=True)
-            for img_file in sorted(Path(output_dir).glob("*.png")):
+            for img_file in sorted(output_dir.glob("*.png")):
                 dest = media_path / f"code_{img_file.name}"
                 try:
-                    import shutil
                     shutil.move(str(img_file), str(dest))
                 except OSError:
                     continue
                 rel = f"/api/media/{context.project_id}/{context.conversation_id}/{dest.name}"
                 images.append({"id": dest.stem, "url": rel, "alt": f"Code output: {img_file.name}", "path": str(dest)})
 
-            result = {
+            result: dict[str, Any] = {
                 "stdout": stdout_text,
                 "stderr": stderr_text,
                 "exit_code": proc.returncode,
@@ -126,3 +168,49 @@ class CodeExecutorTool(Tool):
             if images:
                 result["images"] = images
             return result
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Bash validation
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_bash(code: str, project_root: Path) -> str | None:
+        """Best-effort line-by-line path-escape check for bash scripts.
+
+        Skips comments, control-structure keywords, variable assignments, and
+        heredoc bodies.  Command substitution is allowed (the _BLOCKED_BASH
+        regex already strips external commands that could abuse it); the
+        remaining path tokens are checked by validate_command.
+        """
+        in_heredoc = False
+        heredoc_delim: str | None = None
+        for line_num, line in enumerate(code.splitlines(), 1):
+            if in_heredoc:
+                if line.strip() == heredoc_delim:
+                    in_heredoc = False
+                    heredoc_delim = None
+                continue
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            # Detect heredoc start to skip body lines on subsequent iterations.
+            m = _HEREDOC_RE.search(stripped)
+            if m:
+                heredoc_delim = m.group(1)
+                in_heredoc = True
+            first_word = stripped.split()[0].rstrip(";")
+            if first_word in _BASH_CONTROL:
+                continue
+            if _ASSIGN_RE.match(stripped):
+                continue
+            reason = validate_command(
+                stripped,
+                cwd=project_root,
+                project_root=project_root,
+                allow_substitution=True,
+            )
+            if reason:
+                return f"Line {line_num}: {reason}\n  -> {stripped}"
+        return None
