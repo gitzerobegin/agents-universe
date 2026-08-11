@@ -15,6 +15,10 @@ _log = logging.getLogger(__name__)
 
 class TestGeneratorTool(Tool):
     name = "test_generator"
+    prompt_hint = (
+        "Turn structured test case designs into executable Playwright .spec.ts files "
+        "under tests/generated/ — do not hand-write spec files when this is available."
+    )
     description = (
         "Generate Playwright .spec.ts test files from structured test case designs. "
         "Creates executable test scripts in the project's tests/generated/ directory."

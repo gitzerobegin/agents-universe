@@ -13,6 +13,11 @@ class PlannerTool(Tool):
     to switch into Task mode — it doesn't call an external service."""
 
     name = "plan_task"
+    prompt_hint = (
+        "Required before multi-step or implementation work: break the goal into small "
+        "tasks, each with a concrete verification method. Skip it for simple Q&A or "
+        "single-step requests."
+    )
     description = (
         "Break a complex goal into an ordered list of small, independently verifiable tasks. "
         "Call this when the user's request involves 3 or more distinct actions, "

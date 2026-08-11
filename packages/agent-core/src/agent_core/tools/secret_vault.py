@@ -20,6 +20,11 @@ _log = logging.getLogger(__name__)
 
 class SecretVaultTool(Tool):
 
+    prompt_hint = (
+        "Manage the user's personal key vault (list/save/delete); it never returns "
+        "plaintext. List it before api_request to find usable secret_ref keys."
+    )
+
     @property
     def name(self) -> str:
         return "secret_vault"

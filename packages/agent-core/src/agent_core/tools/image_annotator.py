@@ -12,6 +12,10 @@ _log = logging.getLogger(__name__)
 
 class ImageAnnotatorTool(Tool):
     name = "image_annotator"
+    prompt_hint = (
+        "Draw highlight boxes and labels on an existing image (e.g. to point out areas "
+        "of a screenshot). Pair with focus_template to draft the annotation JSON first."
+    )
     description = (
         "Annotate an existing image by drawing highlight boxes, labels, and focus areas. "
         "Supports both raw annotation mode and focus-template mode (JSON with title/subtitle/focusAreas). "

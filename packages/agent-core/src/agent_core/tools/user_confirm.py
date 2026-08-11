@@ -14,6 +14,11 @@ class UserConfirmTool(Tool):
     Any agent that needs interactive confirmation adds this to its tools list.
     """
 
+    prompt_hint = (
+        "Pause to ask the user — choices, free text, or secure secret entry. Use it for "
+        "decisions only the user can make (or required confirmations) instead of guessing."
+    )
+
     @property
     def name(self) -> str:
         return "user_confirm"

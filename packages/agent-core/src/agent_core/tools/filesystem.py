@@ -114,6 +114,11 @@ def _upload_store_names(parts: list[str], context: ToolContext) -> list[str]:
 
 class FilesystemTool(Tool):
     name = "filesystem"
+    prompt_hint = (
+        "Preferred tool for ALL file reads, writes, and directory listings — never use "
+        "shell cat/head/tail/echo>/sed for reading or writing files. It has no content "
+        "search; shell grep/find is acceptable for searching only."
+    )
     description = (
         "Read, write, list, or delete files within the current project directory. "
         "All paths must be relative to the project root or knowledge directory."

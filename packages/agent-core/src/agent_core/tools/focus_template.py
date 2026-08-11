@@ -9,6 +9,10 @@ from .base import Tool, ToolContext
 
 class FocusTemplateTool(Tool):
     name = "focus_template"
+    prompt_hint = (
+        "First step of screenshot annotation: generates a placeholder JSON template from "
+        "an image. Fill in real coordinates and labels, then pass it to image_annotator."
+    )
     description = (
         "Read an image file and generate a JSON focus-area template for screenshot annotation. "
         "The template contains placeholder areas that should be adjusted with real coordinates and labels "

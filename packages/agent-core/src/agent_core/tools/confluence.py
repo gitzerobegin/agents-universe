@@ -18,6 +18,10 @@ _log = logging.getLogger(__name__)
 
 class ConfluenceTool(Tool):
     name = "confluence"
+    prompt_hint = (
+        "The only path to Confluence: fetch pages as cleaned text (good for knowledge "
+        "extraction), search via CQL, or create/update pages."
+    )
     description = (
         "Fetch, create, and update Confluence pages. Returns cleaned text content "
         "suitable for knowledge extraction. Supports batch page fetching, tree traversal, "

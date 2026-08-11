@@ -40,6 +40,12 @@ def _safe_resolve(slug: str, knowledge_dir: Path) -> Path | None:
 
 class KnowledgeRWTool(Tool):
     name = "knowledge_rw"
+    prompt_hint = (
+        "Read/write project knowledge Markdown and manage what is loaded into context; "
+        "writes through this tool keep the knowledge index in sync, so prefer it over "
+        "filesystem for knowledge files. Use 'load' for files needed across turns, "
+        "'read' for one-off lookups."
+    )
     description = (
         "Read, write, load, unload, refresh, or list Markdown knowledge files. "
         "Use 'load' to bring detail files into persistent context (visible across turns). "

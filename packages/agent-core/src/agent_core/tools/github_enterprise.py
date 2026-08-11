@@ -18,6 +18,10 @@ _log = logging.getLogger(__name__)
 
 class GitHubEnterpriseTool(Tool):
     name = "github"
+    prompt_hint = (
+        "Use for GitHub Enterprise work: search commits/PRs by Jira key, review, "
+        "approve, merge, or create PRs, and check CI statuses."
+    )
     description = (
         "GitHub Enterprise: search commits/PRs by Jira key, list/detail/approve/merge/create PRs, "
         "get repository and user info, get commit check-runs and combined status."

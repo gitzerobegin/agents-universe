@@ -62,6 +62,10 @@ def _resolve_kong_base_from_knowledge(context: ToolContext, env: str) -> str | N
 
 class KongTool(Tool):
     name = "kong"
+    prompt_hint = (
+        "Call application APIs that sit behind the Kong gateway; authentication is "
+        "handled for you. For non-Kong third-party APIs use api_request instead."
+    )
     description = (
         "Make authenticated HTTP requests through the Kong API gateway. "
         "Supports GET/POST/PUT/DELETE/PATCH with JSON body. "

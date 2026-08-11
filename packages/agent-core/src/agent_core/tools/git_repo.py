@@ -62,6 +62,11 @@ def _sanitize_output(text: str, token: str | None) -> str:
 
 class GitRepoTool(Tool):
     name = "git_repo"
+    prompt_hint = (
+        "Clone and operate workspace-scoped git repositories with authentication "
+        "injected automatically. Prefer it over raw shell git for cloned external "
+        "repos; force push is not supported."
+    )
     description = (
         "Manage workspace-scoped git repositories. Operations: clone, checkout, pull, status, "
         "search, log, show, blame, list_repos, unshallow, branch_create, branch_prepare, "

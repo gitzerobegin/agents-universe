@@ -401,6 +401,8 @@ class Agent:
             "Never call tools silently — the user should always know the current step."
         )
 
+        parts.append(self._build_tools_prompt())
+
         parts.append(
             "\n## Incremental Execution Protocol\n"
             "For implementation or multi-step work, call `plan_task` before making changes. "
@@ -455,6 +457,28 @@ class Agent:
 
         self._static_prompt_cache = "\n".join(parts)
         return self._static_prompt_cache
+
+    def _build_tools_prompt(self) -> str:
+        """Build the '## Available Tools & Behaviors' section from self._tools."""
+        lines = [
+            "\n## Available Tools & Behaviors",
+            "You have exactly the tools listed below. Do not attempt operations none of "
+            "them cover (e.g. raw network access, package installation, host system "
+            "changes) — they will fail.",
+        ]
+        for tool in self._tools.values():
+            hint = tool.prompt_hint or tool.description.split(". ")[0].split("\n")[0]
+            lines.append(f"- **{tool.name}** — {hint}")
+        lines.append(
+            "\nBehavior rules:\n"
+            "- Prefer the purpose-built tool over a shell equivalent (e.g. filesystem "
+            "read over `cat`).\n"
+            "- A tool rejection or sandbox block is expected behavior: follow the reason "
+            "given and switch tools. Never retry the same operation with rephrased "
+            "commands or flags.\n"
+            "- If no listed tool can do what you need, tell the user instead of improvising."
+        )
+        return "\n".join(lines)
 
     def _build_dynamic_prompt(self) -> str:
         """Build the dynamic portion (task plan + dynamically loaded knowledge + deferred table)."""

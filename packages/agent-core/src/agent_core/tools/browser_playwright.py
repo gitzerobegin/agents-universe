@@ -15,6 +15,10 @@ _log = logging.getLogger(__name__)
 
 class BrowserPlaywrightTool(Tool):
     name = "browser_playwright"
+    prompt_hint = (
+        "Use when you must interact with a live page — JS-heavy sites, clicks, form "
+        "fills, screenshots. For plain text retrieval prefer web_fetch; it is cheaper."
+    )
     description = (
         "Control a headless Chromium browser. Supports navigation, clicks, form fills, "
         "screenshots, and JavaScript evaluation."

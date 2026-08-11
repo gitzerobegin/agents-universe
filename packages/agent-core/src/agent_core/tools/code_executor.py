@@ -36,6 +36,11 @@ _HEREDOC_RE = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
 
 class CodeExecutorTool(Tool):
     name = "code_executor"
+    prompt_hint = (
+        "For computation or data processing that needs real code. Sandboxed: no network, "
+        "30s timeout, file access confined to the project workspace — do not use it to "
+        "reach URLs or the host system."
+    )
     description = (
         "Execute Python or Bash code in a sandboxed subprocess. "
         "30 second timeout. No network access. "

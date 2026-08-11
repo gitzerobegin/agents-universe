@@ -12,6 +12,10 @@ _log = logging.getLogger("agent_core.tools")
 class Tool(ABC):
     """Abstract base for all agent tools."""
 
+    # Behavior-oriented usage hint injected into the system prompt (1-2 lines).
+    # Focuses on when to prefer/avoid the tool, not on its parameter schema.
+    prompt_hint: str = ""
+
     @property
     @abstractmethod
     def name(self) -> str:

@@ -14,6 +14,11 @@ _log = logging.getLogger(__name__)
 
 class WebFetchTool(Tool):
     name = "web_fetch"
+    prompt_hint = (
+        "One of the only network paths: fetch a URL's text content (HTTP GET). Shell "
+        "curl/wget are blocked — never attempt them. For authenticated or non-GET API "
+        "calls use api_request or kong instead."
+    )
     description = "Fetch the text content of a URL via HTTP GET."
     parameters = {
         "type": "object",

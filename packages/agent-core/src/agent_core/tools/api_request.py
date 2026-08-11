@@ -131,6 +131,11 @@ def _extract_json_path(data: Any, path: str) -> Any:
 
 class ApiRequestTool(Tool):
     name = "api_request"
+    prompt_hint = (
+        "Call configured third-party HTTP APIs; auth is injected server-side via "
+        "secret_ref, so never ask the user to paste a secret into chat. Use "
+        "secret_vault list first to discover available keys."
+    )
     description = (
         "Call a customer-configured third-party HTTP API. "
         "Authentication is handled server-side via secret_ref — "

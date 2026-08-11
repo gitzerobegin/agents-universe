@@ -23,6 +23,12 @@ _SECRET_PATTERN = re.compile(
 
 class MemoryRWTool(Tool):
 
+    prompt_hint = (
+        "Store durable user/project facts (personal layer) or scratch notes for this "
+        "conversation (session layer). Secret-looking values are rejected by design — "
+        "store credentials via secret_vault or api_request secret_refs instead."
+    )
+
     @property
     def name(self) -> str:
         return "memory_rw"

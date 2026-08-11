@@ -51,6 +51,11 @@ def _validate_readonly_select(query: str) -> str | None:
 
 class SqlQueryTool(Tool):
     name = "sql_query"
+    prompt_hint = (
+        "Read-only SELECT queries against the application database. Writes and DDL are "
+        "rejected by design and credential tables are blocked — do not try to work "
+        "around a rejection."
+    )
     description = (
         "Run read-only SQL SELECT queries against the application database, "
         "or trigger special server operations like 'reindex_knowledge'."

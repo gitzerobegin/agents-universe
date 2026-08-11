@@ -52,6 +52,10 @@ class ChartRendererTool(Tool):
     """Render Mermaid source in a disposable page and return its PNG artifact."""
 
     name = "chart_renderer"
+    prompt_hint = (
+        "Run every Mermaid diagram through this before showing it to the user — it "
+        "validates the source and only returns an image when rendering succeeds."
+    )
     description = (
         "Render and validate Mermaid diagram source before presenting it to the user. "
         "Call this whenever you generate Mermaid code; it returns a PNG only when Mermaid "

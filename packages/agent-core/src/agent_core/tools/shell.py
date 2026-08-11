@@ -122,6 +122,12 @@ _BLOCKED_PATTERNS = re.compile(
 
 class ShellTool(Tool):
     name = "shell"
+    prompt_hint = (
+        "Use only for git, build/test runners (npm, mvn, pytest), and commands no "
+        "dedicated tool covers. If the sandbox rejects a command, read the rejection "
+        "reason and switch to the appropriate tool — never retry the same operation "
+        "with rephrased parameters or flags."
+    )
     description = (
         "Run shell commands (bash) in a restricted environment. "
         "Allowed: git, ls, cat, grep, find, jq, echo, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
