@@ -687,3 +687,34 @@ async def test_var_assignment_then_allowed_command(sibling_projects):
     ctx = make_context(project_fs_path=str(proj_a))
     result = await tool.execute({"command": "FOO=bar echo $FOO"}, ctx)
     assert "not in allowlist" not in result.get("error", ""), result
+
+
+@pytest.mark.asyncio
+async def test_find_with_grouped_parens_passes_allowlist(sibling_projects):
+    r"""find \( -name x -o -name y \) must not be split on parens."""
+    proj_a, _, _ = sibling_projects
+    (proj_a / "pytest.ini").write_text("[pytest]", encoding="utf-8")
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    result = await tool.execute(
+        {"command": r'find . -maxdepth 1 \( -name "pytest.ini" -o -name "setup.cfg" \) 2>/dev/null | sort'},
+        ctx,
+    )
+    assert "not in allowlist" not in result.get("error", ""), result
+
+
+@pytest.mark.asyncio
+async def test_compound_with_find_parens_allows_full_pipeline(sibling_projects):
+    """The original failing command: ls + find with \\( \\) + echo + find."""
+    proj_a, _, _ = sibling_projects
+    (proj_a / "pytest.ini").write_text("[pytest]", encoding="utf-8")
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    cmd = (
+        'ls -la; echo "---TESTS---"; '
+        r'find . -maxdepth 2 -type d -name "test*" 2>/dev/null | sort; '
+        'echo "---CONFIG---"; '
+        r'find . -maxdepth 2 \( -name "pytest.ini" -o -name "pyproject.toml" \) 2>/dev/null | sort'
+    )
+    result = await tool.execute({"command": cmd}, ctx)
+    assert "not in allowlist" not in result.get("error", ""), result

@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ..sandbox import _SEPARATORS, python_guard_env, validate_command
+from ..sandbox import python_guard_env, validate_command
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
@@ -180,11 +180,18 @@ _BLOCKED_PATTERNS = re.compile(
 def _check_allowlist_per_segment(command: str) -> str | None:
     """Validate every command segment in a compound pipeline against the allowlist.
 
-    Splits the command on shell separators (; | && ||) using shlex, then checks
-    that each segment starts with an allowed command.  Leading VAR=value
-    assignments are skipped to reach the actual command token.  Returns None
-    if all segments pass, else the first offending token.
+    Splits the command on shell *chaining* separators (; | && || &) using shlex,
+    then checks that each segment starts with an allowed command.  Parentheses
+    are deliberately NOT treated as separators here: ``find`` uses ``\\(`` and
+    ``\\)`` for expression grouping, and shlex in posix mode strips the
+    backslash, making them indistinguishable from shell subshell parens.
+    Splitting on them would break every ``find \\( ... \\)`` command.
+
+    Leading VAR=value assignments are skipped to reach the actual command
+    token.  Returns None if all segments pass, else the first offending token.
     """
+    # Only chain operators, NOT ( ) — see docstring.
+    _chain_seps = frozenset({"&&", "||", ";;", ";", "|", "&"})
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -195,7 +202,7 @@ def _check_allowlist_per_segment(command: str) -> str | None:
     segments: list[list[str]] = []
     current: list[str] = []
     for tok in tokens:
-        if tok in _SEPARATORS:
+        if tok in _chain_seps:
             if current:
                 segments.append(current)
             current = []
