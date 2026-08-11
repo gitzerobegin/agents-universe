@@ -5,12 +5,13 @@ import asyncio
 import logging
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from ..sandbox import python_guard_env, validate_command
+from ..sandbox import _SEPARATORS, python_guard_env, validate_command
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
@@ -157,9 +158,16 @@ async def _resolve_env_refs(
     return resolved, [], None
 
 
-# Allowlist of safe commands
+# Allowlist of safe commands.  Kept in sync with the sandbox validator
+# (sandbox.py _DATA_COMMANDS / _FIRST_POS_DATA / _DATA_VALUE_OPTS) which
+# already knows how to path-check these commands' arguments.
 _ALLOWED_CMDS = re.compile(
-    r"^(git|ls|cat|grep|find|jq|echo|pwd|head|tail|wc|sort|uniq|diff|mkdir|cp|mv|npx|npm|node|python3?|java|javac|mvn)(?:\s|$)"
+    r"^(git|ls|cat|grep|find|jq|echo|printf|pwd|head|tail|wc|sort|uniq|diff|"
+    r"mkdir|cp|mv|touch|stat|file|date|basename|dirname|"
+    r"which|whoami|uname|env|printenv|test|"
+    r"sed|awk|gawk|cut|tr|"
+    r"npx|npm|node|python3?|java|javac|mvn)"
+    r"(?:\s|$)"
 )
 _WRAPPER_COMMAND = re.compile(r"^\./(?:mvnw|gradlew)(?:\s|$)")
 
@@ -169,17 +177,66 @@ _BLOCKED_PATTERNS = re.compile(
 )
 
 
+def _check_allowlist_per_segment(command: str) -> str | None:
+    """Validate every command segment in a compound pipeline against the allowlist.
+
+    Splits the command on shell separators (; | && ||) using shlex, then checks
+    that each segment starts with an allowed command.  Leading VAR=value
+    assignments are skipped to reach the actual command token.  Returns None
+    if all segments pass, else the first offending token.
+    """
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None  # malformed - let validate_command report the parse error
+
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in _SEPARATORS:
+            if current:
+                segments.append(current)
+            current = []
+        else:
+            current.append(tok)
+    if current:
+        segments.append(current)
+
+    for seg in segments:
+        idx = 0
+        # Skip leading VAR=value assignments (e.g. FOO=bar cmd ...)
+        while idx < len(seg) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[idx]):
+            idx += 1
+        if idx >= len(seg):
+            continue
+        cmd_token = seg[idx]
+        # Strip leading ./ for wrapper commands
+        check = _ALLOWED_CMDS.match(cmd_token) or _WRAPPER_COMMAND.match(cmd_token)
+        if not check:
+            return cmd_token
+    return None
+
+
 class ShellTool(Tool):
     name = "shell"
     prompt_hint = (
-        "Use only for git, build/test runners (npm, mvn, pytest), and commands no "
-        "dedicated tool covers. If the sandbox rejects a command, read the rejection "
-        "reason and switch to the appropriate tool — never retry the same operation "
-        "with rephrased parameters or flags."
+        "Allowed commands: git, ls, cat, grep, find, jq, sed, awk, cut, tr, "
+        "echo, printf, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, "
+        "touch, stat, file, date, basename, dirname, which, whoami, uname, env, "
+        "printenv, test, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
+        "ALL paths must be relative to the project root - absolute paths, ~, and ../ "
+        "are rejected. If a command is rejected, switch to a dedicated tool instead of "
+        "rephrasing."
     )
     description = (
         "Run shell commands (bash) in a restricted environment. "
-        "Allowed: git, ls, cat, grep, find, jq, echo, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
+        "Allowed: git, ls, cat, grep, find, jq, echo, printf, pwd, head, tail, wc, "
+        "sort, uniq, diff, mkdir, cp, mv, touch, stat, file, date, basename, dirname, "
+        "which, whoami, uname, env, printenv, test, sed, awk, gawk, cut, tr, "
+        "npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
+        "Every command in a compound pipeline (separated by ; | && ||) must be in the allowlist. "
         "All paths must stay inside the current project: absolute paths, '~', and '..' segments are rejected "
         "for file arguments, and redirection targets are validated the same way (the system temp dir is also allowed). "
         "Data arguments are NOT path-checked: commit messages (git -m), grep patterns, python -c code, and similar "
@@ -240,10 +297,10 @@ class ShellTool(Tool):
         if _BLOCKED_PATTERNS.search(command):
             return {"error": f"Command blocked for safety: contains disallowed operation"}
 
-        tokens = command.split()
-        first_token = tokens[0] if tokens else ""
-        if not (_ALLOWED_CMDS.match(command) or _WRAPPER_COMMAND.match(command)):
-            return {"error": f"Command not in allowlist. First token: {first_token!r}"}
+        # Every command segment in a compound pipeline must be in the allowlist.
+        bad_token = _check_allowlist_per_segment(command)
+        if bad_token is not None:
+            return {"error": f"Command not in allowlist. First unallowed token: {bad_token!r}"}
 
         timeout_value = params.get("timeout_seconds", _TIMEOUT)
         if isinstance(timeout_value, bool) or not isinstance(timeout_value, int):

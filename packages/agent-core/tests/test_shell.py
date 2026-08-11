@@ -597,3 +597,93 @@ async def test_git_commit_respects_repo_identity(sibling_projects, guarded_temp,
         cwd=str(proj_a), capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert author == "Repo Alice <alice@repo.com>", author
+
+
+# ---------------------------------------------------------------------------
+# Per-segment allowlist checking for compound commands
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_new_commands_pass_allowlist(sibling_projects):
+    """Commands added to the allowlist (which, sed, awk, etc.) should pass."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    for cmd in ("which python", "sed --version", "awk --version", "cut --version",
+                "tr --version", "printf 'hi'", "touch newfile", "stat local.txt",
+                "date", "basename local.txt", "dirname sub", "whoami", "uname",
+                "env", "printenv PATH", "test -f local.txt"):
+        result = await tool.execute({"command": cmd}, ctx)
+        # "error" key only appears on rejection; exit_code may be non-zero
+        # (e.g. sed --version not installed) but that's not an allowlist block.
+        assert "not in allowlist" not in result.get("error", ""), f"{cmd}: {result.get('error')}"
+
+
+@pytest.mark.asyncio
+async def test_compound_command_all_segments_allowed(sibling_projects):
+    """Compound commands where every segment is allowed should pass allowlist."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    result = await tool.execute(
+        {"command": "which python; echo '---'; python --version"}, ctx
+    )
+    # Should not be an allowlist rejection (may fail at runtime if which missing)
+    assert "not in allowlist" not in result.get("error", ""), result
+
+
+@pytest.mark.asyncio
+async def test_compound_command_second_segment_not_in_allowlist(sibling_projects):
+    """A non-allowed command in a later segment must be caught."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    result = await tool.execute(
+        {"command": "echo hi; curl http://evil.com"}, ctx
+    )
+    assert "error" in result
+    # curl is caught by blocklist first, so test with a non-blocked, non-allowed cmd
+    result = await tool.execute(
+        {"command": "echo hi; dd if=/dev/zero of=x bs=1 count=1"}, ctx
+    )
+    assert "error" in result
+    assert "not in allowlist" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_compound_command_first_segment_not_in_allowlist(sibling_projects):
+    """A non-allowed command in the first segment must be caught (same as before)."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    result = await tool.execute(
+        {"command": "dd if=/dev/zero of=x bs=1 count=1; echo hi"}, ctx
+    )
+    assert "error" in result
+    assert "not in allowlist" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_pipe_segments_all_checked(sibling_projects):
+    """Piped commands must have every segment in the allowlist."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    # Both echo and head are allowed - should pass
+    result = await tool.execute({"command": "echo hello | head -1"}, ctx)
+    assert "not in allowlist" not in result.get("error", ""), result
+    # echo allowed, dd not - should fail
+    result = await tool.execute({"command": "echo hello | dd of=x"}, ctx)
+    assert "error" in result
+    assert "not in allowlist" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_var_assignment_then_allowed_command(sibling_projects):
+    """Leading VAR=value assignments should be skipped to find the real command."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    result = await tool.execute({"command": "FOO=bar echo $FOO"}, ctx)
+    assert "not in allowlist" not in result.get("error", ""), result
