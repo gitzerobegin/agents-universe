@@ -66,18 +66,25 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { Bot, Star, Search, X } from 'lucide-vue-next'
 import { useAgentStore } from '@/stores/agent'
 import { useFavoritesStore } from '@/stores/favorites'
+import { useProjectStore } from '@/stores/project'
 import type { AgentInfo } from '@/types'
 
 const emit = defineEmits<{ close: [] }>()
 
 const agentStore = useAgentStore()
 const favoritesStore = useFavoritesStore()
+const projectStore = useProjectStore()
 
 const search = ref('')
+
+// 每次打开都重新拉取智能体列表(含项目专属智能体);store 内为会话级缓存
+onMounted(async () => {
+  await agentStore.reloadAgents(projectStore.currentProject?.project_id ?? null)
+})
 
 const filteredAgents = computed(() => {
   const q = search.value.trim().toLowerCase()

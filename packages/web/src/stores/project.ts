@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
+import { projectsApi } from '@/api/projects'
 import type { Project } from '@/types'
 
 const STORAGE_KEY = 'agents-universe:currentProjectId'
@@ -28,6 +29,21 @@ export const useProjectStore = defineStore('project', () => {
 
   function setProjects(list: Project[]) {
     projects.value = list
+  }
+
+  /** 从 API 重新拉取项目列表,覆盖会话内缓存 */
+  async function refreshProjects() {
+    try {
+      const list = await projectsApi.getProjects()
+      projects.value = list
+      // 同步当前项目对象(如被重命名/更新);id 未变,不会触发其他 store 重置
+      if (currentProject.value) {
+        const fresh = list.find(p => p.project_id === currentProject.value!.project_id)
+        if (fresh) currentProject.value = fresh
+      }
+    } catch (e) {
+      console.error('Failed to refresh projects', e)
+    }
   }
 
   function addProject(project: Project) {
@@ -78,6 +94,7 @@ export const useProjectStore = defineStore('project', () => {
     projects,
     setCurrentProject,
     setProjects,
+    refreshProjects,
     addProject,
     removeProject,
     clearProject,

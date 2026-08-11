@@ -138,6 +138,8 @@ const categories = ref<ProjectCategory[]>([])
 const newCategory = ref('software')
 
 onMounted(async () => {
+  // 每次打开都从 API 拉取最新项目列表(store 内为会话级缓存,不刷新页面不会更新)
+  await projectStore.refreshProjects()
   try {
     categories.value = await projectsApi.getCategories()
   } catch {

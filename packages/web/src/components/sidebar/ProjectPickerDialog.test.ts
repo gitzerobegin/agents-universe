@@ -12,6 +12,7 @@ const projectStore = vi.hoisted(() => ({
   setCurrentProject: vi.fn(),
   addProject: vi.fn(),
   clearProject: vi.fn(),
+  refreshProjects: vi.fn(),
 }))
 vi.mock('@/stores/project', () => ({ useProjectStore: () => projectStore }))
 
