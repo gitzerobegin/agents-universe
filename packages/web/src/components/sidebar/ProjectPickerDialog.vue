@@ -33,7 +33,9 @@
             v-for="project in filteredProjects"
             :key="project.project_id"
             class="picker-item"
-            @click="selectProject(project)"
+            :class="{ favorited: favoritesStore.isProjectFavorited(project.project_id) }"
+            title="点击收藏/取消收藏"
+            @click="favoritesStore.toggleProjectFavorite(project.project_id)"
           >
             <Folder :size="14" class="picker-item-icon" />
             <span class="picker-item-name">{{ project.display_name }}</span>
@@ -41,7 +43,7 @@
             <button
               class="picker-star"
               :class="{ favorited: favoritesStore.isProjectFavorited(project.project_id) }"
-              title="切换收藏"
+              title="收藏到侧边栏"
               @click.stop="favoritesStore.toggleProjectFavorite(project.project_id)"
             >
               <Star :size="14" />
@@ -175,12 +177,6 @@ const filteredProjects = computed(() => {
     p.display_name.toLowerCase().includes(q)
   )
 })
-
-function selectProject(project: Project) {
-  projectStore.setCurrentProject(project)
-  router.push(`/projects/${project.project_id}/chat`)
-  emit('close')
-}
 
 watch(showCreateForm, (v) => {
   if (v) nextTick(() => createInput.value?.focus())

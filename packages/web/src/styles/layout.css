@@ -346,11 +346,17 @@
 }
 
 .project-item:hover { background: var(--bg-tertiary); color: var(--text-primary); }
-.project-item.active {
-  background: var(--accent-dim);
-  color: var(--accent);
+
+/* ── 选中态统一视觉:左色条 + 渐变底色 + 文字强调 ─────────────────── */
+.project-item.active,
+.agent-item.active,
+.conv-tree-item.active {
+  background: linear-gradient(90deg, rgba(107, 159, 255, 0.17), rgba(107, 159, 255, 0.05) 70%);
   border-left-color: var(--accent);
-  box-shadow: inset 2px 0 8px -2px rgba(107, 159, 255, 0.3);
+  box-shadow: inset 2px 0 10px -2px rgba(107, 159, 255, 0.45);
+}
+.project-item.active {
+  color: var(--accent);
 }
 
 .project-name {
@@ -423,10 +429,10 @@
 
 .agent-item:hover { background: var(--bg-tertiary); }
 
-.agent-item.active {
-  background: rgba(107, 159, 255, 0.08);
-  border-left-color: var(--accent);
-  box-shadow: inset 2px 0 8px -2px rgba(107, 159, 255, 0.25);
+.agent-item.active .agent-label { color: var(--accent); font-weight: 600; }
+
+.agent-item.active .agent-avatar {
+  box-shadow: 0 0 0 2px rgba(107, 159, 255, 0.45);
 }
 
 .agent-avatar {
@@ -816,6 +822,9 @@
 .mermaid-modal-controls button:hover {
   background: var(--bg-hover, #333);
 }
+
+.message-content a { color: #7eb8f5; text-decoration: underline; text-underline-offset: 2px; }
+.message-content a:hover { color: #9cc9f8; }
 
 .message-content p { margin: 0 0 8px; }
 .message-content p:last-child { margin-bottom: 0; }
@@ -2243,6 +2252,7 @@
   width: 100%;
   padding: 5px 8px;
   border: none;
+  border-left: 2px solid transparent;
   border-radius: 5px;
   background: none;
   cursor: pointer;
@@ -2253,8 +2263,12 @@
   background: var(--bg-tertiary);
 }
 
-.conv-tree-item.active {
-  background: rgba(91, 141, 239, 0.12);
+.conv-tree-item.active .conv-tree-title {
+  color: var(--accent);
+  font-weight: 600;
+}
+.conv-tree-item.active .conv-tree-info {
+  color: var(--text-secondary);
 }
 
 .conv-tree-chevron {
@@ -3882,6 +3896,17 @@ textarea:focus-visible {
   background: var(--bg-tertiary);
 }
 
+/* 收藏行:琥珀色背景 + 左侧色条,一眼可辨 */
+.picker-item.favorited {
+  background: rgba(245, 158, 11, 0.09);
+}
+.picker-item.favorited:hover {
+  background: rgba(245, 158, 11, 0.16);
+}
+.picker-item.favorited .picker-item-name {
+  color: #fbbf24;
+}
+
 .picker-item-icon {
   color: var(--text-muted);
   flex-shrink: 0;
@@ -3942,7 +3967,10 @@ textarea:focus-visible {
   color: #fbbf24;
 }
 .picker-star.favorited {
-  color: #fbbf24;
+  color: #f59e0b;
+}
+.picker-star.favorited svg {
+  fill: currentColor; /* 实心星星,点亮更醒目 */
 }
 
 .picker-delete-btn {

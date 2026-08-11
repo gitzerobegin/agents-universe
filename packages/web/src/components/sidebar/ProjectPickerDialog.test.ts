@@ -15,10 +15,14 @@ const projectStore = vi.hoisted(() => ({
 }))
 vi.mock('@/stores/project', () => ({ useProjectStore: () => projectStore }))
 
+const favSet = new Set<string>()
 const favorites = vi.hoisted(() => ({
-  isProjectFavorited: () => false,
-  toggleProjectFavorite: vi.fn(),
-  removeProjectFavorite: vi.fn(),
+  isProjectFavorited: (id: string) => favSet.has(id),
+  toggleProjectFavorite: vi.fn((id: string) => {
+    if (favSet.has(id)) favSet.delete(id)
+    else favSet.add(id)
+  }),
+  removeProjectFavorite: vi.fn((id: string) => favSet.delete(id)),
   resolvedFavoriteProjects: [] as Project[],
 }))
 vi.mock('@/stores/favorites', () => ({ useFavoritesStore: () => favorites }))
@@ -56,6 +60,7 @@ describe('ProjectPickerDialog', () => {
 
   beforeEach(() => {
     projectStore.projects = []
+    favSet.clear()
     router.push.mockClear()
   })
 
@@ -114,15 +119,32 @@ describe('ProjectPickerDialog', () => {
     })
   })
 
-  it('navigates to the selected project', async () => {
+  it('toggles the favorite when clicking a row (no navigation)', async () => {
     projectStore.projects = [makeProject()]
     wrapper = mount(ProjectPickerDialog, { attachTo: document.body })
     await vi.waitFor(() => {
       const item = document.querySelector<HTMLElement>('.picker-item')
       expect(item).not.toBeNull()
       item!.click()
-      expect(projectStore.setCurrentProject).toHaveBeenCalledWith(projectStore.projects[0])
-      expect(router.push).toHaveBeenCalledWith('/projects/p-1/chat')
+      expect(favSet.has('p-1')).toBe(true)
+      // 行点击只收藏,不切换项目/不跳转
+      expect(projectStore.setCurrentProject).not.toHaveBeenCalled()
+      expect(router.push).not.toHaveBeenCalled()
     })
+  })
+
+  it('marks favorited rows with the favorited class', async () => {
+    projectStore.projects = [makeProject()]
+    wrapper = mount(ProjectPickerDialog, { attachTo: document.body })
+    await vi.waitFor(() => {
+      const item = document.querySelector<HTMLElement>('.picker-item')
+      expect(item?.classList.contains('favorited')).toBe(false)
+    })
+    const item = document.querySelector<HTMLElement>('.picker-item')!
+    item.click()
+    // mock 的 favSet 非响应式,手动触发重新渲染以反映收藏态
+    await wrapper.vm.$forceUpdate()
+    await wrapper.vm.$nextTick()
+    expect(item.classList.contains('favorited')).toBe(true)
   })
 })

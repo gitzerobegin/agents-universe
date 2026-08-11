@@ -35,7 +35,9 @@
               v-for="agent in group.agents"
               :key="agent.agent_id"
               class="picker-item"
-              @click="selectAgent(agent)"
+              :class="{ favorited: favoritesStore.isAgentFavorited(agent.slug) }"
+              title="点击收藏/取消收藏"
+              @click="favoritesStore.toggleAgentFavorite(agent.slug)"
             >
             <div class="picker-agent-avatar" :style="{ background: avatarColor(agent.slug) }">
               {{ initials(agent.label) }}
@@ -47,7 +49,7 @@
             <button
               class="picker-star"
               :class="{ favorited: favoritesStore.isAgentFavorited(agent.slug) }"
-              title="切换收藏"
+              title="收藏到侧边栏"
               @click.stop="favoritesStore.toggleAgentFavorite(agent.slug)"
             >
               <Star :size="14" />
@@ -115,11 +117,6 @@ const groupedAgents = computed(() => {
     .filter(group => group.agents.length > 0))
   return groups
 })
-
-function selectAgent(agent: AgentInfo) {
-  agentStore.setCurrentAgent(agent)
-  emit('close')
-}
 
 function initials(label: string): string {
   const words = label.trim().split(/\s+/)

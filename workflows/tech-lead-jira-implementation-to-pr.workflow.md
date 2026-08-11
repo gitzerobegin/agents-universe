@@ -32,18 +32,18 @@ For each repository, in this order:
 
 Never use a user-name branch. Never force-update `main`.
 
-## 3. Plan confirmation and implementation
+## 3. Implementation
 
 1. Read the direct control path and existing test patterns.
-2. Call `user_confirm` before writing code with repositories, exact paths, approach, and acceptance-criteria coverage.
-3. Implement only the confirmed scope on `feature/{JIRA}`. Do not modify generated files, secrets, lockfiles, or unrelated user changes.
+2. Implement the intended scope directly on `feature/{JIRA}` — no confirmation before writing code; the plan (repositories, exact paths, approach, acceptance-criteria coverage) goes into the final report.
+3. Do not modify generated files, secrets, lockfiles, or unrelated user changes.
 
 ## 4. First test and exact-path commit
 
 1. Run the first applicable test immediately after implementation and record the command and result.
 2. A database or Redis setup/dependency failure may be classified as `environment-blocked`; record the affected test, skipped coverage, and dependency limitation, then continue only if no blocking failure remains.
 3. Compilation failures, assertion failures, and unknown failures block delivery by default. Report them to the user and ask for confirmation; with explicit user consent, delivery may continue with mandatory disclosure in the report and PR body.
-4. Immediately before the commit, call `user_confirm` for the exact paths and commit message. After confirmation, stage only those paths and commit; never use a blanket add.
+4. Stage only the exact paths being committed and commit; never use a blanket add. No confirmation is required before the commit.
 
 ## 5. Final synchronization and PR
 

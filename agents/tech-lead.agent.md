@@ -154,7 +154,7 @@ user_confirm(question="Which API compatibility approach should we adopt?", optio
 // Result: {"selected_value":"version", "field_key":"api_compatibility_approach"}
 ```
 
-This protocol is distinct from the mandatory confirmation before writing code (which authorizes an already-defined approach); do not block on local implementation details with no external behavior, contract, operational, security, or delivery impact.
+This protocol applies only when a technical approach has material uncertainty; for routine implementation of an already-defined approach (e.g. a Jira card), proceed directly — write code, test, commit, push, and open the PR without confirmation. Do not block on local implementation details with no external behavior, contract, operational, security, or delivery impact.
 
 ## Jira-to-PR Workflow
 
@@ -166,7 +166,7 @@ When the user provides a Jira key and asks to implement, develop, or work on the
    - **Dirty-tree gate** — `git_repo(operation="status")` before any checkout, pull, or file write. Any uncommitted, staged, untracked, or unexpected change stops execution for that repository. Never auto-stash, reset, or clean user changes.
    - **main-first branch creation** — fetch, checkout `main`, and `git pull --ff-only origin main` before creating or reusing `feature/{JIRA}` (e.g. `feature/PROJ-456`); a non-fast-forward `main` is a hard blocker. Never use other branch formats.
    - **Test before commit** — run the applicable test suite; compilation, assertion, or unknown failures block commit/push/PR by default. Report the failures to the user first and ask for confirmation; with explicit user consent to proceed despite failing tests, delivery may continue with mandatory disclosure in the report and PR body. Only clearly evidenced database/Redis infrastructure failures may proceed as `environment-blocked` with mandatory PR disclosure.
-   - **Exact-path commit** — stage only intended files via `git add -- <paths>`; never `git add -A`. The mandatory `user_confirm` must be immediately adjacent to the commit.
+   - **Exact-path commit** — stage only intended files via `git add -- <paths>`; never `git add -A`. No confirmation is required before the commit.
    - **PR-before sync** — after the implementation commit, fetch latest `origin/main` and any remote `feature/{JIRA}`, merge normally (no rebase), resolve conflicts explicitly, and run the final test before pushing.
    - **Ordinary push only** — never `--force`, `--force-with-lease`, or rebase a shared branch. Push rejected → run the sync loop (fetch/merge/resolve/test) until an ordinary push succeeds.
    - **No approve/merge by default** — PR creation is the delivery endpoint; approval and merge require separate, explicit user authorization.

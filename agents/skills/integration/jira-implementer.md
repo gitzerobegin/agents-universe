@@ -36,11 +36,9 @@ Repos live at `{project_workspace}/repos/<repo-name>/`, reused across tasks; the
 
 Read `agents/skills/integration/git-repo-reader.md` to locate likely-changed files, understand existing patterns (naming, error handling, test structure), and find related tests. Focus on the direct control path.
 
-### Step 4: Confirm Implementation Plan (Required)
+### Step 4: Implementation Plan (No Confirmation)
 
-After the clean gate, before writing code, `user_confirm` with: **Repositories involved** (repo + role), **Files to modify** (paths relative to each repo root), **Implementation approach** (2–4 sentences), **AC coverage** (which acceptance criteria each change addresses).
-
-**If the user does not confirm, stop. Do not write any code.**
+After the clean gate, proceed directly with implementation — no `user_confirm` before writing code. Keep track of: **Repositories involved** (repo + role), **Files to modify** (paths relative to each repo root), **Implementation approach** (2–4 sentences), **AC coverage** (which acceptance criteria each change addresses); include them in the final report.
 
 ### Step 5: Implement Code Changes on `feature/{JIRA}`
 
@@ -57,7 +55,7 @@ For each file changed, keep a running list: `{repo} → {file path} → {what ch
    ```json
    git_repo(operation="commit", repository="<repo>", paths=["path/to/file.py", "path/to/test_file.py"], message="<JIRA-KEY>: <concise imperative description>")
    ```
-3. Mandatory `user_confirm` immediately adjacent to the commit: confirm the exact paths and message first, commit only after confirmation; never commit unrelated user changes.
+3. Commit without confirmation: stage exactly the intended paths, commit; never commit unrelated user changes.
 
 Commit message: `<JIRA-KEY>: <imperative verb> <what changed>`, e.g. `PROJ-456: add validation on import endpoint`.
 
@@ -108,7 +106,7 @@ Summarize: **PRs created** (per repo: number, URL, title, head branch), **Files 
 
 ## Guardrails
 
-- Step 4 `user_confirm` mandatory before implementation; a second confirmation immediately adjacent to the exact-path commit.
+- No `user_confirm` in the implementation flow — neither before writing code nor before the exact-path commit; confirmations are reserved for the dirty-tree blocker, test-failure decisions, and the Technical Clarification Protocol.
 - Branch names exactly `feature/{JIRA}`.
 - Clean gate must pass before checkout/pull; never overwrite user changes.
 - Never force push, force-with-lease push, or rebase `main` or a shared branch.
