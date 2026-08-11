@@ -38,7 +38,7 @@ async def get_redis() -> AsyncGenerator[Redis, None]:
     yield _get_pool()
 
 
-# ── Session ───────────────────────────────────────────────────────────────────
+# ── Session ────────────────────────────────────────────────────────────────
 
 async def save_session(redis: Redis, session_id: str, data: dict[str, Any], ttl: int) -> None:
     await redis.setex(f"session:{session_id}", ttl, json.dumps(data))
@@ -49,11 +49,21 @@ async def get_session(redis: Redis, session_id: str) -> dict[str, Any] | None:
     return json.loads(raw) if raw else None
 
 
+async def renew_session_ttl(redis: Redis, session_id: str, ttl: int) -> None:
+    """Extend the session TTL without re-writing session data.
+
+    Uses EXPIRE on the existing key — cheaper than save_session and safe to
+    call on every authenticated REST API request.  If the key has already
+    expired the call is a no-op (EXPIRE on a missing key returns False).
+    """
+    await redis.expire(f"session:{session_id}", ttl)
+
+
 async def delete_session(redis: Redis, session_id: str) -> None:
     await redis.delete(f"session:{session_id}")
 
 
-# ── OAuth state (CSRF nonce) ───────────────────────────────────────────────────
+# ── OAuth state (CSRF nonce) ───────────────────────────────────────────────
 
 async def save_oauth_state(redis: Redis, state: str, ttl: int = 300) -> None:
     await redis.setex(f"oauth_state:{state}", ttl, "1")
@@ -79,7 +89,7 @@ async def validate_and_consume_state(redis: Redis, state: str) -> bool:
     return bool(result)
 
 
-# ── OAuth session cache (duplicate-callback resilience) ────────────────────────
+# ── OAuth session cache (duplicate-callback resilience) ────────────────────
 
 async def save_oauth_session(redis: Redis, state: str, session_id: str, ttl: int = 120) -> None:
     """Cache the session_id that resulted from an OAuth callback.
@@ -103,7 +113,7 @@ async def delete_oauth_session(redis: Redis, state: str) -> None:
     await redis.delete(f"oauth_session:{state}")
 
 
-# ── Active users ──────────────────────────────────────────────────────────────
+# ── Active users ───────────────────────────────────────────────────────────
 
 async def track_active_user(redis: Redis, user_id: str, window: int) -> None:
     """Record activity for user_id and evict members older than 2×window."""
