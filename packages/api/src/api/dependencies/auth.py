@@ -15,7 +15,12 @@ from api.config import get_settings
 from api.database import get_db
 from api.models.conversation import Conversation
 from api.models.project import Project
-from api.services.redis_client import get_redis, get_session, track_active_user
+from api.services.redis_client import (
+    get_redis,
+    get_session,
+    renew_session_ttl,
+    track_active_user,
+)
 
 
 @dataclass
@@ -39,6 +44,10 @@ async def get_current_user(
     if not data or "user_id" not in data:
         raise HTTPException(status_code=401, detail="Session expired")
     await track_active_user(redis, data["user_id"], settings.active_users_window)
+    # Renew session TTL on every authenticated REST request so that API
+    # activity (e.g. loading conversation history) keeps the session alive,
+    # not just WebSocket messages.
+    await renew_session_ttl(redis, session_id, settings.session_ttl)
     return UserInfo(user_id=data["user_id"], display_name=data.get("display_name"))
 
 
