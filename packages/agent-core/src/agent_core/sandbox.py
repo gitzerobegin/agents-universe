@@ -153,12 +153,16 @@ def validate_command(
     so a parse failure fails closed.  ``cwd`` must already be resolved inside
     ``project_root`` by the caller.
 
-    Command substitution (``$(...)`` / backticks) stays banned unless
-    *allow_substitution* is True: a nested command could smuggle a path out as
-    DATA (``cat $(printf '../x')``), which token-level validation can never
-    see.  code_executor's bash mode allows it because its _BLOCKED_BASH regex
-    already strips the external commands that could abuse it, and the raw
-    inner text is still tokenized (crudely) by the checks below.
+    Command substitution (``$(...)`` / backticks) and variable-expanded paths
+    (``$var/x``) stay banned unless *allow_substitution* is True: a nested or
+    expanded value could smuggle a path out as DATA (``cat $(printf '../x')``,
+    ``p=../proj-b; cat $p/x``), which token-level validation can never see.
+    Leading ``VAR=value`` assignments are validated themselves (the value may
+    be expanded later), so ``p=../proj-b`` is rejected even though the
+    assignment touches no files. code_executor's bash mode allows substitution
+    because its _BLOCKED_BASH regex strips the external commands that could
+    abuse it, its env vars all point inside the project, and the raw inner
+    text is still tokenized (crudely) by the checks below.
 
     Path checks are command-aware: quoted data strings (commit messages, grep
     patterns, ``-c`` code) are skipped via per-command option tables, while
@@ -180,8 +184,17 @@ def validate_command(
     root = Path(project_root).resolve()
     temp = Path(tempfile.gettempdir()).resolve()
 
+    # Variable names assigned earlier in this command string. Only these may
+    # appear in later path arguments ($f) — their values were validated at the
+    # assignment site. Host env vars ($HOME, $PATH) expand to anything.
+    assigned_vars: set[str] = set()
+
     for segment in _split_segments(tokens):
-        reason = _validate_segment(segment, cwd=cwd, root=root, temp=temp)
+        reason = _validate_segment(
+            segment, cwd=cwd, root=root, temp=temp,
+            allow_substitution=allow_substitution,
+            assigned_vars=assigned_vars,
+        )
         if reason:
             return reason
     return None
@@ -203,17 +216,27 @@ def _split_segments(tokens: list[str]) -> list[list[str]]:
     return segments
 
 
-def _validate_segment(tokens: list[str], *, cwd: Path, root: Path, temp: Path) -> str | None:
+def _validate_segment(
+    tokens: list[str], *, cwd: Path, root: Path, temp: Path,
+    allow_substitution: bool, assigned_vars: set[str],
+) -> str | None:
     """Validate one command segment (command + its arguments/redirections)."""
     i = 0
-    # Leading VAR=value assignments are environment setup, not paths.
+    # Leading VAR=value assignments are environment setup, not paths — but the
+    # value may later be expanded through $VAR, so it must not be an escape
+    # path itself (e.g. `p=../proj-b; cat $p/x`).
     while i < len(tokens) and _ASSIGN_RE.match(tokens[i]):
+        assigned_vars.add(tokens[i].partition("=")[0])
+        reason = _check_assignment(tokens[i], allow_dollar=allow_substitution)
+        if reason:
+            return reason
         i += 1
     if i >= len(tokens):
         return None
 
     cmd = tokens[i]
-    reason = _check_path(cmd, cwd=cwd, root=root)
+    reason = _check_path(cmd, cwd=cwd, root=root, allow_dollar=allow_substitution,
+                         assigned_vars=assigned_vars)
     if reason:
         return reason
     cmd_base = cmd.replace("\\", "/").rsplit("/", 1)[-1]  # ./mvnw -> mvnw
@@ -238,7 +261,10 @@ def _validate_segment(tokens: list[str], *, cwd: Path, root: Path, temp: Path) -
         if tok in _REDIRECT_PATH_OPS:
             if i + 1 >= len(tokens):
                 return f"Redirection {tok!r} without a target"
-            reason = _check_redirect(tokens[i + 1], cwd=cwd, root=root, temp=temp)
+            reason = _check_redirect(
+                tokens[i + 1], cwd=cwd, root=root, temp=temp,
+                allow_dollar=allow_substitution, assigned_vars=assigned_vars,
+            )
             if reason:
                 return reason
             i += 2
@@ -252,18 +278,31 @@ def _validate_segment(tokens: list[str], *, cwd: Path, root: Path, temp: Path) -
         if tok.startswith("-") and tok != "-":
             opt_name = tok.split("=", 1)[0]
             if "=" in tok:
+                value = tok.split("=", 1)[1]
                 if opt_name in path_opts:
-                    reason = _check_path(tok.split("=", 1)[1], cwd=cwd, root=root)
+                    reason = _check_path(value, cwd=cwd, root=root,
+                                         allow_dollar=allow_substitution,
+                                         assigned_vars=assigned_vars)
                     if reason:
                         return reason
                 elif opt_name not in data_opts:
-                    reason = _check_simple(tok.split("=", 1)[1])
+                    if not allow_substitution and "$" in value:
+                        vars_used = _dollar_vars(value)
+                        if not vars_used or not all(v in assigned_vars for v in vars_used):
+                            return (
+                                f"Option {opt_name!r} value {value!r} uses a "
+                                "variable that is not assigned in this command; "
+                                "assign it first or use a literal path"
+                            )
+                    reason = _check_simple(value)
                     if reason:
                         return reason
             elif opt_name in path_opts:
                 if i + 1 >= len(tokens):
                     return f"Option {opt_name!r} without a value"
-                reason = _check_path(tokens[i + 1], cwd=cwd, root=root)
+                reason = _check_path(tokens[i + 1], cwd=cwd, root=root,
+                                     allow_dollar=allow_substitution,
+                                     assigned_vars=assigned_vars)
                 if reason:
                     return reason
                 i += 1  # consume the path value
@@ -304,7 +343,9 @@ def _validate_segment(tokens: list[str], *, cwd: Path, root: Path, temp: Path) -
             # First positional is the script file — validated as a path.
             # Everything after it is the script's own argv (runtime guard
             # confines actual file access), so stop checking this segment.
-            reason = _check_path(tok, cwd=cwd, root=root)
+            reason = _check_path(tok, cwd=cwd, root=root,
+                                 allow_dollar=allow_substitution,
+                                 assigned_vars=assigned_vars)
             if reason:
                 return reason
             return None
@@ -315,7 +356,9 @@ def _validate_segment(tokens: list[str], *, cwd: Path, root: Path, temp: Path) -
             first_pos_seen = True
             i += 1
             continue
-        reason = _check_path(tok, cwd=cwd, root=root)
+        reason = _check_path(tok, cwd=cwd, root=root,
+                             allow_dollar=allow_substitution,
+                             assigned_vars=assigned_vars)
         if reason:
             return reason
         i += 1
@@ -332,9 +375,13 @@ def _check_git_subcommand(subcommand: str) -> str | None:
     return None
 
 
-def _check_redirect(tok: str, *, cwd: Path, root: Path, temp: Path) -> str | None:
+def _check_redirect(
+    tok: str, *, cwd: Path, root: Path, temp: Path, allow_dollar: bool,
+    assigned_vars: set[str],
+) -> str | None:
     """Redirection targets must stay in the project or the system temp dir."""
-    reason = _check_path(tok, cwd=cwd, root=root)
+    reason = _check_path(tok, cwd=cwd, root=root, allow_dollar=allow_dollar,
+                         assigned_vars=assigned_vars)
     if reason is None:
         return None
     # Absolute paths inside the system temp dir (e.g. > /tmp/sorted.txt) are
@@ -347,6 +394,24 @@ def _check_redirect(tok: str, *, cwd: Path, root: Path, temp: Path) -> str | Non
         except OSError:
             pass
     return reason
+
+
+def _check_assignment(tok: str, *, allow_dollar: bool) -> str | None:
+    """Validate the value of a leading ``VAR=value`` assignment.
+
+    The value may be expanded through ``$VAR`` in a later argument, so an
+    escape path hidden in the value (``p=../proj-b``) must be rejected even
+    though the assignment itself touches no files.  ``allow_dollar`` relaxes
+    the check for code_executor's bash mode, where the environment variables
+    (OUTPUT_DIR, PROJECT_DIR, HOME) all point inside the project.
+    """
+    value = tok.split("=", 1)[1]
+    if not allow_dollar and "$" in value:
+        return (
+            f"Assigned value {value!r} contains variable expansion, which "
+            "cannot be validated; assign a literal path instead"
+        )
+    return _check_simple(value)
 
 
 def _check_simple(value: str) -> str | None:
@@ -363,13 +428,35 @@ def _check_simple(value: str) -> str | None:
     return None
 
 
-def _check_path(tok: str, *, cwd: Path, root: Path) -> str | None:
+_DOLLAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _dollar_vars(tok: str) -> list[str]:
+    """Variable names referenced by $var / ${var} expansions in *tok*."""
+    return [m.group(1) or m.group(2) for m in _DOLLAR_RE.finditer(tok)]
+
+
+def _check_path(
+    tok: str, *, cwd: Path, root: Path, allow_dollar: bool, assigned_vars: set[str],
+) -> str | None:
     reason = _check_simple(tok)
     if reason:
         return reason
     # Non-path pseudo-arguments (stdin marker, current dir, null device).
     if tok in ("-", ".", "/dev/null"):
         return None
+    if not allow_dollar and "$" in tok:
+        # Only variables assigned earlier in THIS command string may appear in
+        # path arguments — their values were validated at the assignment site.
+        # Host env vars ($HOME, $PATH) or positional markers ($1, $@) expand
+        # to anything and would defeat the token-level path checks.
+        vars_used = _dollar_vars(tok)
+        if not vars_used or not all(v in assigned_vars for v in vars_used):
+            return (
+                f"Path {tok!r} uses a variable that is not assigned in this "
+                "command; assign it first (VAR=value) or use a literal path "
+                "inside the project"
+            )
     # Plain filenames without separators resolve inside cwd (already confined).
     if "/" in tok or "\\" in tok or _DRIVE_RE.match(tok):
         try:

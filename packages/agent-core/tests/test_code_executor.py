@@ -1,6 +1,7 @@
 """Tests for the code_executor tool: sandboxing, path isolation, and bash validation."""
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import pytest
@@ -155,24 +156,101 @@ async def test_python_output_dir_write(sibling_projects, guarded_temp):
 async def test_python_ctypes_blocked_by_guard(sibling_projects, guarded_temp):
     proj_a, _, _ = sibling_projects
     tool = CodeExecutorTool()
+    # User code naming ctypes is rejected at the text level (pandas imports
+    # it internally, so the runtime guard must not block the import itself).
     result = await tool.execute(
         {"code": "import ctypes", "language": "python"},
+        make_context(str(proj_a)),
+    )
+    assert "error" in result
+
+
+async def test_python_subprocess_blocked_by_guard(sibling_projects, guarded_temp):
+    proj_a, _, _ = sibling_projects
+    # Naming subprocess in the code text is caught by _BLOCKED_IMPORTS regex
+    # (first layer) — a plain `import subprocess` never reaches the runtime.
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import subprocess", "language": "python"},
+        make_context(str(proj_a)),
+    )
+    assert "error" in result
+
+
+async def test_python_subprocess_popen_blocked_by_guard(sibling_projects, guarded_temp):
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    # Dynamically constructed import (splitting the name defeats the text
+    # regex) still must not escape: the strict guard denies the Popen CALL.
+    result = await tool.execute(
+        {"code": "m = __import__('sub' + 'process'); m.run('echo hi', shell=True)",
+         "language": "python"},
         make_context(str(proj_a)),
     )
     assert result.get("exit_code", 1) != 0
     assert "agent-guard" in result["stderr"]
 
 
-async def test_python_subprocess_blocked_by_guard(sibling_projects, guarded_temp):
+async def test_python_subprocess_import_allowed(sibling_projects, guarded_temp):
     proj_a, _, _ = sibling_projects
-    # Use __import__ to bypass the _BLOCKED_IMPORTS regex; the guard's import
-    # hook is the second layer that should still block it.
     tool = CodeExecutorTool()
+    # matplotlib/pandas import subprocess internally (font probing, IO);
+    # blocking the import broke both, so it must stay allowed.
     result = await tool.execute(
-        {"code": "__import__('subprocess')", "language": "python"},
+        {"code": "m = __import__('sub' + 'process'); print('ok')",
+         "language": "python"},
         make_context(str(proj_a)),
     )
-    assert result.get("exit_code", 1) != 0
+    assert result.get("exit_code") == 0, result
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("matplotlib") is None,
+    reason="matplotlib not installed",
+)
+async def test_python_matplotlib_import_works(sibling_projects, guarded_temp):
+    """Regression: the strict guard used to block matplotlib (it imports
+    subprocess); it must keep working for plotting in code_executor."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import matplotlib", "language": "python"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result.get("stderr", result)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("pandas") is None,
+    reason="pandas not installed",
+)
+async def test_python_pandas_import_works(sibling_projects, guarded_temp):
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import pandas", "language": "python"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result.get("stderr", result)
+
+
+async def test_scratch_dir_creation_failure_returns_error(
+    sibling_projects, guarded_temp, monkeypatch,
+):
+    """A read-only/blocked scratch dir must return an error dict, not crash."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+
+    def _boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "mkdir", _boom)
+    result = await tool.execute(
+        {"code": "print(1)", "language": "python"},
+        make_context(str(proj_a)),
+    )
+    assert "error" in result
+    assert "scratch" in result["error"]
 
 
 async def test_python_os_system_blocked_by_guard(sibling_projects, guarded_temp):

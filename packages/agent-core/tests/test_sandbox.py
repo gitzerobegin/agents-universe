@@ -141,6 +141,15 @@ ALLOWED = [
     "tr '/' '-' names.txt",
     "jq --arg name value data.json",
     "git commit -F message.txt",
+    # "Compute first, then use" — variables assigned earlier in the command
+    # string may appear in paths (their values were validated):
+    "f=notes.md; cat $f",
+    "f=notes.md; wc $f",
+    "out=build/out.txt; mv $out final.txt",
+    "d=sub; grep -rn pat $d",
+    "x=42; echo $x",
+    "echo $PATH",                      # data command: args are never paths
+    "git -m \"see $f in notes\" commit",  # data value, not a path
 ]
 
 DENIED = [
@@ -174,6 +183,20 @@ DENIED = [
     "jq -f ../prog.jq data.json",        # path-valued options stay checked
     "awk -f ../prog.awk data.txt",
     "sort -o ../out.txt data.txt",
+    # Variable-expansion smuggling: $VAR in a path argument can only be
+    # trusted when assigned earlier in this command (values are validated);
+    # host env vars and unassigned vars are rejected outright.
+    "p=../proj-b; cat $p/secret.txt",
+    "p=../proj-b; cat ${p}/secret.txt",
+    "p=../proj-b; cat $p",
+    "p=../proj-b; git -C $p status",
+    "p=../proj-b; echo x > $p/out.txt",
+    "p=$HOME/x; cat $p",                  # assignment value itself expands
+    "cat $HOME/secret.txt",               # env var path — not assigned here
+    "git -C $HOME status",
+    "ls $HOME",
+    "cat $1",
+    "cat $$/x",
     "cat \"unclosed",
 ]
 
@@ -280,11 +303,13 @@ def test_guard_denies_copyfile_outside(sandbox_dirs):
     assert not (proj_b / "copy.txt").exists()
 
 
-def test_guard_blocks_ctypes_pty_and_os_system(sandbox_dirs):
+def test_guard_blocks_pty_and_os_system(sandbox_dirs):
     proj_a, _, fake_temp = sandbox_dirs
     env = guarded_env(proj_a, fake_temp)
+    # ctypes import stays allowed (pandas imports it at module level); the
+    # tools' text-level regexes reject user code that names it explicitly.
     r = run_python("import ctypes", cwd=proj_a, env=env)
-    assert r.returncode != 0 and "agent-guard" in r.stderr
+    assert r.returncode == 0, r.stderr
     r = run_python("import pty", cwd=proj_a, env=env)
     assert r.returncode != 0 and "agent-guard" in r.stderr
     r = run_python("import os; os.system('echo hi')", cwd=proj_a, env=env)
@@ -293,12 +318,25 @@ def test_guard_blocks_ctypes_pty_and_os_system(sandbox_dirs):
     assert r.returncode != 0 and "agent-guard" in r.stderr
 
 
-def test_guard_strict_blocks_subprocess_import(sandbox_dirs):
+def test_guard_strict_blocks_subprocess_popen(sandbox_dirs):
     proj_a, _, fake_temp = sandbox_dirs
-    r = run_python("import subprocess", cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True))
+    # The import itself stays allowed (matplotlib/pandas need it); the Popen
+    # CALL is what strict mode denies.
+    r = run_python(
+        "import subprocess; subprocess.run(['echo', 'hi'], capture_output=True)",
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True),
+    )
     assert r.returncode != 0 and "agent-guard" in r.stderr
-    # Non-strict keeps subprocess importable (pytest plugins may need it).
-    r = run_python("import subprocess; print('ok')", cwd=proj_a, env=guarded_env(proj_a, fake_temp))
+    r = run_python(
+        "import subprocess; print('ok')",
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True),
+    )
+    assert r.returncode == 0, r.stderr
+    # Non-strict keeps subprocess fully usable (pytest plugins may need it).
+    r = run_python(
+        "import subprocess; subprocess.run(['echo', 'hi'], capture_output=True); print('ok')",
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp),
+    )
     assert r.returncode == 0, r.stderr
 
 

@@ -20,7 +20,7 @@ from typing import Any
 
 import frontmatter
 
-from ..paths import KNOWLEDGE_SLUG_RE
+from ..paths import KNOWLEDGE_SLUG_RE, PathEscapeError, resolve_within
 from .base import Tool, ToolContext
 
 _log = logging.getLogger("agent_core.knowledge_rw")
@@ -29,13 +29,14 @@ _SLUG_RE = KNOWLEDGE_SLUG_RE
 
 
 def _safe_resolve(slug: str, knowledge_dir: Path) -> Path | None:
-    """Resolve slug to a path within knowledge_dir. Returns None if traversal detected."""
-    if not slug or ".." in slug.split("/"):
+    """Resolve slug to a path within knowledge_dir. Returns None on invalid
+    slug format or traversal."""
+    if not slug or not _SLUG_RE.match(slug):
         return None
-    target = (knowledge_dir / f"{slug}.md").resolve()
-    if not target.is_relative_to(knowledge_dir.resolve()):
+    try:
+        return resolve_within(knowledge_dir, f"{slug}.md")
+    except PathEscapeError:
         return None
-    return target
 
 
 class KnowledgeRWTool(Tool):
@@ -188,7 +189,7 @@ class KnowledgeRWTool(Tool):
             return {"error": "slug is required for read operation"}
         file_path = _safe_resolve(slug, knowledge_dir)
         if file_path is None:
-            return {"error": f"Invalid slug: path traversal detected in {slug!r}"}
+            return {"error": f"Invalid slug: {slug!r}"}
         import logging
         _log = logging.getLogger("agent_core.knowledge_rw")
         # Log the slug only — avoid leaking host filesystem structure into logs
@@ -291,7 +292,7 @@ class KnowledgeRWTool(Tool):
 
         file_path = _safe_resolve(slug, knowledge_dir)
         if file_path is None:
-            return {"error": f"Invalid slug: path traversal detected in {slug!r}"}
+            return {"error": f"Invalid slug: {slug!r}"}
 
         ctx = context.project_context
         if ctx is None:
@@ -359,7 +360,7 @@ class KnowledgeRWTool(Tool):
 
         file_path = _safe_resolve(slug, knowledge_dir)
         if file_path is None:
-            return {"error": f"Invalid slug: path traversal detected in {slug!r}"}
+            return {"error": f"Invalid slug: {slug!r}"}
 
         ctx = context.project_context
         if ctx is None:

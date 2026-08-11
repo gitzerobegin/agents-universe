@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -51,13 +52,56 @@ def redact_secrets(text: str, secrets: dict[str, str]) -> str:
     return text
 
 
-def _build_env(context: ToolContext, *, extra: dict[str, str] | None = None) -> dict[str, str]:
+# Synthetic git identity for stock containers that ship no git config.
+# Injected ONLY for the fields the repo (or global/system config) does not
+# define — git resolves identity as env vars > config files, so unconditional
+# injection would silently replace a repo-local user.name/email.
+_GIT_IDENTITY_DEFAULTS = {
+    "GIT_AUTHOR_NAME": "Agents Universe",
+    "GIT_AUTHOR_EMAIL": "agents-universe@localhost",
+    "GIT_COMMITTER_NAME": "Agents Universe",
+    "GIT_COMMITTER_EMAIL": "agents-universe@localhost",
+}
+
+
+def _repo_missing_git_identity(cwd: str) -> dict[str, str]:
+    """Return the synthetic git identity env for identity fields that are missing.
+
+    Probes ``git config user.name`` / ``user.email`` (merged local + global +
+    system). A non-repo directory reports no identity and gets the defaults,
+    which is harmless — git commit would fail there for other reasons anyway.
+    Returns {} when git itself is unavailable.
+    """
+    identity: dict[str, str] = {}
+    try:
+        for key in ("name", "email"):
+            proc = subprocess.run(
+                ["git", "-C", cwd, "config", f"user.{key}"],
+                capture_output=True, text=True, timeout=5,
+            )
+            configured = proc.returncode == 0 and bool(proc.stdout.strip())
+            if not configured:
+                env_name = f"GIT_AUTHOR_{key.upper()}"
+                identity[env_name] = _GIT_IDENTITY_DEFAULTS[env_name]
+                identity[f"GIT_COMMITTER_{key.upper()}"] = _GIT_IDENTITY_DEFAULTS[f"GIT_COMMITTER_{key.upper()}"]
+    except Exception:
+        return {}  # git missing or broken — leave the environment untouched
+    return identity
+
+
+def _build_env(
+    context: ToolContext,
+    *,
+    extra: dict[str, str] | None = None,
+    git_identity: dict[str, str] | None = None,
+) -> dict[str, str]:
     """Build subprocess environment with JAVA_HOME/bin on PATH.
 
     Uses safe_env() to strip credential-like keys (SECRET_KEY, DB URLs,
     etc.) so LLM-generated commands cannot exfiltrate secrets. `extra` is
     merged AFTER the strip — it carries vault-resolved secrets whose plaintext
     never enters the LLM context (injected only into the subprocess env).
+    `git_identity` carries only the identity fields the repo does not define.
     """
     env = context.safe_env()
     java_home = env.get("JAVA_HOME", "")
@@ -67,12 +111,10 @@ def _build_env(context: ToolContext, *, extra: dict[str, str] | None = None) -> 
         if java_bin not in path.split(os.pathsep):
             env["PATH"] = java_bin + os.pathsep + path
     # Stock containers ship no git identity, so `git commit` would fail with
-    # "Please tell me who you are". Inject a clearly-synthetic default; real
-    # GIT_AUTHOR_*/GIT_COMMITTER_* env vars (or repo-local `git config`) win.
-    env.setdefault("GIT_AUTHOR_NAME", "Agents Universe")
-    env.setdefault("GIT_AUTHOR_EMAIL", "agents-universe@localhost")
-    env.setdefault("GIT_COMMITTER_NAME", "Agents Universe")
-    env.setdefault("GIT_COMMITTER_EMAIL", "agents-universe@localhost")
+    # "Please tell me who you are". Only fill the missing fields — real repo
+    # or global config (or explicit env vars) must keep winning.
+    if git_identity:
+        env.update(git_identity)
     # Arm the sitecustomize file-access guard for any Python this command
     # (or its children) spawns. Inherits through the whole process tree.
     env.update(python_guard_env(context.project_fs_path))
@@ -257,7 +299,10 @@ class ShellTool(Tool):
         except OSError as exc:
             return {"error": f"Failed to prepare npm cache: {exc}"}
 
-        env = _build_env(context, extra=resolved_env or None)
+        # Only fill git identity fields the repo does not configure (never
+        # override a repo-local or global git identity).
+        git_identity = await asyncio.to_thread(_repo_missing_git_identity, cwd)
+        env = _build_env(context, extra=resolved_env or None, git_identity=git_identity)
         try:
             if _SHELL_ARGS:
                 proc = await asyncio.create_subprocess_exec(

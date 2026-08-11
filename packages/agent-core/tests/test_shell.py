@@ -1,4 +1,5 @@
 """Tests for the shell tool env_refs secret injection and output redaction."""
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -441,13 +442,14 @@ async def test_python_guard_denies_cross_project_read(sibling_projects, guarded_
     assert "agent-guard" in result["stderr"]
 
 
-async def test_python_guard_blocks_ctypes_and_os_system(sibling_projects, guarded_temp):
+async def test_python_guard_blocks_os_system(sibling_projects, guarded_temp):
     proj_a, _, _ = sibling_projects
     tool = shell_module.ShellTool()
     ctx = make_context(project_fs_path=str(proj_a))
-    result = await tool.execute({"command": 'python -c "import ctypes"'}, ctx)
-    assert result.get("exit_code", 1) != 0
-    assert "agent-guard" in result["stderr"]
+    # ctypes import stays allowed (pandas needs it internally) — the guard
+    # blocks the dangerous CALL paths (os.system/os.exec), not library imports.
+    result = await tool.execute({"command": 'python -c "import ctypes; print(\'ok\')"'}, ctx)
+    assert result.get("exit_code") == 0, result
     result = await tool.execute(
         {"command": 'python -c "import os; os.system(\'echo hi\')"'}, ctx
     )
@@ -489,24 +491,57 @@ async def test_python_guard_keeps_pytest_working(sibling_projects, guarded_temp)
 # ---------------------------------------------------------------------------
 
 
-def test_build_env_injects_default_git_identity(monkeypatch):
-    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
-        monkeypatch.delenv(var, raising=False)
-    env = shell_module._build_env(make_context())
+def _init_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    import subprocess
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+
+
+def test_repo_missing_identity_returns_defaults(tmp_path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    env = shell_module._repo_missing_git_identity(str(repo))
     assert env["GIT_AUTHOR_NAME"] == "Agents Universe"
     assert env["GIT_AUTHOR_EMAIL"] == "agents-universe@localhost"
     assert env["GIT_COMMITTER_NAME"] == "Agents Universe"
     assert env["GIT_COMMITTER_EMAIL"] == "agents-universe@localhost"
 
 
-def test_build_env_respects_existing_git_identity(monkeypatch):
-    monkeypatch.setenv("GIT_COMMITTER_NAME", "Real User")
+def test_repo_with_identity_returns_nothing(tmp_path):
+    import subprocess
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    subprocess.run(["git", "config", "user.name", "Repo Alice"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "alice@repo.com"], cwd=repo, check=True)
+    env = shell_module._repo_missing_git_identity(str(repo))
+    assert env == {}
+
+
+def test_repo_with_partial_identity_fills_only_gaps(tmp_path):
+    import subprocess
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    subprocess.run(["git", "config", "user.name", "Repo Alice"], cwd=repo, check=True)
+    env = shell_module._repo_missing_git_identity(str(repo))
+    assert env == {
+        "GIT_AUTHOR_EMAIL": "agents-universe@localhost",
+        "GIT_COMMITTER_EMAIL": "agents-universe@localhost",
+    }
+    assert "GIT_AUTHOR_NAME" not in env  # repo identity must win
+
+
+def test_build_env_does_not_inject_git_identity(monkeypatch):
+    """_build_env never injects git identity itself — execute() probes the repo
+    and passes only the missing fields via git_identity."""
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(var, raising=False)
     env = shell_module._build_env(make_context())
-    assert env["GIT_COMMITTER_NAME"] == "Real User"
+    assert "GIT_AUTHOR_NAME" not in env
+    assert "GIT_COMMITTER_EMAIL" not in env
 
 
 async def test_git_commit_works_out_of_the_box(sibling_projects, guarded_temp, monkeypatch):
-    """Stock containers have no git identity; the injected default must make
+    """Stock containers have no git identity; the probed default must make
     `git commit` work without any `git config` call. Also covers repo-local
     config, -c overrides, -C into a subdir, and data strings with ../."""
     for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
@@ -534,3 +569,31 @@ async def test_git_commit_works_out_of_the_box(sibling_projects, guarded_temp, m
     # reset/rebase-class subcommands pass validation.
     result = await tool.execute({"command": "git reset --hard HEAD"}, ctx)
     assert "error" not in result, result
+
+
+async def test_git_commit_respects_repo_identity(sibling_projects, guarded_temp, monkeypatch):
+    """A repo with its own user.name/user.email must keep it — the synthetic
+    env identity must never override repo-local git config."""
+    import subprocess
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(var, raising=False)
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+
+    result = await tool.execute({"command": "git init"}, ctx)
+    assert result.get("exit_code") == 0, result
+    result = await tool.execute({"command": "git config user.name \"Repo Alice\""}, ctx)
+    assert "error" not in result, result
+    result = await tool.execute({"command": "git config user.email alice@repo.com"}, ctx)
+    assert "error" not in result, result
+    result = await tool.execute({"command": "git add local.txt"}, ctx)
+    assert "error" not in result, result
+    result = await tool.execute({"command": "git commit -m first"}, ctx)
+    assert result.get("exit_code") == 0, result
+
+    author = subprocess.run(
+        ["git", "log", "-1", "--format=%an <%ae>"],
+        cwd=str(proj_a), capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert author == "Repo Alice <alice@repo.com>", author

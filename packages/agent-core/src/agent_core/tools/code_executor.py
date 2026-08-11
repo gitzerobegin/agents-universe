@@ -64,8 +64,11 @@ class CodeExecutorTool(Tool):
         "required": ["code"],
     }
 
+    # ctypes is on the text blocklist (not the runtime import blocklist —
+    # pandas imports it internally); user code naming it explicitly is
+    # rejected, while library imports keep working.
     _BLOCKED_IMPORTS = re.compile(
-        r"\b(subprocess|os\.system|os\.popen|os\.execv|os\.execl|pty|pexpect|fabric|invoke)\b"
+        r"\b(subprocess|os\.system|os\.popen|os\.execv|os\.execl|pty|ctypes|_ctypes|pexpect|fabric|invoke)\b"
     )
     _BLOCKED_BASH = re.compile(
         r"\b(curl|wget|npx|npm|node|tsx|python3?|ssh|scp|rsync|nc|ncat|telnet|ftp)\b"
@@ -96,8 +99,8 @@ class CodeExecutorTool(Tool):
         # in finally.  No TEMP/TMP/TMPDIR injection - the user explicitly
         # requested the temp dir stay inside the project.
         work_dir = project_cwd / ".tmp" / "work" / f"code-{uuid.uuid4().hex[:8]}"
-        work_dir.mkdir(parents=True, exist_ok=True)
         try:
+            work_dir.mkdir(parents=True, exist_ok=True)
             output_dir = work_dir / "output"
             output_dir.mkdir(exist_ok=True)
 
@@ -117,8 +120,9 @@ class CodeExecutorTool(Tool):
 
             # safe_env() strips SECRET_KEY, DB connection strings, etc.
             # python_guard_env arms the sitecustomize audit hook in the child
-            # (strict=True blocks import subprocess/pty, matching the
-            # _BLOCKED_IMPORTS regex above as a second layer).
+            # (strict=True denies subprocess.Popen calls, matching the
+            # _BLOCKED_PYTHON regex above as a second layer; subprocess import
+            # stays allowed so matplotlib/pandas keep working).
             extra: dict[str, str] = {
                 "HOME": str(work_dir),
                 "OUTPUT_DIR": str(output_dir),
@@ -175,6 +179,8 @@ class CodeExecutorTool(Tool):
             if images:
                 result["images"] = images
             return result
+        except OSError as exc:
+            return {"error": f"Failed to create scratch directory inside the project: {exc}"}
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 

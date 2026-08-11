@@ -26,7 +26,9 @@ exactly that, so ``python -m pytest`` keeps working even on Windows).
 Residual risks (accepted, defense-in-depth only):
   - Non-Python commands spawned via ``subprocess`` from guarded Python are not
     covered in non-strict mode (strict mode, ``_AGENT_BLOCK_SUBPROCESS=1``,
-    blocks the subprocess import itself).
+    denies the ``subprocess.Popen`` call itself, with a narrow fc-list/fc-cache
+    allowlist for matplotlib's font probing; ``import subprocess`` stays
+    allowed because matplotlib/pandas need it).
   - ``os.posix_spawn``/``os.spawn*`` and fd-inherited operations are not hooked.
   - ``os.stat``/``os.lstat``/``os.access``/``os.readlink`` emit NO audit events
     in CPython 3.12 (verified on Linux and Windows despite the docs table), so
@@ -128,9 +130,18 @@ if _project_root:
     # bytecode write there would trip the guard itself.
     sys.dont_write_bytecode = True
 
-    _BLOCKED_IMPORTS = frozenset({"ctypes", "_ctypes", "pty"})
-    if os.environ.get(_BLOCK_SUBPROCESS_ENV) == "1":
-        _BLOCKED_IMPORTS = _BLOCKED_IMPORTS | {"subprocess"}
+    # NOTE: ctypes/_ctypes are deliberately NOT blocked — pandas imports
+    # ctypes at module level (errors module), so blocking it broke pandas in
+    # both the shell and code_executor paths. The tools' text-level regexes
+    # reject user code that names ctypes explicitly; the residual dynamic
+    # import is accepted defense-in-depth risk (same tier as subprocess).
+    _BLOCKED_IMPORTS = frozenset({"pty"})
+    _STRICT = os.environ.get(_BLOCK_SUBPROCESS_ENV) == "1"
+    # NOTE: strict mode deliberately does NOT block `import subprocess`.
+    # matplotlib and pandas import it internally (font probing, IO helpers);
+    # blocking the import broke both. The guard instead denies the Popen CALL
+    # below — the actual escape path — and the tool's text-level regex already
+    # blocks user code that names subprocess explicitly.
 
     # Reentrancy guard: canonicalizing a path may itself trigger audited
     # syscalls (e.g. realpath's lstat on Linux). Those inner events must not
@@ -225,6 +236,24 @@ if _project_root:
                 f"[agent-guard] {event} is blocked in the agent sandbox; "
                 "use the shell tool instead"
             )
+
+        if event == "subprocess.Popen" and _STRICT:
+            argv = args[0] if args else None
+            # Narrow allowlist: matplotlib probes system fonts via fc-list /
+            # fc-cache on Linux. Everything else denies the spawn — this is
+            # the call site that would escape the file guard.
+            if not (
+                isinstance(argv, (list, tuple))
+                and argv
+                and isinstance(argv[0], str)
+                and argv[0].replace("\\", "/").rsplit("/", 1)[-1]
+                in ("fc-list", "fc-cache")
+            ):
+                raise PermissionError(
+                    "[agent-guard] subprocess.Popen is blocked in the strict "
+                    "sandbox; use the shell tool for external commands"
+                )
+            return
 
         if event == "import":
             name = args[0] if args else None
