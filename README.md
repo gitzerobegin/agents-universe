@@ -174,6 +174,8 @@ agents-universe/
 │   │       ├── knowledge/        # 知识加载与索引
 │   │       ├── skills/           # 技能引擎
 │   │       ├── tools/            # Agent 工具系统
+│   │       ├── sandbox.py        # 双层沙箱（命令验证 + 文件守卫）
+│   │       ├── sandbox_guard/    # CPython audit hook 文件守卫
 │   │       └── workflows/        # 工作流执行器
 │   │
 │   ├── api/              # FastAPI Web 服务
@@ -193,7 +195,10 @@ agents-universe/
 │           ├── components/       # Vue 组件
 │           ├── stores/           # Pinia 状态管理
 │           ├── composables/      # WebSocket、路由等组合式函数
-│           └── router/           # Vue Router 路由定义
+│           ├── router/           # Vue Router 路由定义
+│           ├── pages/            # 页面视图
+│           ├── layouts/          # 页面布局
+│           └── api/              # REST API 客户端
 │
 ├── agents/               # Agent 定义 (*.agent.md) + 技能 (skills/**/*.md)
 ├── workflows/            # 工作流定义 (*.workflow.md)
@@ -202,8 +207,12 @@ agents-universe/
 │   ├── technical/        # 技术知识
 │   ├── categories.yaml   # 项目分类注册表（各分类的知识条目子集）
 │   └── _template/        # 新项目知识条目源文件
-├── docker-compose.yml    # 完整容器编排
-└── Dockerfile            # Multi-stage 构建
+├── scaffold/             # 子项目测试脚手架（Playwright 配置，新项目 tests/ 初始化源）
+├── docker-compose.yml    # 容器编排（另含 .local 本地 / .example 示例变体）
+├── docker-entrypoint.sh  # 容器入口：DB 迁移 → nginx → uvicorn
+├── nginx-combined.conf   # nginx 反代配置（Web UI 与 /api 转发）
+├── Dockerfile            # Multi-stage 构建
+└── *.ps1                 # Windows 本地开发与部署脚本（dev-start / deploy-local / build-deploy）
 ```
 
 ## 核心设计
@@ -255,7 +264,7 @@ agents-universe/
 ├── skills/         ← 项目级技能（同名覆盖全局技能）
 ├── workflows/      ← 项目级工作流
 ├── knowledge/      ← 按项目分类初始化知识条目子集
-├── tests/          ← QA Agent 生成测试脚本
+├── tests/          ← 初始化自带 Playwright 脚手架（scaffold/tests/），QA Agent 生成测试脚本
 └── .tmp/
     ├── media/{conversation_id}/   ← 截图和生成的图片
     └── work/                      ← 临时工作文件

@@ -61,7 +61,7 @@ docker compose up --build
     ├── skills/        ← project-scoped skills (shadow global same-slug)
     ├── workflows/     ← project-scoped workflows (shadow global same-slug)
     ├── knowledge/      ← initialized from knowledge/_template/ (subset by category, see knowledge/categories.yaml)
-    ├── tests/          ← QA agent generates test scripts here
+    ├── tests/          ← initialized with Playwright scaffold (scaffold/tests/); QA agent generates test scripts here
     └── .tmp/
         ├── media/{conversation_id}/   ← screenshots and generated images
         └── work/                      ← temporary working files
