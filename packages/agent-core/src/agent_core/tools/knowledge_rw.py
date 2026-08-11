@@ -42,17 +42,20 @@ def _safe_resolve(slug: str, knowledge_dir: Path) -> Path | None:
 class KnowledgeRWTool(Tool):
     name = "knowledge_rw"
     prompt_hint = (
-        "Read/write project knowledge Markdown and manage what is loaded into context; "
-        "writes through this tool keep the knowledge index in sync, so prefer it over "
+        "Read/write/delete project knowledge Markdown and manage what is loaded into context; "
+        "writes and deletes through this tool keep the knowledge index in sync, so prefer it over "
         "filesystem for knowledge files. Use 'load' for files needed across turns, "
         "'read' for one-off lookups."
     )
     description = (
-        "Read, write, load, unload, refresh, or list Markdown knowledge files. "
+        "Read, write, delete, load, unload, refresh, or list Markdown knowledge files. "
         "Use 'load' to bring detail files into persistent context (visible across turns). "
         "Use 'read' for one-time access. Use 'unload' to release dynamic context. "
         "Use 'refresh' to reload a file that was updated. "
         "Use 'children' to list immediate children of a knowledge file. "
+        "Use 'delete' to remove a knowledge file and its database index row together. "
+        "Use 'purge' to clean up database index rows whose files no longer exist "
+        "(optional slug purges a single row; without slug purges all residue for the project). "
         "Slug format: '{category}/{filename-without-extension}'."
     )
     parameters = {
@@ -60,7 +63,7 @@ class KnowledgeRWTool(Tool):
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["read", "write", "load", "unload", "refresh", "status", "list", "search_by_slug", "children"],
+                "enum": ["read", "write", "delete", "purge", "load", "unload", "refresh", "status", "list", "search_by_slug", "children"],
             },
             "slug": {
                 "type": "string",
@@ -116,6 +119,12 @@ class KnowledgeRWTool(Tool):
 
         elif operation == "children":
             return self._op_children(params, context)
+
+        elif operation == "delete":
+            return await self._op_delete(params, knowledge_dir, context)
+
+        elif operation == "purge":
+            return await self._op_purge(params, context)
 
         return {"error": f"Unknown operation: {operation}"}
 
@@ -280,6 +289,100 @@ class KnowledgeRWTool(Tool):
 
             # Warn if a primary API file is too large without detail children
             result = self._check_split_warning(slug, content, knowledge_dir, result)
+
+        return result
+
+    async def _op_delete(self, params: dict, knowledge_dir: Path, context: ToolContext) -> dict:
+        """Delete a knowledge file and its DB metadata row together."""
+        if context.project_id is None:
+            return {"error": "No project context — refusing to delete knowledge"}
+        slug = params.get("slug")
+        if not slug:
+            return {"error": "slug is required for delete operation"}
+        file_path = _safe_resolve(slug, knowledge_dir)
+        if file_path is None:
+            return {"error": f"Invalid slug: {slug!r}"}
+
+        # Remove the file; a missing file is not an error — the DB row may
+        # still be stale and needs cleaning up below.
+        file_existed = await asyncio.to_thread(file_path.exists)
+        if file_existed:
+            await asyncio.to_thread(file_path.unlink)
+
+        # Best-effort DB row deletion (never blocks success of the file delete).
+        db_action = "skipped"
+        if context.db_session is not None:
+            try:
+                from agent_core.knowledge.index import delete_one
+
+                result = await delete_one(slug, context.project_id, context.db_session)
+                db_action = result.get("action", "error")
+            except Exception:
+                _log.warning("Knowledge delete failed for slug=%s project=%s", slug, context.project_id, exc_info=True)
+
+        # Drop the entry from the in-memory conversation context so
+        # status/children/deferred reflect the removal immediately.
+        ctx = context.project_context
+        if ctx is not None:
+            ctx.deferred_entries.pop(slug, None)
+            ctx.loaded_content.pop(slug, None)
+            ctx.overflow_slugs = [s for s in ctx.overflow_slugs if s != slug]
+            ctx.overflow_entries.pop(slug, None)
+            from agent_core.knowledge.loader import unload_dynamic_entry
+
+            unload_dynamic_entry(ctx, slug)
+
+        # Full invalidate: invalidate_slug only evicts cached content, while
+        # the stale entries list is what feeds deferred_entries next time.
+        if context.knowledge_cache is not None:
+            context.knowledge_cache.invalidate(context.project_id)
+
+        if context.session is not None:
+            try:
+                await context.session.emit("knowledge_updated", slug=slug)
+            except Exception:
+                _log.debug("knowledge_updated emit failed for slug=%s", slug, exc_info=True)
+
+        return {"success": True, "slug": slug, "file_deleted": file_existed, "db_row": db_action}
+
+    async def _op_purge(self, params: dict, context: ToolContext) -> dict:
+        """Delete stale knowledge_metadata rows only (no file changes).
+
+        With slug: delete that single DB row (file state irrelevant). Without
+        slug: purge every row in the project whose file no longer exists on
+        disk — cleans up residue from earlier file deletions.
+        """
+        if context.project_id is None:
+            return {"error": "No project context — refusing to purge knowledge"}
+        if context.db_session is None:
+            return {"error": "No database session available"}
+
+        slug = params.get("slug")
+        try:
+            if slug:
+                if not _SLUG_RE.match(slug):
+                    return {"error": f"Invalid slug: {slug!r}"}
+                from agent_core.knowledge.index import delete_one
+
+                result = await delete_one(slug, context.project_id, context.db_session)
+                deleted = result.get("action") == "deleted"
+            else:
+                from agent_core.knowledge.index import purge_residue
+
+                result = await purge_residue(context.project_id, context.db_session)
+                deleted = result.get("count", 0) > 0
+        except Exception:
+            _log.warning("Knowledge purge failed for project=%s slug=%s", context.project_id, slug, exc_info=True)
+            return {"error": f"Purge failed: {slug or 'all'}"}
+
+        if deleted:
+            if context.knowledge_cache is not None:
+                context.knowledge_cache.invalidate(context.project_id)
+            if context.session is not None:
+                try:
+                    await context.session.emit("knowledge_updated", slug=slug or "")
+                except Exception:
+                    _log.debug("knowledge_updated emit failed after purge project=%s", context.project_id, exc_info=True)
 
         return result
 

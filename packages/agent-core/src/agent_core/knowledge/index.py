@@ -519,6 +519,117 @@ async def reindex_one(
     }
 
 
+async def _hard_delete_knowledge_id(kid: str, db_session) -> None:
+    """Delete a knowledge row and its dependents (FK-safe order, no commit).
+
+    knowledge_load_events has no ondelete clause, and knowledge_versions only
+    has a DB-level CASCADE that SQLite tests do not enforce — so child rows
+    are deleted explicitly before the metadata row. Caller commits once.
+    """
+    from sqlalchemy import text
+
+    await db_session.execute(
+        text("DELETE FROM knowledge_load_events WHERE knowledge_id = :kid"),
+        {"kid": kid},
+    )
+    await db_session.execute(
+        text("DELETE FROM knowledge_versions WHERE knowledge_id = :kid"),
+        {"kid": kid},
+    )
+    await db_session.execute(
+        text("DELETE FROM knowledge_metadata WHERE knowledge_id = :kid"),
+        {"kid": kid},
+    )
+
+
+async def delete_one(
+    slug: str,
+    project_id: str | None,
+    db_session,
+) -> dict:
+    """Hard-delete a single knowledge_metadata row (children first). Idempotent.
+
+    Called from the knowledge_rw tool's delete/purge operations. Project rows
+    are matched by exact project_id so a project-scoped call can never touch a
+    global row (project_id NULL).
+    """
+    if db_session is None:
+        return {"error": "No database session available"}
+
+    from sqlalchemy import text
+
+    if project_id is None:
+        result = await db_session.execute(
+            text(
+                "SELECT knowledge_id FROM knowledge_metadata "
+                "WHERE slug = :slug AND project_id IS NULL"
+            ),
+            {"slug": slug},
+        )
+    else:
+        result = await db_session.execute(
+            text(
+                "SELECT knowledge_id FROM knowledge_metadata "
+                "WHERE slug = :slug AND project_id = :pid"
+            ),
+            {"slug": slug, "pid": project_id},
+        )
+    kid = result.scalar_one_or_none()
+    if kid is None:
+        return {"action": "not_found", "slug": slug}
+
+    await _hard_delete_knowledge_id(str(kid), db_session)
+    await db_session.commit()
+    return {"action": "deleted", "slug": slug, "knowledge_id": str(kid)}
+
+
+async def purge_residue(
+    project_id: str | None,
+    db_session,
+) -> dict:
+    """Delete knowledge_metadata rows whose files no longer exist on disk.
+
+    Cleans up stale rows left behind when a knowledge file was removed outside
+    the knowledge_rw tool (e.g. via the filesystem tool) in earlier sessions.
+    Criterion is fs_path-missing only — legacy rows may carry either
+    is_archived value, so it is deliberately not consulted.
+    """
+    if db_session is None:
+        return {"error": "No database session available"}
+
+    from sqlalchemy import text
+
+    if project_id is None:
+        result = await db_session.execute(
+            text(
+                "SELECT knowledge_id, slug, fs_path FROM knowledge_metadata "
+                "WHERE project_id IS NULL"
+            )
+        )
+    else:
+        result = await db_session.execute(
+            text(
+                "SELECT knowledge_id, slug, fs_path FROM knowledge_metadata "
+                "WHERE project_id = :pid"
+            ),
+            {"pid": project_id},
+        )
+
+    deleted_slugs: list[str] = []
+    for row in result.mappings().all():
+        try:
+            file_missing = not Path(row["fs_path"]).exists()
+        except OSError:
+            file_missing = True
+        if file_missing:
+            await _hard_delete_knowledge_id(str(row["knowledge_id"]), db_session)
+            deleted_slugs.append(row["slug"])
+
+    if deleted_slugs:
+        await db_session.commit()
+    return {"deleted": deleted_slugs, "count": len(deleted_slugs)}
+
+
 # ── CLI entry point ─────────────────────────────────────────────────────────
 
 async def _cli_main(args: argparse.Namespace) -> None:

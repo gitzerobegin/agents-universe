@@ -88,6 +88,7 @@ token_budget: 100000
 - **适用**：保留，继续填充。
 - **不适用**：`user_confirm` 确认后，在 frontmatter 加 `status: not_applicable` 并在 body 注明原因；不直接删除文件，保留可追溯性。
 - **需要改造**：调整用途（如 `skills/test-patterns` 改为质量检查清单，保留 slug，重写 title 和内容）。
+- **用户要求删除**：`user_confirm` 确认后用 `knowledge_rw(operation="delete", slug="...")` 删除文件（文件与数据库索引条目同步删除）；不要用 `filesystem(delete_file)` 删知识文件。若知识列表有文件已不存在的残留条目，用 `knowledge_rw(operation="purge")` 清理。
 
 裁剪决策必须记录在 `system/history`。
 

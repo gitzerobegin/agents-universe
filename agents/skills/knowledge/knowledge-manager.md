@@ -12,7 +12,7 @@ tools:
 
 Maintain the knowledge files under `knowledge/` so the agent keeps getting smarter across repeated runs.
 
-Use `knowledge/_template/` as the baseline file set. Projects are initialized with a per-category subset of the templates (see `knowledge/categories.yaml` — `software` gets all files, `docs`/`other` get fewer); a project may add or remove files freely afterwards. If a project knowledge directory contains additional established files, keep this reference table in sync rather than treating them as ad hoc notes.
+Use `knowledge/_template/` as the baseline file set. Projects are initialized with a per-category subset of the templates (see `knowledge/categories.yaml` — `software` gets all files, `docs`/`other` get fewer); a project may add or remove files freely afterwards, but removals must go through `knowledge_rw(operation="delete", slug="...")` so the knowledge index stays in sync. If a project knowledge directory contains additional established files, keep this reference table in sync rather than treating them as ad hoc notes.
 
 To initialize a project knowledge directory, use `filesystem(operation="create_dir", path="knowledge")` then create the template files via `knowledge_rw(operation="write", ...)`. For routine updates, read/write Markdown files directly with `knowledge_rw` and append to `history.md`.
 
@@ -65,6 +65,8 @@ Scoping reminder:
 
 ### Retirement
 - Mark entries not referenced for more than 90 days as `[stale]`; delete only after user confirmation.
+- Remove a knowledge file with `knowledge_rw(operation="delete", slug="...")` — it deletes the file and its database index row together (do NOT use `filesystem(delete_file)` for knowledge files).
+- If the knowledge list shows entries whose files no longer exist (residue left by earlier file deletions), clean them up with `knowledge_rw(operation="purge")` for the whole project, or `knowledge_rw(operation="purge", slug="...")` for a single stale row.
 
 ### Template Pruning
 When a project is not a software/testing project, some template files may be irrelevant.
@@ -230,7 +232,7 @@ A refresh that only updates `api-map.md` without touching detail files is INCOMP
 
 - An index file body MUST NOT exceed 500 words. If it grows larger, it is trying to be a detail file.
 - A detail file's `parent` MUST reference an existing index file (symmetry rules in the split steps above).
-- If a child file is retired, remove it from the parent's `children` list.
+- If a child file is retired, remove it from the parent's `children` list, then delete the child file via `knowledge_rw(operation="delete", slug="...")`.
 - If an index file is retired, promote or flatten its children first.
 - When a detail file is loaded, prefer also reading the parent index for context orientation.
 
