@@ -260,7 +260,11 @@ async def _load_primary_from_disk(
                 content = md_path.read_text("utf-8")
             except (OSError, UnicodeDecodeError):
                 continue
-            post = frontmatter.loads(content)
+            try:
+                post = frontmatter.loads(content)
+            except Exception:
+                _log.warning("Skipping %s: invalid frontmatter", md_path)
+                continue
             meta = post.metadata
             if meta.get("knowledge_level") == "detail":
                 continue
