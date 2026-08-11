@@ -2,8 +2,12 @@
 
 This directory is prepended to PYTHONPATH by ``agent_core.sandbox.python_guard_env``
 for every Python subprocess spawned through the shell tool (and later the
-code_executor). The guard is armed ONLY when the ``_AGENT_PROJECT_ROOT`` env var
-is set; without it this module is a no-op so unrelated Python runs are unaffected.
+code_executor). The container image additionally installs a copy of this file
+into site-packages (see the Dockerfile) so the guard loads even when a command
+overrides PYTHONPATH itself, which would otherwise replace the tool-injected
+entry and silently disarm the guard. The guard is armed ONLY when the
+``_AGENT_PROJECT_ROOT`` env var is set; without it this module is a no-op so
+unrelated Python runs (e.g. the API server itself) are unaffected.
 
 Zero-dependency and self-contained on purpose: it must not import agent_core
 (the child interpreter may not have it on sys.path).

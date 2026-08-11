@@ -3,6 +3,7 @@ sitecustomize runtime guard (via real Python subprocesses)."""
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -61,10 +62,30 @@ def test_guard_env_sets_project_root_resolved(tmp_path, monkeypatch):
     assert "_AGENT_BLOCK_SUBPROCESS" not in env
 
 
-def test_guard_env_prepends_to_existing_pythonpath(tmp_path, monkeypatch):
-    monkeypatch.setenv("PYTHONPATH", "/orig/lib")
-    env = python_guard_env(tmp_path)
-    assert env["PYTHONPATH"] == str(GUARD_DIR) + os.pathsep + "/orig/lib"
+def test_guard_env_drops_outside_pythonpath_entries(tmp_path, monkeypatch):
+    """Inherited PYTHONPATH entries outside the project (e.g. /app/src in the
+    container) are dropped: imports would silently skip them and resolve to
+    stale wheels instead, and pip-style sys.path scans trip the guard."""
+    inside = (tmp_path / "proj" / "src").resolve()
+    inside.mkdir(parents=True)
+    inherited = os.pathsep.join(["/outside/lib", "rel-src", str(inside), ""])
+    monkeypatch.setenv("PYTHONPATH", inherited)
+    env = python_guard_env(tmp_path / "proj")
+    parts = env["PYTHONPATH"].split(os.pathsep)
+    assert parts[0] == str(GUARD_DIR)
+    assert "rel-src" in parts              # relative entries kept (cwd is in-project)
+    assert str(inside) in parts            # absolute in-project entries kept
+    assert "" in parts                     # empty entry == cwd, kept
+    assert "/outside/lib" not in parts     # absolute outside entries dropped
+
+
+def test_guard_env_keeps_only_in_project_pythonpath(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "sibling"))
+    env = python_guard_env(tmp_path / "proj")
+    assert env["PYTHONPATH"] == str(GUARD_DIR)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["../escape", str(tmp_path / "proj")]))
+    env = python_guard_env(tmp_path / "proj")
+    assert env["PYTHONPATH"] == str(GUARD_DIR) + os.pathsep + str((tmp_path / "proj").resolve())
 
 
 def test_guard_env_strict_blocks_subprocess(tmp_path):
@@ -420,3 +441,43 @@ def test_guard_chains_shadowed_sitecustomize(sandbox_dirs):
     r = run_python("print('main-ok')", cwd=proj_a, env=env)
     assert r.returncode == 0, r.stderr
     assert "SHIM-LOADED" in r.stdout and "main-ok" in r.stdout
+
+
+def test_guard_stays_armed_when_command_overrides_pythonpath(sandbox_dirs, tmp_path):
+    """A command that assigns PYTHONPATH itself (e.g. `PYTHONPATH=packages/src
+    python -m pytest`) replaces the tool-injected guard dir. The container
+    image also ships sitecustomize.py in site-packages (Dockerfile) so the
+    guard must still load from a site.py-searched directory; the user-site
+    directory simulates that channel here."""
+    proj_a, proj_b, fake_temp = sandbox_dirs
+    (proj_b / "secret.txt").write_text("secret-data", encoding="utf-8")
+    if sys.platform == "win32":
+        appdata = tmp_path / "appdata"
+        site_dir = appdata / "Python" / f"Python{sys.version_info.major}{sys.version_info.minor}" / "site-packages"
+    else:
+        home = tmp_path / "home"
+        site_dir = home / ".local" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    site_dir.mkdir(parents=True)
+    shutil.copy2(GUARD_DIR / "sitecustomize.py", site_dir / "sitecustomize.py")
+
+    env = guarded_env(proj_a, fake_temp)
+    # Simulate the agent's leading assignment overriding the tool-injected
+    # PYTHONPATH entirely (guard dir absent).
+    env["PYTHONPATH"] = "src"
+    if sys.platform == "win32":
+        env["APPDATA"] = str(appdata)
+    else:
+        env["HOME"] = str(home)
+    r = run_python("print(open('../proj-b/secret.txt').read())", cwd=proj_a, env=env)
+    assert r.returncode != 0, r.stdout
+    assert "agent-guard" in r.stderr and "PermissionError" in r.stderr
+    # Sanity: the guard only works because sitecustomize loads at startup —
+    # with site processing skipped (-S) the same env is genuinely unguarded.
+    # -S also keeps this hermetic on machines whose real site-packages ships
+    # the guard copy (e.g. the container image).
+    r = subprocess.run(
+        [sys.executable, "-S", "-c", "print(open('../proj-b/secret.txt').read())"],
+        cwd=proj_a, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "secret-data" in r.stdout

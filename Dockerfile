@@ -104,10 +104,27 @@ RUN mkdir -p /tmp/agent-core/src/agent_core /tmp/api/src/api \
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 # Cache pip's HTTP cache in BuildKit's cache store: a dependency change then
 # only re-downloads the wheels that actually changed, not the whole tree.
+# The [test] extras (pytest, pytest-asyncio, pytest-mock, vcrpy, aiosqlite)
+# are baked in because the sandbox has no pip/network: agents run
+# `python -m pytest` against project checkouts directly.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --index-url $PIP_INDEX_URL \
-    /tmp/agent-core \
-    /tmp/api
+    "/tmp/agent-core[test]" \
+    "/tmp/api[test]"
+
+# Arm the sandbox file-access guard even when a command overrides PYTHONPATH:
+# site.py auto-imports sitecustomize.py from site-packages, so the audit hook
+# loads no matter what PYTHONPATH the agent's command sets (a leading
+# `PYTHONPATH=...` assignment would otherwise replace the tool-injected entry
+# and silently disarm the guard). Never clobber a pre-existing sitecustomize
+# (e.g. a corporate SSL shim) - in that case the guard keeps the PYTHONPATH
+# channel only, which is the same behavior as local dev.
+COPY packages/agent-core/src/agent_core/sandbox_guard/sitecustomize.py /tmp/sandbox-guard-sitecustomize.py
+RUN if [ -f /usr/local/lib/python3.12/site-packages/sitecustomize.py ]; then \
+        echo "WARN: existing sitecustomize.py in site-packages - sandbox guard uses PYTHONPATH channel only"; \
+    else \
+        cp /tmp/sandbox-guard-sitecustomize.py /usr/local/lib/python3.12/site-packages/sitecustomize.py; \
+    fi
 
 # Own layer, own cache key: pip dependency changes must not re-download the
 # ~170MB Playwright browser (and vice versa).
@@ -163,7 +180,8 @@ RUN set -eux; \
     javac --version; \
     mvn --version; \
     test -x /ms-playwright/chromium-*/chrome-linux/chrome \
-        || test -x /ms-playwright/chromium-*/chrome-linux64/chrome
+        || test -x /ms-playwright/chromium-*/chrome-linux64/chrome; \
+    python -m pytest --version
 
 # Configure nginx for non-root execution
 RUN sed -i \

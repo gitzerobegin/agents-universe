@@ -19,20 +19,54 @@ _ROOT_ENV = "_AGENT_PROJECT_ROOT"
 _BLOCK_SUBPROCESS_ENV = "_AGENT_BLOCK_SUBPROCESS"
 
 
+def _guard_pythonpath(project_root: str | Path, inherited: str) -> str:
+    """GUARD_DIR followed by inherited PYTHONPATH entries that stay in-project.
+
+    The API server inherits PYTHONPATH=/app/src (framework source, outside
+    every project workspace) into every tool-spawned Python. Leaving that
+    entry in place is worse than dead: imports silently skip it (the guard's
+    PermissionError is swallowed by the import machinery) and resolve to
+    whatever wheel is installed instead — a branch checkout's tests would run
+    against stale site-packages code — and tools like pip trip the guard while
+    scanning sys.path. Relative entries are kept (the child's cwd is always
+    inside the project), as are absolute entries inside the project; everything
+    else is dropped.
+    """
+    parts = [str(GUARD_DIR)]
+    if not inherited:
+        return os.pathsep.join(parts)
+    root = Path(project_root).resolve()
+    for entry in inherited.split(os.pathsep):
+        if not entry:
+            parts.append(entry)  # interior empty entry == cwd (inside the project)
+            continue
+        candidate = Path(entry)
+        # Treat a leading '/' (or '\') as absolute even on Windows, where
+        # Path.is_absolute() only recognizes drive letters.
+        if not candidate.is_absolute() and not entry.startswith(("/", "\\")):
+            candidate = root / candidate  # resolve relative entries in-project
+        try:
+            if is_within(root, candidate):
+                parts.append(entry)
+        except OSError:
+            continue  # unresolvable entry — fail closed
+    return os.pathsep.join(parts)
+
+
 def python_guard_env(project_root: str | Path, *, strict: bool = False) -> dict[str, str]:
     """Env vars that arm the sitecustomize guard in spawned Python subprocesses.
 
-    Prepends GUARD_DIR to PYTHONPATH (preserving any inherited value) and sets
-    ``_AGENT_PROJECT_ROOT``; the child interpreter then auto-imports
-    ``sandbox_guard/sitecustomize.py`` which installs the audit hook. The env
-    is inherited by any nested Python the command spawns, so the guard
-    propagates. strict=True additionally blocks ``import subprocess`` (used by
-    code_executor; the shell tool stays non-strict so pytest plugins that need
-    subprocess keep working). TEMP/TMP/TMPDIR are deliberately left untouched.
+    Prepends GUARD_DIR to PYTHONPATH and sets ``_AGENT_PROJECT_ROOT``; the
+    child interpreter then auto-imports ``sandbox_guard/sitecustomize.py``
+    which installs the audit hook. The env is inherited by any nested Python
+    the command spawns, so the guard propagates. strict=True additionally
+    blocks ``import subprocess`` (used by code_executor; the shell tool stays
+    non-strict so pytest plugins that need subprocess keep working). Inherited
+    PYTHONPATH entries outside the project are dropped (see
+    ``_guard_pythonpath``). TEMP/TMP/TMPDIR are deliberately left untouched.
     """
     env = {_ROOT_ENV: str(Path(project_root).resolve())}
-    existing = os.environ.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = str(GUARD_DIR) + (os.pathsep + existing if existing else "")
+    env["PYTHONPATH"] = _guard_pythonpath(project_root, os.environ.get("PYTHONPATH", ""))
     if strict:
         env[_BLOCK_SUBPROCESS_ENV] = "1"
     return env
