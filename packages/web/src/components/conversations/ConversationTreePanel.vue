@@ -13,7 +13,7 @@
         :conversation="conv"
         :is-active="convStore.conversationId === conv.conversation_id"
         :is-expanded="expandedIds.has(conv.conversation_id)"
-        :is-streaming="convStore.streamingIds.has(conv.conversation_id) || !!conv.is_running"
+        :is-streaming="!!convStore.streamingIds[conv.conversation_id] || !!conv.is_running"
         :tasks="taskCache.get(conv.conversation_id) ?? []"
         @select="selectConversation(conv)"
         @toggle-expand="toggleExpand(conv.conversation_id)"
@@ -24,7 +24,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useConversationStore } from '@/stores/conversation'
 import { conversationsApi } from '@/api/conversations'
 import { mapDbTasks } from '@/stores/conversation'
@@ -100,6 +100,14 @@ async function deleteConversation(id: string) {
 }
 
 watch([() => props.projectId, () => props.agentSlug], load, { immediate: true })
+
+/** Reload the conversation list when a conversation starts streaming,
+ *  so that newly-created conversations appear in the sidebar immediately
+ *  instead of waiting for the next 5-second poll. */
+const streamingKeyCount = computed(() => Object.keys(convStore.streamingIds).length)
+watch(streamingKeyCount, (n, old) => {
+  if (n > old) load()
+})
 
 onMounted(() => {
   pollTimer = setInterval(load, 5_000)

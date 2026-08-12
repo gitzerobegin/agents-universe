@@ -78,8 +78,10 @@ export const useConversationStore = defineStore('conversation', () => {
   const runtimes = new Map<string, ConversationRuntime>()
   const pendingOnboardingMessage = ref<string | null>(null)
 
-  /** Track which conversations are streaming (for sidebar indicator). */
-  const streamingIds = reactive(new Set<string>())
+  /** Track which conversations are streaming (for sidebar indicator).
+   *  Uses a reactive object (not Set) so that property access in templates
+   *  is reliably tracked by Vue's reactivity system through Pinia. */
+  const streamingIds = reactive<Record<string, boolean>>({})
 
   function ensureRuntime(id: string): ConversationRuntime {
     let rt = runtimes.get(id)
@@ -101,9 +103,9 @@ export const useConversationStore = defineStore('conversation', () => {
     const rt = runtimes.get(id)
     const hasActivity = rt && (rt.isStreaming || rt.isThinking || rt.activeToolCalls.some(tc => tc.status === 'running' || tc.status === 'preparing'))
     if (isStreaming || hasActivity) {
-      streamingIds.add(id)
+      streamingIds[id] = true
     } else {
-      streamingIds.delete(id)
+      delete streamingIds[id]
     }
   }
 
@@ -541,13 +543,13 @@ export const useConversationStore = defineStore('conversation', () => {
   function reset() {
     activeId.value = null
     runtimes.clear()
-    streamingIds.clear()
+    for (const key of Object.keys(streamingIds)) delete streamingIds[key]
     pendingOnboardingMessage.value = null
   }
 
   function removeRuntime(id: string) {
     runtimes.delete(id)
-    streamingIds.delete(id)
+    delete streamingIds[id]
     try { localStorage.removeItem(`agents-universe:draft:${id}`) } catch { /* ignore */ }
   }
 

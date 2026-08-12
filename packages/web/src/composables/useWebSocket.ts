@@ -30,7 +30,7 @@ function _closeOldestIdle(excludeId: string) {
   const conv = useConversationStore()
   for (const [id] of _connections) {
     if (id === excludeId) continue
-    const isStreaming = conv.streamingIds.has(id)
+    const isStreaming = !!conv.streamingIds[id]
     if (!isStreaming) {
       _cleanupConnection(id)
       return

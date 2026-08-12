@@ -98,12 +98,12 @@ describe('conversation store - per-conversation runtime', () => {
     store.startConversation('conv-b')
 
     store.appendDelta('text', 'conv-a')
-    expect(store.streamingIds.has('conv-a')).toBe(true)
-    expect(store.streamingIds.has('conv-b')).toBe(false)
+    expect(store.streamingIds['conv-a']).toBe(true)
+    expect(store.streamingIds['conv-b']).toBeUndefined()
 
     // Finalize streaming in A
     store.finalizeStreaming('msg-1', 'conv-a')
-    expect(store.streamingIds.has('conv-a')).toBe(false)
+    expect(store.streamingIds['conv-a']).toBeUndefined()
   })
 
   it('applySync restores streaming state on reconnect', () => {
@@ -190,7 +190,7 @@ describe('conversation store - per-conversation runtime', () => {
 
     expect(store.conversationId).toBeNull()
     expect(store.messages).toHaveLength(0)
-    expect(store.streamingIds.size).toBe(0)
+    expect(Object.keys(store.streamingIds).length).toBe(0)
   })
 
   it('removeRuntime removes a single conversation', () => {
