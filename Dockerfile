@@ -55,6 +55,7 @@ RUN if [ -n "$http_proxy" ]; then \
     fi
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    --mount=type=cache,target=/tmp/ms-keys \
     set -eu \
     && sed -i 's|deb.debian.org|'"$APT_MIRROR_HOST"'|g' \
         /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true \
@@ -62,8 +63,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         > /etc/apt/apt.conf.d/99no-verify \
     && apt-get update && apt-get install -y --no-install-recommends \
         bash curl git gnupg jq unixodbc-dev maven nginx \
-    && curl -fsSLk $MS_REPO/keys/microsoft.asc \
-        | gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg \
+    && if [ ! -f /tmp/ms-keys/microsoft.asc ]; then \
+        curl -fsSLk $MS_REPO/keys/microsoft.asc -o /tmp/ms-keys/microsoft.asc; \
+    fi \
+    && gpg --dearmor /tmp/ms-keys/microsoft.asc -o /usr/share/keyrings/microsoft-prod.gpg \
     && echo "deb [signed-by=/usr/share/keyrings/microsoft-prod.gpg] $MS_REPO/debian/12/prod bookworm main" \
         > /etc/apt/sources.list.d/mssql-release.list \
     && apt-get update \
@@ -83,8 +86,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 
 # Playwright >= 1.60 requires Node >= 20, but Debian bookworm apt only ships
 # Node 18. Install Node 22 LTS (from the China mirror) so agents can run Playwright.
-RUN curl -fsSLk $NODE_BASE_URL/v22.14.0/node-v22.14.0-linux-x64.tar.gz \
-        | tar -xz -C /usr/local --strip-components=1 \
+# Cache the tarball in BuildKit's cache store so repeated builds skip the download.
+RUN --mount=type=cache,target=/tmp/node-dl \
+    NODE_TAR=node-v22.14.0-linux-x64.tar.gz \
+    && if [ ! -f "/tmp/node-dl/$NODE_TAR" ]; then \
+        curl -fsSLk "$NODE_BASE_URL/v22.14.0/$NODE_TAR" -o "/tmp/node-dl/$NODE_TAR"; \
+    fi \
+    && tar -xz -C /usr/local --strip-components=1 -f "/tmp/node-dl/$NODE_TAR" \
     && node --version && npm --version
 
 # ── Stage 3: Install Python deps ──────────────────────────────────────────
@@ -128,7 +136,13 @@ RUN if [ -f /usr/local/lib/python3.12/site-packages/sitecustomize.py ]; then \
 
 # Own layer, own cache key: pip dependency changes must not re-download the
 # ~170MB Playwright browser (and vice versa).
-RUN python -m playwright install chromium
+# Cache the browser in BuildKit's cache store: playwright install checks if
+# the browser is already present and skips the download; we then copy it into
+# the image layer so COPY --from in the final stage can pick it up.
+RUN --mount=type=cache,target=/tmp/pw-cache \
+    PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-cache python -m playwright install chromium \
+    && mkdir -p /ms-playwright \
+    && cp -a /tmp/pw-cache/. /ms-playwright/
 
 # ── Stage 4: Final combined image (API + Web) ─────────────────────────────
 FROM python-base AS final
