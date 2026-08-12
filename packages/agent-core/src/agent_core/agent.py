@@ -132,7 +132,10 @@ class Agent:
         self._pending_task_context = pending_task_context
         self._personal_memory_context = personal_memory_context
         self._active_plan_context = active_plan_context
-        self._tools = build_tool_registry(config.tools)
+        # Filter out MCP markers (mcp / mcp:<slug>) - they are resolved into
+        # dynamic tool instances by attach_mcp_tools() before run().
+        static_tool_names = [t for t in config.tools if not t.startswith("mcp")]
+        self._tools = build_tool_registry(static_tool_names)
         self._turn = 0
         self._current_task_id: str | None = None
         self._prompt_dirty = False
@@ -144,6 +147,22 @@ class Agent:
         # Link project context to tool context
         if project_context is not None:
             self._tool_ctx.project_context = project_context
+
+    def add_tools(self, tools: dict[str, Tool]) -> None:
+        """Inject dynamic tool instances after construction.
+
+        Called by the WebSocket handler to attach MCP-discovered tools before
+        ``run()`` snapshots ``tool_defs``.  Existing tool names take precedence
+        (built-in tools are never shadowed by MCP tools).
+        """
+        import logging as _logging
+        _log_a = _logging.getLogger("agent_core.agent")
+        for name, tool in tools.items():
+            if name in self._tools:
+                _log_a.warning("Tool name collision, skipping dynamic tool: %s", name)
+                continue
+            self._tools[name] = tool
+            self._tool_ctx.register_tool(tool)
 
     def _get_provider(self, config_id: str) -> LLMProvider:
         """Instantiate (or retrieve cached) LLM provider for a given config_id."""

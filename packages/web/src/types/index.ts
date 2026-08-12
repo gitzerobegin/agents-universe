@@ -53,6 +53,8 @@ export interface AgentInfo {
   project_id?: string | null
   skills: EquippedItem[]
   workflows: EquippedItem[]
+  /** Tool names declared in the agent frontmatter (includes mcp / mcp:<slug> markers). */
+  tools?: string[]
 }
 
 // ── Conversation ──────────────────────────────────────────────────────────────

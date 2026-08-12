@@ -14,6 +14,8 @@ dependencies = [
     "google-generativeai>=0.7.0",
     # HTTP
     "httpx>=0.27.0",
+    # MCP client (Model Context Protocol)
+    "mcp>=2.0.0",
     # Browser automation
     "playwright>=1.46.0",
     # Image processing

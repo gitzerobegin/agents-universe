@@ -95,6 +95,7 @@ class ToolContext:
         self._tool_registry: dict[str, Tool] = {}
         self.http_client_no_proxy = None
         self._browser_lock = asyncio.Lock()
+        self.mcp_manager = None  # McpConnectionManager, lazily set by attach_mcp_tools
 
     async def ensure_browser(self):
         """Lazily start and return the shared Playwright Chromium browser."""
@@ -202,7 +203,13 @@ class ToolContext:
         return str(Path(self.project_fs_path) / "tests")
 
     async def cleanup(self) -> None:
-        """Release resources (browser, HTTP client, playwright) at end of session."""
+        """Release resources (browser, HTTP client, playwright, MCP) at end of session."""
+        if self.mcp_manager is not None:
+            try:
+                await self.mcp_manager.close_all()
+            except Exception:
+                _log.debug("mcp_manager close_all failed", exc_info=True)
+            self.mcp_manager = None
         if self.http_client is not None:
             try:
                 await self.http_client.aclose()

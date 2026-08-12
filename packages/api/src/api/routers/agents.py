@@ -33,6 +33,7 @@ class AgentResponse(BaseModel):
     project_id: str | None = None
     skills: list[SkillRef]
     workflows: list[SkillRef]
+    tools: list[str] = []
 
 
 class SyncResult(BaseModel):
@@ -56,6 +57,16 @@ def _parse_refs(raw: str | None) -> list[SkillRef]:
         return []
 
 
+def _parse_tool_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+        return [str(t) for t in items if isinstance(t, str)] if isinstance(items, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
 def _to_response(a: Agent) -> AgentResponse:
     return AgentResponse(
         agent_id=a.agent_id,
@@ -66,6 +77,7 @@ def _to_response(a: Agent) -> AgentResponse:
         project_id=a.project_id,
         skills=_parse_refs(a.skills),
         workflows=_parse_refs(a.workflows),
+        tools=_parse_tool_list(a.tools),
     )
 
 

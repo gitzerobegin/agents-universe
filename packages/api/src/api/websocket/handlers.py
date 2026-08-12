@@ -767,6 +767,18 @@ async def _handle_message(
 
             # provider_override already captured above (for API key check)
 
+            # Attach MCP tools if the agent declares mcp / mcp:<slug> markers.
+            if any(t == "mcp" or t.startswith("mcp:") for t in agent_config.tools):
+                try:
+                    from agent_core.tools.mcp_client import attach_mcp_tools
+                    mcp_tools = await attach_mcp_tools(tool_context, agent_config.tools)
+                    if mcp_tools:
+                        agent.add_tools(mcp_tools)
+                        _log.info("Attached %d MCP tools for conversation %s", len(mcp_tools), conversation_id)
+                except Exception as exc:
+                    _log.warning("MCP tool attachment failed: %s", exc, exc_info=True)
+                    await session.emit("warning", message=f"MCP servers unavailable: {exc}")
+
             async def run_agent():
                 try:
                     await agent.run(

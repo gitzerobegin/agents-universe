@@ -21,6 +21,7 @@ categories:
       - skills/test-patterns
       - skills/ui-patterns
       - integrations/custom-api
+      - integrations/mcp-servers
   - slug: data-analysis
     label: 数据分析
     description: 指标分析、报表看板、取数与数据治理等数据类项目
@@ -29,6 +30,7 @@ categories:
       - domain/glossary
       - system/history
       - integrations/custom-api
+      - integrations/mcp-servers
       - technical/data-source-map
       - technical/data-model
       - technical/data-pipelines
