@@ -17,12 +17,17 @@ def upgrade() -> None:
     # two summaries exist for the same conversation. Keep the newest row per
     # conversation (tie-broken by episode_id, which is a UUID string).
     conn = op.get_bind()
+    # Correlated DELETE without a target alias — T-SQL rejects
+    # `DELETE FROM episodic_memories e` ("Incorrect syntax near 'e'"), so the
+    # outer row is referenced by table name instead (valid on SQL Server and
+    # SQLite alike).
     conn.execute(text(
-        "DELETE FROM episodic_memories e WHERE EXISTS ("
+        "DELETE FROM episodic_memories WHERE EXISTS ("
         "  SELECT 1 FROM episodic_memories e2"
-        "  WHERE e2.conversation_id = e.conversation_id"
-        "    AND (e2.created_at > e.created_at"
-        "         OR (e2.created_at = e.created_at AND e2.episode_id > e.episode_id))"
+        "  WHERE e2.conversation_id = episodic_memories.conversation_id"
+        "    AND (e2.created_at > episodic_memories.created_at"
+        "         OR (e2.created_at = episodic_memories.created_at"
+        "             AND e2.episode_id > episodic_memories.episode_id))"
         ")"
     ))
     op.create_unique_constraint("uq_episodic_memories_conversation_id", "episodic_memories", ["conversation_id"])
