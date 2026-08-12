@@ -12,13 +12,8 @@ from pathlib import Path
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 
-def _json_default(obj: object) -> object:
-    if isinstance(obj, (datetime, date)):
-        return obj.isoformat()
-    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
-
 from ..logging_setup import correlation_ctx_var, request_id_var
-from .manager import manager
+from .manager import manager, _json_default
 
 _log = logging.getLogger("agents_universe.ws")
 
@@ -101,6 +96,18 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
         return
 
     await manager.connect(conversation_id, ws)
+
+    # If an agent session is already running (e.g. user switched away and
+    # came back), send a sync event so the client can restore streaming
+    # state before receiving new events.
+    existing_session = manager.get_session(conversation_id)
+    if existing_session:
+        await ws.send_json({
+            "type": "sync",
+            "streaming_text": existing_session.current_streaming_text,
+            "tool_calls": existing_session.current_tool_calls,
+        })
+
     active_task: asyncio.Task | None = None
     try:
         while True:
@@ -167,8 +174,10 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                 continue
 
             if msg.get("type") == "message":
-                # Reject new message if agent is still running
-                if active_task and not active_task.done():
+                # Reject new message if agent is still running - either a
+                # local task on this WS or a background session from a
+                # previous WS connection.
+                if (active_task and not active_task.done()) or manager.is_session_active(conversation_id):
                     await ws.send_json({"type": "error", "message": "Agent is still processing. Send abort first."})
                     continue
                 # Reset abort event before processing new message
@@ -182,17 +191,17 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                 active_task.add_done_callback(lambda t: _on_task_done(t, ws))
 
     except WebSocketDisconnect:
+        # Do NOT abort the agent - it may still be running.  The agent's
+        # forward_events() continues persisting to DB; manager.send()
+        # silently drops live events when no WS is connected.  When the
+        # user returns, a new WS reconnects and picks up the live stream.
         if active_task and not active_task.done():
-            # Hard-cancelling the agent task here tears down forward_events mid-
-            # persist: CancelledError is a BaseException, the DB guard doesn't
-            # catch it, and the whole assistant message silently rolls back.
-            # Instead stop sending (forward_events degrades to persist-only) and
-            # ask the agent to finish gracefully — the background task drains
-            # the event queue and persists before it exits on its own.
-            sess = manager.get_session(conversation_id)
-            if sess:
-                sess.abort()
-        asyncio.create_task(_maybe_generate_episode(conversation_id, user_id))
+            _log.debug(
+                "WS disconnected but agent still running for %s - continuing in background",
+                conversation_id,
+            )
+        else:
+            asyncio.create_task(_maybe_generate_episode(conversation_id, user_id))
         await manager.disconnect(conversation_id, ws)
     except Exception as e:
         _log.error("WebSocket handler error for %s: %s", conversation_id, e, exc_info=True)
@@ -801,56 +810,21 @@ async def _handle_message(
                 _text_buf: str = ""
                 _tool_calls_buf: list[dict] = []
                 _images_buf: list[dict] = []
-                _ws_closed = False
 
                 async for event in session.events():
-                    # Forward to the client while it's connected. A closed socket
-                    # must NOT stop the DB drain below — once the agent is done
-                    # emitting, the stream_end persist is the last thing standing
-                    # between the user and a silently lost message.
-                    if not _ws_closed:
-                        try:
-                            await ws.send_text(json.dumps({"type": event.type, **event.data}, default=_json_default))
-                        except WebSocketDisconnect:
-                            _ws_closed = True
-                            _log.debug(
-                                "WebSocket closed while forwarding event %s for %s — continuing to persist",
-                                event.type, conversation_id,
-                            )
-                        except RuntimeError as forward_exc:
-                            # Starlette may surface a peer close during send as a
-                            # RuntimeError rather than WebSocketDisconnect.
-                            if "websocket" in str(forward_exc).lower() and "clos" in str(forward_exc).lower():
-                                _ws_closed = True
-                                _log.debug(
-                                    "WebSocket closed while forwarding event %s for %s (%s) — continuing to persist",
-                                    event.type, conversation_id, type(forward_exc).__name__,
-                                )
-                            else:
-                                _log.exception(
-                                    "Failed to forward event %s for %s (%s)",
-                                    event.type, conversation_id, type(forward_exc).__name__,
-                                )
-                                session.abort()
-                                break
-                        except (ConnectionError, BrokenPipeError, ConnectionResetError) as forward_exc:
-                            _ws_closed = True
-                            _log.debug(
-                                "WebSocket closed while forwarding event %s for %s (%s) — continuing to persist",
-                                event.type, conversation_id, type(forward_exc).__name__,
-                            )
-                        except Exception as forward_exc:
-                            _log.exception(
-                                "Failed to forward event %s for %s (%s)",
-                                event.type, conversation_id, type(forward_exc).__name__,
-                            )
-                            session.abort()
-                            break
+                    # Forward to the client via manager.  If no WS is
+                    # connected (user switched away), the event is silently
+                    # dropped - but DB persistence below still runs.
+                    await manager.send(
+                        conversation_id,
+                        {"type": event.type, **event.data},
+                    )
 
                     # Persist events to DB alongside forwarding
                     try:
                         if event.type == "stream_delta":
                             _text_buf += event.data.get("delta", "")
+                            session.current_streaming_text = _text_buf
                         elif event.type == "tool_call_start":
                             _tool_calls_buf.append({
                                 "call_id": event.data.get("call_id"),
@@ -861,6 +835,7 @@ async def _handle_message(
                                 "current_step": event.data.get("current_step"),
                                 "next_step": event.data.get("next_step"),
                             })
+                            session.current_tool_calls = list(_tool_calls_buf)
                         elif event.type == "tool_call_end":
                             call_id = event.data.get("call_id")
                             output = event.data.get("output", {})
@@ -879,6 +854,7 @@ async def _handle_message(
                                     event.data.get("tool"),
                                     len(_tool_calls_buf),
                                 )
+                            session.current_tool_calls = list(_tool_calls_buf)
                         elif event.type == "image_output":
                             _images_buf.extend(event.data.get("images", []))
                         elif event.type == "error":
@@ -919,6 +895,8 @@ async def _handle_message(
                             _text_buf = ""
                             _tool_calls_buf = []
                             _images_buf = []
+                            session.current_streaming_text = ""
+                            session.current_tool_calls = []
                         elif event.type == "task_plan_created":
                             await _persist_tasks(
                                 event_db, conversation_id, event.data.get("tasks", [])
@@ -1022,11 +1000,8 @@ async def _handle_message(
                 )
                 error_message = "Agent execution failed. Check server logs for details."
                 err_msg_id = str(_uuid_mod.uuid4())
-                try:
-                    await ws.send_json({"type": "error", "message": error_message, "stream_message_id": err_msg_id})
-                    await ws.send_json({"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
-                except Exception:
-                    _log.debug("Failed to send agent error to client for %s", conversation_id)
+                await manager.send(conversation_id, {"type": "error", "message": error_message, "stream_message_id": err_msg_id})
+                await manager.send(conversation_id, {"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
 
             # Agent is done and session.close() was called — forward_task will
             # see the None sentinel and exit naturally. Give it a short timeout.
@@ -1053,11 +1028,8 @@ async def _handle_message(
 
             # After forward drains, tell the client the abort completed.
             if _aborted:
-                try:
-                    await ws.send_json({"type": "abort_ack"})
-                    await ws.send_json({"type": "stream_end", "message_id": None, "total_tokens": session.tokens_used})
-                except Exception:
-                    _log.debug("Failed to send abort_ack to client for %s", conversation_id)
+                await manager.send(conversation_id, {"type": "abort_ack"})
+                await manager.send(conversation_id, {"type": "stream_end", "message_id": None, "total_tokens": session.tokens_used})
 
             # Clean up abort watcher
             if abort_task and not abort_task.done():

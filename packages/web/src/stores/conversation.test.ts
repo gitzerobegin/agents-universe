@@ -1,0 +1,228 @@
+import { describe, it, expect, beforeEach } from 'vitest'
+import { setActivePinia, createPinia } from 'pinia'
+import { useConversationStore } from './conversation'
+import type { ToolCallRecord, DbMessage, DbTask } from '@/types'
+
+function makeDbMessage(over: Partial<DbMessage> = {}): DbMessage {
+  return {
+    message_id: 'm1',
+    role: 'user',
+    content: 'hello',
+    tool_calls: [],
+    created_at: '2026-01-01T00:00:00Z',
+    ...over,
+  }
+}
+
+describe('conversation store - per-conversation runtime', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('isolates messages between conversations', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.addMessage({ id: '1', role: 'user', content: 'in A', timestamp: 1 })
+
+    store.startConversation('conv-b')
+    store.addMessage({ id: '2', role: 'user', content: 'in B', timestamp: 2 })
+
+    // Switch back to A
+    store.startConversation('conv-a')
+
+    expect(store.messages.length).toBe(1)
+    expect(store.messages[0].content).toBe('in A')
+  })
+
+  it('preserves streaming state when switching away and back', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('partial ', 'conv-a')
+    store.appendDelta('response', 'conv-a')
+
+    // Switch to B
+    store.startConversation('conv-b')
+    expect(store.streamingContent).toBe('')
+
+    // Switch back to A
+    store.startConversation('conv-a')
+    expect(store.streamingContent).toBe('partial response')
+    expect(store.isStreaming).toBe(true)
+  })
+
+  it('appendDelta with targetId updates the correct conversation', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startConversation('conv-b')
+
+    // Append to A while B is active
+    store.appendDelta('text for A', 'conv-a')
+
+    expect(store.streamingContent).toBe('') // B is active, no streaming
+    // Switch to A to verify
+    store.startConversation('conv-a')
+    expect(store.streamingContent).toBe('text for A')
+  })
+
+  it('hasStreamingContent checks specific conversation', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startConversation('conv-b')
+
+    store.appendDelta('streaming in A', 'conv-a')
+
+    expect(store.hasStreamingContent('conv-a')).toBe(true)
+    expect(store.hasStreamingContent('conv-b')).toBe(false)
+  })
+
+  it('getActiveToolCalls returns calls for the specified conversation', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startConversation('conv-b')
+
+    const call: ToolCallRecord = {
+      callId: 'call-1',
+      tool: 'shell',
+      input: {},
+      status: 'running',
+    }
+    store.addToolCall(call, 'conv-a')
+
+    expect(store.getActiveToolCalls('conv-a')).toHaveLength(1)
+    expect(store.getActiveToolCalls('conv-b')).toHaveLength(0)
+  })
+
+  it('streamingIds tracks which conversations are streaming', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startConversation('conv-b')
+
+    store.appendDelta('text', 'conv-a')
+    expect(store.streamingIds.has('conv-a')).toBe(true)
+    expect(store.streamingIds.has('conv-b')).toBe(false)
+
+    // Finalize streaming in A
+    store.finalizeStreaming('msg-1', 'conv-a')
+    expect(store.streamingIds.has('conv-a')).toBe(false)
+  })
+
+  it('applySync restores streaming state on reconnect', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+
+    // Simulate sync from server
+    store.applySync('conv-a', {
+      streamingContent: 'restored text',
+      toolCalls: [{
+        callId: 'c1',
+        tool: 'shell',
+        input: {},
+        status: 'running',
+      }],
+    })
+
+    expect(store.streamingContent).toBe('restored text')
+    expect(store.isStreaming).toBe(true)
+    expect(store.activeToolCalls).toHaveLength(1)
+  })
+
+  it('applySync does not overwrite existing live streaming', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('live delta', 'conv-a')
+
+    // Sync arrives but should not overwrite (we already have live content)
+    store.applySync('conv-a', {
+      streamingContent: 'sync text',
+      toolCalls: [],
+    })
+
+    expect(store.streamingContent).toBe('live delta')
+  })
+
+  it('loadHistory loads into the specified conversation', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startConversation('conv-b')
+
+    // Load history into A while B is active
+    const msgs = [makeDbMessage({ message_id: 'h1', content: 'history A' })]
+    store.loadHistory(msgs, 'conv-a')
+
+    // B is active, should have no messages
+    expect(store.messages).toHaveLength(0)
+
+    // Switch to A
+    store.startConversation('conv-a')
+    expect(store.messages).toHaveLength(1)
+    expect(store.messages[0].content).toBe('history A')
+  })
+
+  it('setTasks targets the specified conversation', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startConversation('conv-b')
+
+    const tasks: DbTask[] = [{
+      task_id: 't1',
+      title: 'Task A',
+      status: 'running',
+    }]
+    store.setTasks(tasks, 'conv-a')
+
+    expect(store.tasks).toHaveLength(0) // B is active
+
+    store.startConversation('conv-a')
+    expect(store.tasks).toHaveLength(1)
+    expect(store.tasks[0].title).toBe('Task A')
+  })
+
+  it('reset clears all runtimes', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.addMessage({ id: '1', role: 'user', content: 'A', timestamp: 1 })
+    store.appendDelta('stream', 'conv-a')
+
+    store.startConversation('conv-b')
+    store.addMessage({ id: '2', role: 'user', content: 'B', timestamp: 2 })
+
+    store.reset()
+
+    expect(store.conversationId).toBeNull()
+    expect(store.messages).toHaveLength(0)
+    expect(store.streamingIds.size).toBe(0)
+  })
+
+  it('removeRuntime removes a single conversation', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.addMessage({ id: '1', role: 'user', content: 'A', timestamp: 1 })
+
+    store.startConversation('conv-b')
+    store.removeRuntime('conv-a')
+
+    // B is active, unaffected
+    expect(store.messages).toHaveLength(0)
+    // A is gone
+    store.startConversation('conv-a')
+    expect(store.messages).toHaveLength(0)
+  })
+
+  it('clearStreamingState targets specific conversation', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('streaming A', 'conv-a')
+
+    store.startConversation('conv-b')
+    store.appendDelta('streaming B', 'conv-b')
+
+    // Clear A while B is active
+    store.clearStreamingState('conv-a')
+
+    expect(store.streamingContent).toBe('streaming B') // B unaffected
+
+    store.startConversation('conv-a')
+    expect(store.streamingContent).toBe('')
+    expect(store.isStreaming).toBe(false)
+  })
+})

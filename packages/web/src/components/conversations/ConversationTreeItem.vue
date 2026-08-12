@@ -1,6 +1,6 @@
 <template>
   <div class="conv-tree-item-wrapper">
-    <div class="conv-tree-item" :class="{ active: isActive }" @click="emit('select')">
+    <div class="conv-tree-item" :class="{ active: isActive, streaming: isStreaming }" @click="emit('select')">
       <button class="conv-tree-chevron" :class="{ expanded: isExpanded }" @click.stop="emit('toggle-expand')">
         <ChevronDown v-if="isExpanded" :size="12" />
         <ChevronRight v-else :size="12" />
@@ -9,10 +9,11 @@
         <span class="conv-tree-title">{{ conversation.title || '未命名对话' }}</span>
         <div class="conv-tree-meta">
           <span>{{ conversation.message_count }} 条消息</span>
+          <span v-if="isStreaming" class="conv-tree-live">运行中</span>
           <span>{{ relativeTime(conversation.updated_at ?? conversation.created_at) }}</span>
         </div>
       </div>
-      <span v-if="hasRunningTasks" class="conv-tree-spinner" />
+      <span v-if="isStreaming" class="conv-tree-pulse" />
       <button class="conv-tree-delete-btn" title="删除" @click.stop="emit('delete')">🗑</button>
     </div>
 
@@ -23,16 +24,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
 import { ChevronDown, ChevronRight } from 'lucide-vue-next'
 import { relativeTime } from '@/utils/time'
 import type { ConversationItem, AgentTask } from '@/types'
 import TaskTreeItem from './TaskTreeItem.vue'
 
-const props = defineProps<{
+defineProps<{
   conversation: ConversationItem
   isActive: boolean
   isExpanded: boolean
+  isStreaming?: boolean
   tasks: AgentTask[]
 }>()
 
@@ -41,6 +42,32 @@ const emit = defineEmits<{
   'toggle-expand': []
   delete: []
 }>()
-
-const hasRunningTasks = computed(() => props.tasks.some((t) => t.status === 'running'))
 </script>
+
+<style scoped>
+.conv-tree-pulse {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #4fc3f7;
+  margin-left: auto;
+  margin-right: 4px;
+  flex-shrink: 0;
+  animation: conv-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes conv-pulse {
+  0%, 100% { opacity: 0.3; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.2); }
+}
+
+.conv-tree-item.streaming {
+  background: rgba(79, 195, 247, 0.08);
+}
+
+.conv-tree-live {
+  color: #4fc3f7;
+  font-size: 11px;
+  font-weight: 500;
+}
+</style>

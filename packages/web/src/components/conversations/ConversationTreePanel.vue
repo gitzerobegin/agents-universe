@@ -13,6 +13,7 @@
         :conversation="conv"
         :is-active="convStore.conversationId === conv.conversation_id"
         :is-expanded="expandedIds.has(conv.conversation_id)"
+        :is-streaming="convStore.streamingIds.has(conv.conversation_id) || !!conv.is_running"
         :tasks="taskCache.get(conv.conversation_id) ?? []"
         @select="selectConversation(conv)"
         @toggle-expand="toggleExpand(conv.conversation_id)"
@@ -60,7 +61,7 @@ async function selectConversation(conv: ConversationItem) {
     ])
     convStore.loadHistory(msgs, conv.conversation_id)
     if (convStore.conversationId === conv.conversation_id) {
-      convStore.setTasks(tasks)
+      convStore.setTasks(tasks, conv.conversation_id)
       taskCache.set(conv.conversation_id, mapDbTasks(tasks))
     }
   } catch (e) {
@@ -101,7 +102,7 @@ async function deleteConversation(id: string) {
 watch([() => props.projectId, () => props.agentSlug], load, { immediate: true })
 
 onMounted(() => {
-  pollTimer = setInterval(load, 20_000)
+  pollTimer = setInterval(load, 5_000)
 })
 
 onUnmounted(() => {

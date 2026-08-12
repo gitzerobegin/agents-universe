@@ -88,6 +88,7 @@ import ContextMeter from '@/components/knowledge/ContextMeter.vue'
 import ConversationTreePanel from '@/components/conversations/ConversationTreePanel.vue'
 import KnowledgePanel from '@/components/knowledge/KnowledgePanel.vue'
 import MemoryPanel from '@/components/memory/MemoryPanel.vue'
+import { closeAllConnections } from '@/composables/useWebSocket'
 import { useProjectData } from '@/composables/useProjectData'
 
 useProjectData()
@@ -209,6 +210,7 @@ const panelProps = computed(() => {
 })
 
 function handleNewConversation() {
+  closeAllConnections()
   convStore.reset()
   const id = projectStore.currentProject?.project_id
   if (id) router.push(`/projects/${id}/chat`)

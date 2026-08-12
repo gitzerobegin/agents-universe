@@ -37,6 +37,12 @@ class ConversationSession:
         self._current_message_id: str = str(uuid.uuid4())
         self._pending_prompts: dict[str, asyncio.Future[str]] = {}
 
+        # Live streaming snapshot for WS reconnect sync.
+        # Updated by forward_events; read by the WS handler when a new
+        # client connects mid-stream.
+        self.current_streaming_text: str = ""
+        self.current_tool_calls: list[dict] = []
+
     def new_message(self) -> str:
         self._current_message_id = str(uuid.uuid4())
         return self._current_message_id

@@ -14,6 +14,7 @@ from api.models.agent import Agent
 from api.models.conversation import AgentTask, Conversation, Message as DbMessage
 from api.models.task_event import TaskEvent
 from api.models.project import Project
+from api.websocket.manager import manager as ws_manager
 
 router = APIRouter(prefix="/api")
 
@@ -120,6 +121,7 @@ async def list_conversations(
             "message_count": row.message_count,
             "active_task_count": row.active_task_count,
             "total_task_count": row.total_task_count,
+            "is_running": ws_manager.is_session_active(str(row.Conversation.conversation_id)),
             "created_at": row.Conversation.created_at.isoformat(),
         }
         for row in rows

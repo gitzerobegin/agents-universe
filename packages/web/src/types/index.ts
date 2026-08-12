@@ -268,6 +268,7 @@ export interface ConversationItem {
   message_count: number
   active_task_count: number
   total_task_count: number
+  is_running?: boolean
   created_at: string
   updated_at?: string | null
   has_running_tasks?: boolean

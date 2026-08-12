@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from datetime import date, datetime
 from typing import Any
 
 from fastapi import WebSocket
@@ -10,8 +12,22 @@ from fastapi import WebSocket
 _log = logging.getLogger("agents_universe.ws")
 
 
+def _json_default(obj: object) -> object:
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 class ConnectionManager:
-    """Manages active WebSocket connections keyed by conversation_id."""
+    """Manages active WebSocket connections keyed by conversation_id.
+
+    A conversation may have at most one *active* WS at a time.  When a new
+    socket connects it replaces the previous one — but the associated
+    **session**, **abort event**, and **session memories** are *not* removed
+    on disconnect.  This allows the agent to continue running in the
+    background after the user switches conversations; the new WS picks up
+    live events via ``manager.send()`` when the user returns.
+    """
 
     def __init__(self) -> None:
         self._connections: dict[str, WebSocket] = {}
@@ -24,37 +40,51 @@ class ConnectionManager:
         await ws.accept()
         async with self._lock:
             self._connections[conversation_id] = ws
-            self._abort_events[conversation_id] = asyncio.Event()
+            # Preserve existing abort event — a background agent's
+            # _watch_abort coroutine is waiting on it.
+            if conversation_id not in self._abort_events:
+                self._abort_events[conversation_id] = asyncio.Event()
 
     async def disconnect(self, conversation_id: str, ws: WebSocket | None = None) -> None:
-        """Remove a connection unless a newer socket has replaced it."""
+        """Remove the WS connection for *conversation_id*.
+
+        Session, abort event and session memories are **kept** when an agent
+        is still running, so that a reconnected WS can resume receiving
+        events and the user can still abort.  They are cleaned up only when
+        no session is active.
+        """
         async with self._lock:
             if ws is not None and self._connections.get(conversation_id) is not ws:
-                return
+                return  # a newer socket has already replaced this one
             self._connections.pop(conversation_id, None)
-            self._abort_events.pop(conversation_id, None)
-            self._sessions.pop(conversation_id, None)
-            self._session_memories.pop(conversation_id, None)
+            if conversation_id not in self._sessions:
+                self._abort_events.pop(conversation_id, None)
+                self._session_memories.pop(conversation_id, None)
 
-    async def send(self, conversation_id: str, data: dict[str, Any]) -> None:
+    async def send(self, conversation_id: str, data: dict[str, Any]) -> bool:
+        """Send a JSON message to the current WS for *conversation_id*.
+
+        Returns ``True`` if delivered, ``False`` if no WS is connected or
+        the send failed.  Failures cause the dead WS to be evicted so the
+        next reconnect can register a fresh one.
+        """
         async with self._lock:
             ws = self._connections.get(conversation_id)
-        if ws:
+        if not ws:
+            return False
+        try:
+            await ws.send_text(json.dumps(data, default=_json_default))
+            return True
+        except Exception as e:
+            _log.warning("Failed to send to %s: %s", conversation_id, e)
+            async with self._lock:
+                if self._connections.get(conversation_id) is ws:
+                    self._connections.pop(conversation_id, None)
             try:
-                await ws.send_json(data)
-            except Exception as e:
-                _log.warning("Failed to send to %s: %s", conversation_id, e)
-                # Only disconnect if this ws is still the registered one;
-                # a reconnect may have already replaced it.
-                async with self._lock:
-                    if self._connections.get(conversation_id) is ws:
-                        self._connections.pop(conversation_id, None)
-                        self._abort_events.pop(conversation_id, None)
-                # Explicitly close so the TCP connection doesn't linger until timeout
-                try:
-                    await ws.close(code=1011)
-                except Exception:
-                    _log.debug("WebSocket close() failed during disconnect for %s", conversation_id)
+                await ws.close(code=1011)
+            except Exception:
+                _log.debug("WebSocket close() failed during disconnect for %s", conversation_id)
+            return False
 
     def register_session(self, conversation_id: str, session: Any) -> None:
         self._sessions[conversation_id] = session
@@ -63,7 +93,28 @@ class ConnectionManager:
         return self._sessions.get(conversation_id)
 
     def deregister_session(self, conversation_id: str) -> None:
+        """Remove the session after the agent finishes.
+
+        Abort events and session memories are cleaned up only when no WS
+        is connected (user has navigated away entirely).
+        """
         self._sessions.pop(conversation_id, None)
+        if conversation_id not in self._connections:
+            self._abort_events.pop(conversation_id, None)
+            self._session_memories.pop(conversation_id, None)
+
+    def is_session_active(self, conversation_id: str) -> bool:
+        """Whether an agent session is currently running for *conversation_id*."""
+        return conversation_id in self._sessions
+
+    def get_running_conversations(self, user_id: str) -> set[str]:
+        """Conversation IDs with active sessions for *user_id*."""
+        result: set[str] = set()
+        for conv_id, sess in self._sessions.items():
+            uid = getattr(sess, "user_id", None)
+            if uid == user_id:
+                result.add(conv_id)
+        return result
 
     def get_abort_event(self, conversation_id: str) -> asyncio.Event | None:
         return self._abort_events.get(conversation_id)

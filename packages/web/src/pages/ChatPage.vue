@@ -25,6 +25,7 @@ import { useAgentStore } from '@/stores/agent'
 import { useProjectStore } from '@/stores/project'
 import { conversationsApi } from '@/api/conversations'
 import { buildOnboardingKickoff } from '@/utils/onboarding'
+import { closeAllConnections } from '@/composables/useWebSocket'
 import ChatPanel from '@/components/chat/ChatPanel.vue'
 
 const route = useRoute()
@@ -53,7 +54,7 @@ async function loadLatestConversation() {
         conversationsApi.getTasks(latest.conversation_id),
       ])
       convStore.loadHistory(msgs, latest.conversation_id)
-      if (convStore.conversationId === latest.conversation_id) convStore.setTasks(tasks)
+      if (convStore.conversationId === latest.conversation_id) convStore.setTasks(tasks, latest.conversation_id)
     }
   } catch (e) {
     console.error('Failed to load latest conversation', e)
@@ -72,6 +73,7 @@ onMounted(() => {
 
 watch(agentSlug, (slug) => {
   if (slug) {
+    closeAllConnections()
     convStore.reset()
     loadLatestConversation()
   }
