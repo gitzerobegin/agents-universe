@@ -5,16 +5,17 @@ import logging
 import traceback
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.database import get_db
 from api.dependencies.auth import UserInfo, get_current_user
 from api.models.user import UserApiKey
-from api.services.token_vault import decrypt, encrypt, key_hint
+from api.services.token_vault import decrypt_or_none, encrypt, key_hint
 
 router = APIRouter()
 
@@ -23,7 +24,11 @@ VALID_PROVIDERS = {"anthropic", "openai", "azure_openai", "google_gemini"}
 
 class ApiKeyUpsert(BaseModel):
     # None ⇒ keep the existing key ("__keep__" accepted as deprecated alias)
-    value: str | None = None
+    # bounded to the encrypted_value column (String(4000)): AES-GCM ciphertext
+    # is plaintext+28 bytes and base64 expands it ~4/3, so 2800 chars store as
+    # ~3772 chars — longer values raise DataError on MSSQL. Mirrors
+    # TokenUpsert.value (tokens.py).
+    value: str | None = Field(None, max_length=2800)
 
 
 @router.get("")
@@ -94,7 +99,14 @@ async def upsert_api_key(
         )
         db.add(row)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # Concurrent PUTs for a missing row both pass the None branch above
+        # (with_for_update() locks only existing rows) — the loser violates
+        # uq_user_api_key_provider on commit.
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="API key already exists (concurrent creation)")
     return {"provider": provider, "key_hint": hint}
 
 
@@ -141,7 +153,9 @@ async def test_api_key(
             "error": "Azure OpenAI now requires a per-model endpoint. Migrate this key in Settings → AI Models.",
         }
 
-    plain = decrypt(row.encrypted_value, current_user.user_id)
+    plain = decrypt_or_none(row.encrypted_value, current_user.user_id)
+    if plain is None:
+        return {"ok": False, "provider": provider, "error": "Stored API key is corrupted — delete and re-save it"}
 
     try:
         if provider == "anthropic":

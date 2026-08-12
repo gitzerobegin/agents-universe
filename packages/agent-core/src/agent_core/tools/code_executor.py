@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shlex
 import shutil
 import sys
 import uuid
@@ -31,7 +32,69 @@ _BASH_CONTROL = frozenset({
     "{", "}", "!",
 })
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_HEREDOC_RE = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?")
+# Heredoc opener: `<<EOF` (unquoted → bash performs command substitution in
+# the body) vs `<<'EOF'` / `<<"EOF"` (quoted → literal body). Group 1 captures
+# the quote character, group 2 the delimiter.
+def _find_heredoc_start(line: str) -> tuple[str, bool] | None:
+    """Return (delimiter, quoted) when *line* opens a heredoc outside quotes.
+
+    Scans the raw line tracking quote state, so a `<<EOF` inside a quoted
+    string (`echo "x <<EOF"`) is not detected and the following lines are
+    still validated as commands. Handles `<< EOF`, `<<EOF`, `<<"EOF"`,
+    `<<'EOF'` and the `<<-` tab-stripping form; `<<<` herestrings are not
+    heredocs. Returns None when the line opens no heredoc.
+    """
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                c = line[i]
+                # \" does not close a double-quoted string
+                if quote == '"' and c == "\\" and i + 1 < n and line[i + 1] in ('"', "\\"):
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2  # an escaped char cannot start a heredoc
+            continue
+        if ch == "<" and i + 1 < n and line[i + 1] == "<":
+            j = i + 2
+            if j < n and line[j] == "<":
+                i = j + 1  # <<< herestring — not a heredoc
+                continue
+            if j < n and line[j] == "-":
+                j += 1
+            while j < n and line[j] in " \t":
+                j += 1
+            if j >= n:
+                return None
+            if line[j] in ("'", '"'):
+                q = line[j]
+                end = line.find(q, j + 1)
+                if end == -1:
+                    return None
+                return line[j + 1:end], True
+            if line[j] == "\\":
+                j += 1  # \EOF is a quoted delimiter
+            start = j
+            while j < n and line[j] not in " \t;|&<>":
+                j += 1
+            if j == start:
+                return None
+            return line[start:j], False
+        i += 1
+    return None
+# Command substitution payloads: $(...) or backticks. These execute when bash
+# runs the line — they must never appear un-validated in skipped regions
+# (unquoted heredoc bodies, assignment values).
+_SUBST_RE = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 
 
 class CodeExecutorTool(Tool):
@@ -71,7 +134,11 @@ class CodeExecutorTool(Tool):
         r"\b(subprocess|os\.system|os\.popen|os\.execv|os\.execl|pty|ctypes|_ctypes|pexpect|fabric|invoke)\b"
     )
     _BLOCKED_BASH = re.compile(
-        r"\b(curl|wget|npx|npm|node|tsx|python3?|ssh|scp|rsync|nc|ncat|telnet|ftp)\b"
+        r"\b(curl|wget|npx|npm|node|tsx|python3?|ssh|scp|rsync|nc|ncat|telnet|ftp|"
+        # interpreters bypass the python-only audit hook (perl -e
+        # runs arbitrary code) and git reaches the network via GIT_SSH_COMMAND
+        # / credential helpers / proxies — this regex also gates scripts.py.
+        r"perl|ruby|php|git|socat|openssl)\b"
     )
 
     async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
@@ -80,8 +147,18 @@ class CodeExecutorTool(Tool):
 
         if language == "python" and self._BLOCKED_IMPORTS.search(code):
             return {"error": "Code uses a blocked module (subprocess, os.system, etc.). Use the shell tool for commands."}
-        if language == "bash" and self._BLOCKED_BASH.search(code):
-            return {"error": "Bash code_executor is for data processing only. Use the shell tool for external commands."}
+        if language == "bash":
+            # \b-word 正则跑在原始代码上可被反斜杠混淆绕过（`c\url ...` 中
+            # "curl" 不是连续子串，但 bash 执行时反斜杠转义还原出真正的
+            # `curl`）。先按 shlex 还原转义再匹配，堵住该旁路。
+            try:
+                lexer = shlex.shlex(code, posix=True)
+                lexer.whitespace_split = True
+                unescaped = " ".join(list(lexer))
+            except ValueError:
+                unescaped = code
+            if self._BLOCKED_BASH.search(unescaped):
+                return {"error": "Bash code_executor is for data processing only. Use the shell tool for external commands."}
 
         project_cwd = Path(context.project_fs_path)
 
@@ -148,6 +225,12 @@ class CodeExecutorTool(Tool):
                 await proc.wait()
                 _log.warning("code_executor timed out after %ds (language=%s)", _TIMEOUT, language)
                 return {"error": f"Execution timed out after {_TIMEOUT}s", "exit_code": -1}
+            except asyncio.CancelledError:
+                # Task cancelled: kill the child before its finally-rmtree of
+                # work_dir (a live child would hold the script file open).
+                proc.kill()
+                await proc.wait()
+                raise
             except OSError as exc:
                 _log.warning("code_executor failed to start subprocess: %s", exc)
                 return {"error": f"Failed to start code execution: {exc}"}
@@ -201,6 +284,7 @@ class CodeExecutorTool(Tool):
         """
         in_heredoc = False
         heredoc_delim: str | None = None
+        heredoc_quoted = False
         buffer = ""
         buffer_start = 0
         for line_num, line in enumerate(code.splitlines(), 1):
@@ -208,6 +292,17 @@ class CodeExecutorTool(Tool):
                 if line.strip() == heredoc_delim:
                     in_heredoc = False
                     heredoc_delim = None
+                    heredoc_quoted = False
+                    continue
+                # an UNQUOTED heredoc body runs command substitution
+                # when bash executes it — `cat <<EOF` + `$(cat /app/.env)` in
+                # the body previously sailed through because body lines were
+                # skipped wholesale. Quoted delimiters (<<'EOF') are literal
+                # and safe to skip.
+                if not heredoc_quoted:
+                    reason = CodeExecutorTool._validate_substitutions(line, buffer_start, project_root)
+                    if reason:
+                        return reason
                 continue
             candidate = f"{buffer}\n{line}" if buffer else line
             if not buffer:
@@ -223,14 +318,27 @@ class CodeExecutorTool(Tool):
                 continue
             buffer = ""
             # Detect heredoc start to skip body lines on subsequent iterations.
-            m = _HEREDOC_RE.search(stripped)
-            if m:
-                heredoc_delim = m.group(1)
+            # A line-wide regex search matched "<<EOF" INSIDE quotes
+            # (`echo "x <<EOF"`) and put the following lines in heredoc-skip
+            # mode while bash ran them for real — arbitrary commands escaped
+            # validation. _find_heredoc_start scans the raw line with quote
+            # tracking, and also captures the delimiter's quoted flag: a
+            # quoted delimiter (<<'EOF') makes the body literal, so its
+            # $(...) must not be treated as executable.
+            heredoc = _find_heredoc_start(stripped)
+            if heredoc is not None:
+                heredoc_delim, heredoc_quoted = heredoc
                 in_heredoc = True
             first_word = stripped.split()[0].rstrip(";")
             if first_word in _BASH_CONTROL:
                 continue
             if _ASSIGN_RE.match(stripped):
+                # assignment lines are skipped wholesale, but
+                # `X=$(cat /app/.env)` performs command substitution — the
+                # payload must be validated like any other command.
+                reason = CodeExecutorTool._validate_substitutions(stripped, buffer_start, project_root)
+                if reason:
+                    return reason
                 continue
             reason = validate_command(
                 stripped,
@@ -242,4 +350,33 @@ class CodeExecutorTool(Tool):
                 return f"Line {buffer_start}: {reason}\n  -> {stripped}"
         if buffer:
             return f"Line {buffer_start}: command could not be parsed safely (unclosed quotation)\n  -> {buffer.strip()}"
+        return None
+
+    @staticmethod
+    def _validate_substitutions(line: str, line_num: int, project_root: Path) -> str | None:
+        """Validate command-substitution payloads in lines that are otherwise
+        skipped by _validate_bash (unquoted heredoc bodies, assignment values).
+
+        `X=$(cat /app/.env)` and heredoc bodies with `$(...)` execute payloads
+        when bash runs the line; the payload must pass the same path-scoped
+        validation as any other command. `$(< file)` (pure file read) is
+        rejected outright.
+        """
+        for sub in _SUBST_RE.findall(line):
+            payload = (sub[0] or sub[1]).strip()
+            if not payload:
+                continue
+            if payload.startswith("<"):
+                return (
+                    f"Line {line_num}: command substitution reading a file "
+                    f"($(< ...)) is not allowed"
+                )
+            reason = validate_command(
+                payload,
+                cwd=project_root,
+                project_root=project_root,
+                allow_substitution=True,
+            )
+            if reason:
+                return f"Line {line_num}: command substitution blocked: {reason}"
         return None

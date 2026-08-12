@@ -43,7 +43,10 @@ const router = useRouter()
 const showPicker = ref(false)
 
 function selectProject(project: Project) {
-  if (projectStore.currentProject?.project_id === project.project_id) return
+  // No early-return on the current project — after a browser back/refresh the
+  // user can be stranded on /app while the current project is already set;
+  // clicking it must still navigate into its chat page (setCurrentProject is
+  // idempotent).
   projectStore.setCurrentProject(project)
   router.push(`/projects/${project.project_id}/chat`)
 }

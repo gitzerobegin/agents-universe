@@ -383,6 +383,56 @@ async def test_bash_heredoc_not_falsely_rejected(sibling_projects, guarded_temp)
     assert "hello world" in result["stdout"]
 
 
+async def test_bash_heredoc_space_before_delim(sibling_projects, guarded_temp):
+    """`cat << EOF` (whitespace between << and the delimiter) is valid bash
+    and must enter heredoc mode, not be validated as commands."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "cat << EOF\nhello spaced\nEOF", "language": "bash"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert "hello spaced" in result["stdout"]
+
+
+async def test_bash_heredoc_quoted_delim_literal_substitution(sibling_projects, guarded_temp):
+    """A quoted delimiter (<<'EOF') makes the body literal — $(...) inside is
+    text, not an executable substitution to reject."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "cat <<'EOF'\nliteral $(cat ../proj-b/secret.txt) text\nEOF", "language": "bash"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert "literal $(cat ../proj-b/secret.txt) text" in result["stdout"]
+
+
+async def test_bash_heredoc_unquoted_substitution_rejected(sibling_projects, guarded_temp):
+    """An unquoted heredoc body runs $(...) for real — it must be validated
+    and a cross-project read rejected."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "cat <<EOF\n$(cat ../proj-b/secret.txt)\nEOF", "language": "bash"},
+        make_context(str(proj_a)),
+    )
+    assert "error" in result
+
+
+async def test_bash_heredoc_marker_inside_quotes_not_heredoc(sibling_projects, guarded_temp):
+    """`echo "x <<EOF"` must not open heredoc mode — following lines stay
+    validated as real commands."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": 'echo "x <<EOF"\ncat ../proj-b/secret.txt', "language": "bash"},
+        make_context(str(proj_a)),
+    )
+    assert "error" in result
+
+
 async def test_bash_multiline_script_in_project(sibling_projects, guarded_temp):
     proj_a, _, _ = sibling_projects
     (proj_a / "data.txt").write_text("foo\nbar\nbaz\n", encoding="utf-8")

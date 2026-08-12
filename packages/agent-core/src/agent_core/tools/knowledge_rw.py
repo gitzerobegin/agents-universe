@@ -20,12 +20,36 @@ from typing import Any
 
 import frontmatter
 
+from ..knowledge.loader import MAX_FILE_SIZE
 from ..paths import KNOWLEDGE_SLUG_RE, PathEscapeError, resolve_within
 from .base import Tool, ToolContext
 
 _log = logging.getLogger("agent_core.knowledge_rw")
 
 _SLUG_RE = KNOWLEDGE_SLUG_RE
+
+# Writes are capped in UTF-8 BYTES just under loader.MAX_FILE_SIZE (512 KB) so
+# a written file always loads back into context. A character-based cap would
+# overrun the loader's byte limit on CJK-heavy content (3 bytes/char) and the
+# file would silently fall out of context as "overflow".
+_MAX_WRITE_BYTES = 500 * 1024
+
+
+async def _read_knowledge_file(path: Path) -> str:
+    """Read a knowledge file, enforcing the loader's 512 KB cap.
+
+    loader.py indexes only files up to MAX_FILE_SIZE; reading a bigger file
+    whole into the LLM context here would blow the context budget where the
+    loader would have refused it.
+    """
+    stat = path.stat()
+    if stat.st_size > MAX_FILE_SIZE:
+        raise ValueError(
+            f"Knowledge file {path.name} is {stat.st_size} bytes — above the "
+            f"{MAX_FILE_SIZE} byte load limit. Split the file or lower its "
+            f"knowledge_level."
+        )
+    return await asyncio.to_thread(path.read_text, "utf-8")
 
 
 def _safe_resolve(slug: str, knowledge_dir: Path) -> Path | None:
@@ -135,7 +159,10 @@ class KnowledgeRWTool(Tool):
     async def _op_list(self, params: dict, knowledge_dir: Path, context: ToolContext) -> dict:
         category = params.get("category")
         root_only = params.get("root_only", False)
-        search_root = knowledge_dir / category if category else knowledge_dir
+        base = knowledge_dir.resolve()
+        search_root = (knowledge_dir / category).resolve() if category else base
+        if not search_root.is_relative_to(base):
+            return {"error": f"Invalid category: {category!r}"}
 
         def _scan():
             files = []
@@ -213,7 +240,6 @@ class KnowledgeRWTool(Tool):
                         suggestions.append(rel)
             err: dict = {
                 "error": f"Knowledge file not found: {slug}",
-                "checked_path": str(file_path),
                 "knowledge_dir_exists": kdir_exists,
             }
             if not kdir_exists:
@@ -225,7 +251,10 @@ class KnowledgeRWTool(Tool):
             if suggestions:
                 err["did_you_mean"] = suggestions
             return err
-        content = await asyncio.to_thread(file_path.read_text, "utf-8")
+        try:
+            content = await _read_knowledge_file(file_path)
+        except ValueError as e:
+            return {"error": str(e)}
         post = frontmatter.loads(content)
         return {
             "slug": slug,
@@ -243,6 +272,16 @@ class KnowledgeRWTool(Tool):
             return {"error": "slug is required for write operation"}
         if not _SLUG_RE.match(slug):
             return {"error": f"Invalid slug format: {slug!r}. Use path-safe segments (letters, digits, '-', '_', '.') joined by slashes."}
+        # loader.MAX_FILE_SIZE (512 KB) silently drops oversized
+        # files from context — cap writes (in UTF-8 bytes) below that so what
+        # the agent writes is always loadable again.
+        content_bytes = len(content.encode("utf-8"))
+        if content_bytes > _MAX_WRITE_BYTES:
+            return {"error": (
+                f"Content is too large ({content_bytes} bytes > {_MAX_WRITE_BYTES}). "
+                "Split it into smaller files (e.g. an index plus detail files "
+                "with knowledge_level: detail)."
+            )}
 
         file_path = knowledge_dir / f"{slug}.md"
 
@@ -267,9 +306,8 @@ class KnowledgeRWTool(Tool):
 
         result = await asyncio.to_thread(_do_write)
         if result.get("changed"):
-            if context.knowledge_cache is not None:
-                context.knowledge_cache.invalidate_slug(context.project_id, slug)
             # Update knowledge_metadata DB so completeness scores reflect the new content.
+            reindexed = False
             if context.db_session is not None:
                 try:
                     from agent_core.knowledge.index import reindex_one
@@ -278,8 +316,16 @@ class KnowledgeRWTool(Tool):
                         project_id=context.project_id,
                         db_session=context.db_session,
                     )
+                    reindexed = True
                 except Exception:
                     _log.warning("Knowledge reindex failed for slug=%s project=%s", slug, context.project_id, exc_info=True)
+            # Full invalidate: the cached entries list is what feeds
+            # deferred_entries/status on the next conversation, and
+            # invalidate_slug only evicts content (which is never populated)
+            # — a reindexed file would otherwise keep serving stale metadata
+            # (title/summary/word_count) until process restart. Mirrors _op_delete.
+            if reindexed and context.knowledge_cache is not None:
+                context.knowledge_cache.invalidate(context.project_id)
             # Notify the frontend so the knowledge progress bar updates in real time.
             if context.session is not None:
                 try:
@@ -409,20 +455,34 @@ class KnowledgeRWTool(Tool):
         if slug in ctx.dynamically_loaded:
             return {"status": "already_loaded", "slug": slug, "source": "dynamic"}
         if not await asyncio.to_thread(file_path.exists):
-            kdir_exists = await asyncio.to_thread(knowledge_dir.exists)
-            err: dict = {
-                "error": f"Knowledge file not found: {slug}",
-                "checked_path": str(file_path),
-                "knowledge_dir_exists": kdir_exists,
-            }
-            if not kdir_exists:
-                err["hint"] = (
-                    f"Knowledge directory does not exist: {knowledge_dir}. "
-                    f"Check PROJECTS_ROOT configuration."
-                )
-            return err
+            # Global (project_id NULL) detail entries live in the framework
+            # knowledge dir, not the project dir — the deferred list promises
+            # them via load, so fall back there before giving up.
+            fallback = None
+            if context.framework_root and ctx.deferred_entries.get(slug) is not None:
+                entry = ctx.deferred_entries[slug]
+                if entry.project_id is None:
+                    fw_candidate = Path(context.framework_root) / "knowledge" / f"{slug}.md"
+                    if await asyncio.to_thread(fw_candidate.exists):
+                        fallback = fw_candidate
+            if fallback is None:
+                kdir_exists = await asyncio.to_thread(knowledge_dir.exists)
+                err: dict = {
+                    "error": f"Knowledge file not found: {slug}",
+                    "knowledge_dir_exists": kdir_exists,
+                }
+                if not kdir_exists:
+                    err["hint"] = (
+                        f"Knowledge directory does not exist: {knowledge_dir}. "
+                        f"Check PROJECTS_ROOT configuration."
+                    )
+                return err
+            file_path = fallback
 
-        content = await asyncio.to_thread(file_path.read_text, "utf-8")
+        try:
+            content = await _read_knowledge_file(file_path)
+        except ValueError as e:
+            return {"error": str(e)}
 
         # Load into dynamic context
         load_dynamic_entry(
@@ -472,7 +532,6 @@ class KnowledgeRWTool(Tool):
             kdir_exists = await asyncio.to_thread(knowledge_dir.exists)
             err: dict = {
                 "error": f"Knowledge file not found: {slug}",
-                "checked_path": str(file_path),
                 "knowledge_dir_exists": kdir_exists,
             }
             if not kdir_exists:
@@ -482,7 +541,10 @@ class KnowledgeRWTool(Tool):
                 )
             return err
 
-        new_content = await asyncio.to_thread(file_path.read_text, "utf-8")
+        try:
+            new_content = await _read_knowledge_file(file_path)
+        except ValueError as e:
+            return {"error": str(e)}
 
         if slug in ctx.dynamically_loaded:
             refresh_dynamic_entry(ctx, slug, new_content)

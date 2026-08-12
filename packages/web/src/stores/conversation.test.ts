@@ -247,4 +247,36 @@ describe('conversation store - per-conversation runtime', () => {
     expect(store.streamingContent).toBe('')
     expect(store.isStreaming).toBe(false)
   })
+
+  it('main stream_end keeps parallel task streams alive', () => {
+    // A main-stream stream_end must not wipe task streams still running:
+    // the per-task buffer and streaming flag survive, and the ghost message
+    // is pushed with the main content .
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('task text ', 'task-1', 'conv-a')
+    store.appendDelta('task more', 'task-1', 'conv-a')
+
+    store.pushStreamingMessage('assistant-1', undefined, false, 'conv-a')
+
+    expect(store.messages).toHaveLength(1)
+    expect(store.messages[0].id).toBe('assistant-1')
+    // Task stream still intact
+    expect(store.taskStreamingText('task-1', 'conv-a')).toBe('task text task more')
+    expect(store.isStreaming).toBe(true)
+
+    // The task's own stream_end clears its buffer
+    store.finalizeStreaming('assistant-1', 'task-1', 'conv-a')
+    expect(store.taskStreamingText('task-1', 'conv-a')).toBe('')
+    expect(store.isStreaming).toBe(false)
+  })
+
+  it('appendDelta guards falsy deltas', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('real text', undefined, 'conv-a')
+    // A malformed frame without `delta` must not append "undefined"
+    store.appendDelta('' as string, undefined, 'conv-a')
+    expect(store.streamingContent).toBe('real text')
+  })
 })

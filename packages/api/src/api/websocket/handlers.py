@@ -160,6 +160,20 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                     else:
                         await ws.send_json({"type": "info", "message": "密钥已保存到用户仓库。下次调用时将自动使用。"})
                 else:
+                    if is_secret:
+                        # A secret response frame without a save_to_* flag
+                        # must never be resolved as a plain selection — that
+                        # would put the client-supplied secret value into the
+                        # agent's message history. Refuse instead.
+                        _log.warning(
+                            "user_selection_response: secret response without save_to_* flag, prompt_id=%s — value ignored",
+                            prompt_id,
+                        )
+                        await ws.send_json({
+                            "type": "error",
+                            "message": "Secret response missing save_to_project_secrets/save_to_user_tokens — nothing saved, value not forwarded.",
+                        })
+                        continue
                     sess = manager.get_session(conversation_id)
                     if sess:
                         resolved = sess.resolve_user_selection(
@@ -175,16 +189,30 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
 
             if msg.get("type") == "message":
                 # Reject new message if agent is still running - either a
-                # local task on this WS or a background session from a
-                # previous WS connection.
-                if (active_task and not active_task.done()) or manager.is_session_active(conversation_id):
+                # local task on this WS, a background session from a
+                # previous WS connection, or a turn claimed by a racing
+                # second connection (register_session happens only after
+                # history load, so is_session_active alone has a gap).
+                if (
+                    (active_task and not active_task.done())
+                    or manager.is_session_active(conversation_id)
+                    or not await manager.claim_turn(conversation_id)
+                ):
                     await ws.send_json({"type": "error", "message": "Agent is still processing. Send abort first."})
                     continue
-                # Reset abort event before processing new message
-                manager.reset_abort(conversation_id)
-                # Renew session TTL on each user message (skip in auth bypass mode)
-                if not settings.auth_bypass_enabled:
-                    await save_session(redis, session_id, session_data, settings.session_ttl)
+                try:
+                    # Reset abort event before processing new message
+                    manager.reset_abort(conversation_id)
+                    # Renew session TTL on each user message (skip in auth bypass mode)
+                    if not settings.auth_bypass_enabled:
+                        await save_session(redis, session_id, session_data, settings.session_ttl)
+                except Exception:
+                    # The claim is only released by _handle_message's finally —
+                    # if the task is never created (save_session failed), the
+                    # conversation would stay claimed forever, rejecting every
+                    # later message even after Redis recovers.
+                    manager.release_turn(conversation_id)
+                    raise
                 active_task = asyncio.create_task(
                     _handle_message(conversation_id, ws, msg, user_id)
                 )
@@ -369,7 +397,7 @@ async def _handle_message(
             )
             conv = result.scalar_one_or_none()
             if not conv:
-                await ws.send_json({"type": "error", "message": "Conversation not found"})
+                await _send_turn_error(ws, conversation_id, {"type": "error", "message": "Conversation not found"})
                 return
 
             project_id = str(conv.project_id)
@@ -474,7 +502,7 @@ async def _handle_message(
                 )
 
             if not tier_models:
-                await ws.send_json({
+                await _send_turn_error(ws, conversation_id, {
                     "type": "error",
                     "message": "No model configured. Go to Settings → AI Models to add a provider and model.",
                 })
@@ -485,14 +513,14 @@ async def _handle_message(
             config_id_override = msg.get("config_id") or msg.get("provider")
             if config_id_override:
                 if config_id_override in azure_configs_missing_endpoint:
-                    await ws.send_json({
+                    await _send_turn_error(ws, conversation_id, {
                         "type": "error",
                         "code": "azure_endpoint_required",
                         "message": "The selected Azure OpenAI model requires an endpoint. Configure its Base URL in Settings → AI Models.",
                     })
                     return
                 if config_id_override not in tier_models or config_id_override not in credentials:
-                    await ws.send_json({
+                    await _send_turn_error(ws, conversation_id, {
                         "type": "error",
                         "code": "model_config_unavailable",
                         "message": "The selected model has no usable API key. Configure its API key in Settings → AI Models.",
@@ -503,7 +531,7 @@ async def _handle_message(
                 target_config = next((key for key in tier_models if key in credentials), None)
 
             if not target_config:
-                await ws.send_json({
+                await _send_turn_error(ws, conversation_id, {
                     "type": "error",
                     "message": "No API key configured. Go to Settings → AI Models and configure an API key first.",
                 })
@@ -515,7 +543,7 @@ async def _handle_message(
             try:
                 fs_path = await resolve_project_fs_path(project_id, db)
             except ValueError as e:
-                await ws.send_json({"type": "error", "message": str(e)})
+                await _send_turn_error(ws, conversation_id, {"type": "error", "message": str(e)})
                 return
 
             # Load agent config — project workspace shadows the global dir.
@@ -529,7 +557,7 @@ async def _handle_message(
                 except ValueError:
                     agent_config_path = None
                 if not agent_config_path:
-                    await ws.send_json({
+                    await _send_turn_error(ws, conversation_id, {
                         "type": "error",
                         "code": "agent_config_not_found",
                         "message": "The selected agent configuration is not available.",
@@ -542,14 +570,14 @@ async def _handle_message(
                     agent_config_path = str(available[0])
 
             if not agent_config_path:
-                await ws.send_json({
+                await _send_turn_error(ws, conversation_id, {
                     "type": "error",
                     "code": "agent_config_not_found",
                     "message": "No agent configuration is available for the requested agent.",
                 })
                 return
             if not Path(agent_config_path).exists():
-                await ws.send_json({
+                await _send_turn_error(ws, conversation_id, {
                     "type": "error",
                     "code": "agent_config_not_found",
                     "message": "Agent configuration file not found.",
@@ -655,7 +683,13 @@ async def _handle_message(
             # Emit context usage
             history_tokens = estimate_history_tokens(history)
             pending_tokens = int(len(pending_files_content.split()) * 1.3) if pending_files_content else 0
-            await ws.send_json({
+            # this used raw ws.send_json — if the client dropped
+            # right here (disconnect/reconnect race), send_json raised
+            # WebSocketDisconnect inside the turn handler, aborting the turn
+            # AFTER the user message was persisted: agent never ran, message
+            # lost. Route through the manager like every other push (tolerant
+            # of dead connections).
+            await manager.send(conversation_id, {
                 "type": "context_usage",
                 "static_files": len(project_context.loaded_content),
                 "dynamic_files": len(project_context.dynamically_loaded),
@@ -667,6 +701,24 @@ async def _handle_message(
             })
 
             content = msg.get("content", "")
+
+            # the WS path must enforce the same bounds the REST
+            # layer does. An unlimited content (or attachment list) would let
+            # any logged-in user stuff messages.content (NVARCHAR(MAX)) and
+            # slow every subsequent history load.
+            if not isinstance(content, str) or len(content) > 200_000:
+                await _send_turn_error(
+                    ws, conversation_id,
+                    {"type": "error", "message": "Message content exceeds the 200,000 character limit"},
+                )
+                return
+            attachments = msg.get("attachments") or []
+            if len(attachments) > 10:
+                await _send_turn_error(
+                    ws, conversation_id,
+                    {"type": "error", "message": "Message carries more than 10 attachments"},
+                )
+                return
 
             # Validate + prepare user attachments (uploaded earlier via POST
             # /api/media into the in-memory store). image_records /
@@ -683,14 +735,17 @@ async def _handle_message(
             for att in msg.get("attachments") or []:
                 path = _validate_attachment_url(att, project_id, conversation_id, media_dir)
                 if path is None:
-                    await ws.send_json({"type": "error", "message": f"Invalid attachment: {att.get('url', '')}"})
+                    await _send_turn_error(ws, conversation_id, {"type": "error", "message": f"Invalid attachment: {att.get('url', '')}"})
                     return
                 data = get_upload(conversation_id, path.name)
                 if data is None and not path.is_file():
-                    await ws.send_json({"type": "error", "message": f"Attachment expired: {att.get('name', '')}"})
+                    await _send_turn_error(ws, conversation_id, {"type": "error", "message": f"Attachment expired: {att.get('name', '')}"})
                     return
                 prepared = await _prepare_attachment(att, path, conversation_id, data=data)
-                record = {k: prepared[k] for k in ("id", "url", "name", "media_type", "size")}
+                # .get() — attachment fields are client-supplied; a missing key
+                # must not KeyError the whole turn (user message would be lost
+                # before it is persisted).
+                record = {k: prepared.get(k, "") for k in ("id", "url", "name", "media_type", "size")}
                 if prepared.get("image_data"):
                     attachment_records.append(prepared)
                     image_records.append({**record, "alt": record["name"]})
@@ -772,6 +827,9 @@ async def _handle_message(
             # own SQLAlchemy session rather than sharing the handler session.
             tool_db = AsyncSessionLocal()
             tool_context.db_session = tool_db
+            # Parallel plan tasks each get their own session via copy_for_task
+            # (shared async sessions corrupt under interleaved executes).
+            tool_context.db_session_factory = AsyncSessionLocal
             agent._db = tool_db
 
             # provider_override already captured above (for API key check)
@@ -906,7 +964,7 @@ async def _handle_message(
                             )
                         elif event.type == "task_started":
                             await _update_task_status(
-                                event_db, event.data.get("task_id", ""), "running",
+                                event_db, conversation_id, event.data.get("task_id", ""), "running",
                                 current_step=event.data.get("current_step"),
                                 next_step=event.data.get("next_step"),
                                 progress_completed=event.data.get("progress_completed"),
@@ -918,7 +976,7 @@ async def _handle_message(
                             )
                         elif event.type == "task_progress":
                             await _update_task_progress(
-                                event_db, event.data.get("task_id", ""), event.data
+                                event_db, conversation_id, event.data.get("task_id", ""), event.data
                             )
                             await _persist_task_event(
                                 event_db, conversation_id, event.type,
@@ -926,7 +984,7 @@ async def _handle_message(
                             )
                         elif event.type == "task_completed":
                             await _update_task_status(
-                                event_db, event.data.get("task_id", ""), "completed",
+                                event_db, conversation_id, event.data.get("task_id", ""), "completed",
                                 result_summary=event.data.get("summary", "")
                             )
                             await _persist_task_event(
@@ -935,7 +993,7 @@ async def _handle_message(
                             )
                         elif event.type == "task_failed":
                             await _update_task_status(
-                                event_db, event.data.get("task_id", ""), "failed",
+                                event_db, conversation_id, event.data.get("task_id", ""), "failed",
                                 error_message=event.data.get("error", "")
                             )
                             await _persist_task_event(
@@ -1003,15 +1061,52 @@ async def _handle_message(
                 await manager.send(conversation_id, {"type": "error", "message": error_message, "stream_message_id": err_msg_id})
                 await manager.send(conversation_id, {"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
 
+            # Abort or crash leaves task_plan rows stuck at pending/running:
+            # agent-core's abort paths never emit a terminal event for the
+            # remaining tasks, and CancelledError often bypasses them entirely
+            # — those rows would block project deletion forever
+            # (PROJECT_HAS_RUNNING_WORK). The turn has truly ended here, so
+            # reconcile any such rows. Idempotent: completed/failed rows and
+            # the next turn's fresh rows are never touched.
+            try:
+                from sqlalchemy import update as _sa_update
+                from api.models.conversation import AgentTask as _AgentTaskM
+
+                _stale = await event_db.execute(
+                    _sa_update(_AgentTaskM)
+                    .where(
+                        _AgentTaskM.conversation_id == conversation_id,
+                        _AgentTaskM.status.in_(("pending", "running")),
+                    )
+                    .values(
+                        status="failed",
+                        error_message=("Turn aborted" if _aborted else "Agent execution ended without task completion"),
+                        completed_at=datetime.now(timezone.utc),
+                    )
+                )
+                if _stale.rowcount:
+                    await event_db.commit()
+            except Exception:
+                _log.debug("Finalize stale tasks failed for %s", conversation_id, exc_info=True)
+
             # Agent is done and session.close() was called — forward_task will
             # see the None sentinel and exit naturally. Give it a short timeout.
             try:
                 await asyncio.wait_for(forward_task, timeout=5.0)
             except asyncio.TimeoutError:
                 forward_task.cancel()
+                if _persist_guard is None:
+                    # forward_task was cancelled before it consumed stream_end
+                    # (or the stream carried no persistable content). If the
+                    # turn had streamed text, the assistant message is lost
+                    # from history — surface it loudly instead of silently.
+                    _log.error(
+                        "forward_task timed out before stream_end persist started for %s — assistant message may be lost",
+                        conversation_id,
+                    )
                 # The stream_end persist is shielded, so cancelling forward_task
                 # can't roll it back — but wait for it before closing event_db.
-                if _persist_guard and not _persist_guard.done():
+                elif not _persist_guard.done():
                     try:
                         await asyncio.wait_for(_persist_guard, timeout=60.0)
                     except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -1053,18 +1148,50 @@ async def _handle_message(
         _log.error("_handle_message outer exception for %s (%s)", conversation_id, type(e).__name__, exc_info=True)
         error_message = "Agent execution failed. Check server logs for details."
         err_msg_id = str(_uuid_mod.uuid4())
+        # Error path: DB sessions opened mid-turn (tool_db / event_db) were not
+        # closed by the normal drain path — close them here to avoid leaking
+        # connection pool slots. close() is idempotent, so double-close is safe.
+        for _sess_name in ("event_db", "tool_db"):
+            _sess = locals().get(_sess_name)
+            if _sess is not None:
+                try:
+                    await _sess.close()
+                except Exception:
+                    _log.debug("Failed to close %s for %s", _sess_name, conversation_id, exc_info=True)
         try:
-            await ws.send_json({"type": "error", "message": error_message, "stream_message_id": err_msg_id})
-            await ws.send_json({"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
+            # raw ws.send_json here — the session was already
+            # deregistered and a dropped client makes send_json raise
+            # WebSocketDisconnect on a path that must stay quiet. Route via
+            # the manager like every other push.
+            await manager.send(conversation_id, {"type": "error", "message": error_message, "stream_message_id": err_msg_id})
+            await manager.send(conversation_id, {"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
         except Exception:
             _log.debug("Failed to send outer error to client for %s", conversation_id)
     finally:
-        # In-memory uploads live only for the duration of the turn — release
-        # this conversation's entries once the agent is done with them.
+        # Release per-turn resources even on error paths: provider HTTP
+        # clients, in-memory uploads, and correlation context.
+        # Deregister the session on every exit path (normal end already
+        # deregistered; without this, an exception mid-turn leaves the
+        # session registered forever and is_session_active() blocks every
+        # future message on the conversation).
+        manager.deregister_session(conversation_id)
+        # In-memory uploads and correlation context first: a reconnecting
+        # client can grab the turn claim the moment release_turn() runs, and
+        # drop_uploads() would then wipe the uploads the new turn is
+        # validating mid-flight ("Attachment expired").
         from api.routers.media import drop_uploads
         drop_uploads(conversation_id)
         request_id_var.reset(req_token)
         correlation_ctx_var.reset(ctx_token)
+        manager.release_turn(conversation_id)
+        # provider.close() is the only remaining await: keep it last so a
+        # cancellation landing here cannot skip the cleanup above.
+        _agent = locals().get("agent")
+        if _agent is not None:
+            try:
+                await _agent.close()
+            except Exception:
+                _log.debug("Failed to close agent for %s", conversation_id, exc_info=True)
 
 
 async def _load_history(db, conversation_id: str, media_dir: Path, max_messages: int = 200) -> list:
@@ -1091,16 +1218,21 @@ async def _load_history(db, conversation_id: str, media_dir: Path, max_messages:
     result = await db.execute(query)
     raw_messages = list(reversed(result.scalars().all()))
 
-    # Drop oldest messages if cumulative content exceeds 50 MB to prevent OOM
+    # Drop oldest messages if cumulative content exceeds 50 MB to prevent OOM.
+    # accumulation ran oldest→newest and broke on the first message
+    # over budget — keeping the OLDEST messages and silently discarding the
+    # most recent ones (the semantic core of the conversation). Accumulate
+    # newest-first and keep the latest contiguous segment instead.
     MAX_HISTORY_BYTES = 50 * 1024 * 1024
     total_bytes = 0
     db_messages = []
-    for m in raw_messages:
+    for m in reversed(raw_messages):  # newest → oldest
         msg_bytes = len((m.content or "").encode("utf-8"))
         if total_bytes + msg_bytes > MAX_HISTORY_BYTES:
             break
         total_bytes += msg_bytes
         db_messages.append(m)
+    db_messages.reverse()  # restore chronological order for history building
 
     dropped_count = len(raw_messages) - len(db_messages)
 
@@ -1177,7 +1309,9 @@ async def _load_history(db, conversation_id: str, media_dir: Path, max_messages:
                 if fp.is_file():
                     prepared = await _prepare_attachment(a, fp, conversation_id)
                     if prepared.get("inline_text"):
-                        parts.append({"type": "text", "text": f"### Attachment: {prepared['name']}\n{prepared['inline_text']}"})
+                        # Old rows may lack a name key — fall back to the URL
+                        # so a missing field can't crash the whole turn.
+                        parts.append({"type": "text", "text": f"### Attachment: {prepared.get('name', '') or a.get('name', '')}\n{prepared['inline_text']}"})
                         continue
                 parts.append({"type": "text", "text": _attachment_ref_text(a, conversation_id)})
             hydrate_imgs = rehydrated_image_turns < _REHYDRATE_IMAGE_TURNS
@@ -1342,6 +1476,70 @@ async def _persist_assistant_message(
     await db.commit()
 
 
+def _norm_task_id(task_id: str | None) -> str | None:
+    """Cap LLM-generated task IDs to the 36-char column width.
+
+    agent_tasks.task_id and task_events.task_id are String(36). Planner ids
+    are usually "task-1"-style, but the LLM can emit arbitrarily long ids —
+    on MSSQL an overlong id truncate-crashes the persist batch (DataError)
+    and drops the whole task plan. Capping keeps events and rows in sync
+    (both sides apply the same rule).
+    """
+    if not task_id:
+        return task_id
+    return str(task_id)[:36]
+
+
+def _bounded_json(payload: dict, limit: int = 8000) -> str:
+    """Serialize *payload* into VALID JSON that fits the DB column.
+
+    Byte-slicing the serialized output would cut mid-string and persist
+    corrupt JSON — every later reader does json.loads, and one bad row 500s
+    the whole task-events timeline. So the source is trimmed instead: a cut
+    string VALUE is still valid JSON.
+    """
+    import json as _json
+    encoded = _json.dumps(payload, ensure_ascii=False)
+    if len(encoded) <= limit:
+        return encoded
+
+    def _trim(value, budget: int):
+        if isinstance(value, str):
+            return value[:budget] if len(value) > budget else value
+        if isinstance(value, list):
+            return [_trim(x, max(budget // 2, 32)) for x in value[:40]]
+        if isinstance(value, dict):
+            return {k: _trim(v, max(budget // 2, 32)) for k, v in value.items()}
+        return value
+
+    trimmed = _json.dumps(_trim(payload, limit // 8), ensure_ascii=False)
+    if len(trimmed) <= limit:
+        return trimmed
+    # Last resort: minimal valid envelope — the event still shows in the
+    # timeline; the oversized data is dropped rather than persisted corrupt.
+    return _json.dumps(
+        {k: payload[k] for k in ("task_id", "status", "summary", "error") if k in payload},
+        ensure_ascii=False,
+    )
+
+
+async def _send_turn_error(ws: WebSocket, conversation_id: str, data: dict) -> None:
+    """Send a turn-level error to the CURRENT connection for this conversation.
+
+    Early validation errors are emitted before the agent turn starts. If the
+    user disconnected and reconnected meanwhile, the socket that received the
+    message is dead and the error would be lost — the UI on the new connection
+    would stay "processing" forever. manager.send() targets the live
+    connection (or returns False when nobody is connected).
+    """
+    delivered = await manager.send(conversation_id, data)
+    if not delivered:
+        try:
+            await ws.send_json(data)
+        except Exception:
+            pass
+
+
 async def _persist_task_event(db, conversation_id: str, event_type: str, task_id: str | None, payload: dict) -> tuple[str, int]:
     """Append a durable TaskEvent and return (event_id, sequence)."""
     import json as _json
@@ -1355,13 +1553,13 @@ async def _persist_task_event(db, conversation_id: str, event_type: str, task_id
     )
     next_seq = max_seq.scalar() + 1
     eid = str(_uuid.uuid4())
-    bounded_payload = _json.dumps(payload, ensure_ascii=False)[:8000]
+    bounded_payload = _bounded_json(payload)
     evt = TaskEvent(
         event_id=eid,
         conversation_id=conversation_id,
         sequence=next_seq,
         event_type=event_type,
-        task_id=task_id,
+        task_id=_norm_task_id(task_id),
         payload=bounded_payload,
     )
     db.add(evt)
@@ -1373,30 +1571,67 @@ async def _persist_tasks(db, conversation_id: str, tasks: list[dict]) -> None:
     """Bulk insert AgentTask rows on task_plan_created."""
     import json as _json
     import uuid
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
     from api.models.conversation import AgentTask
 
     for idx, task in enumerate(tasks):
         # Events use the planner's task ID, so persist that same ID. Appending
         # a suffix breaks real-time task updates after history is reloaded.
-        task_id = str(task.get("id") or uuid.uuid4())
+        planner_id = str(_norm_task_id(task.get("id") or uuid.uuid4()))
+        # task_id is a GLOBAL primary key (not per-conversation). Planner ids
+        # are deterministic ("task-1" style), so two conversations planning
+        # tasks collide and the second INSERT fails the whole batch — the
+        # plan AND its task_plan_created event are silently lost. Reuse the
+        # planner id only when it is free GLOBALLY (the dedup check
+        # was scoped to this conversation, so a row owned by another
+        # conversation was invisible and the collision still killed the
+        # batch); otherwise fall back to a fresh UUID so the plan survives.
+        # (Real-time updates for that one fallback task miss the DB row until
+        # reload — a narrow trade-off vs. dropping the entire plan.)
+        existing = (await db.execute(
+            select(AgentTask.task_id).where(
+                AgentTask.task_id == planner_id,
+            ).limit(1)
+        )).first()
+        task_id = planner_id if existing is None else str(uuid.uuid4())
+        # Length guards: title is Unicode(500), tools_needed/depends_on are
+        # String(500), estimated_complexity String(20) — LLM-generated values
+        # over the column limit raise a DataError on SQL Server.
         tools = task.get("tools_needed")
         depends = task.get("depends_on")
+        tools_str = _json.dumps(tools, ensure_ascii=False) if isinstance(tools, (list, dict)) else (str(tools) if tools is not None else None)
+        depends_str = _json.dumps(depends, ensure_ascii=False) if isinstance(depends, (list, dict)) else (str(depends) if depends is not None else None)
+        complexity = task.get("estimated_complexity")
         record = AgentTask(
             task_id=task_id,
             conversation_id=conversation_id,
             sequence_num=idx,
-            title=task.get("title", ""),
+            title=(task.get("title") or "")[:500],
             status="pending",
-            estimated_complexity=task.get("estimated_complexity"),
-            tools_needed=_json.dumps(tools) if isinstance(tools, list) else tools,
-            depends_on=_json.dumps(depends) if isinstance(depends, list) else depends,
+            estimated_complexity=(str(complexity)[:20] if complexity else None),
+            tools_needed=(tools_str[:500] if tools_str else None),
+            depends_on=(depends_str[:500] if depends_str else None),
         )
-        db.add(record)
+        try:
+            async with db.begin_nested():
+                db.add(record)
+                await db.flush()
+        except IntegrityError:
+            # Race between the global dedup check above and this flush (two
+            # conversations planning "task-1" simultaneously): re-key with a
+            # UUID and retry inside a fresh savepoint.
+            task_id = str(uuid.uuid4())
+            record.task_id = task_id
+            async with db.begin_nested():
+                db.add(record)
+                await db.flush()
     await db.commit()
 
 
 async def _update_task_status(
     db,
+    conversation_id: str,
     task_id: str,
     status: str,
     result_summary: str | None = None,
@@ -1406,7 +1641,13 @@ async def _update_task_status(
     progress_completed: int | None = None,
     progress_total: int | None = None,
 ) -> None:
-    """Update status (and optional summary/error/progress) for a single AgentTask."""
+    """Update status (and optional summary/error/progress) for a single AgentTask.
+
+    Filtered by conversation_id: task_ids are LLM-generated and routinely
+    collide across conversations ("task-1"), and the task_id PK is not
+    globally unique — without the filter, one conversation's events would
+    rewrite another conversation's task rows.
+    """
     import datetime
     from sqlalchemy import update
     from api.models.conversation import AgentTask
@@ -1430,12 +1671,17 @@ async def _update_task_status(
         values["progress_total"] = progress_total
 
     await db.execute(
-        update(AgentTask).where(AgentTask.task_id == task_id).values(**values)
+        update(AgentTask)
+        .where(
+            AgentTask.conversation_id == conversation_id,
+            AgentTask.task_id == _norm_task_id(task_id),
+        )
+        .values(**values)
     )
     await db.commit()
 
 
-async def _update_task_progress(db, task_id: str, data: dict) -> None:
+async def _update_task_progress(db, conversation_id: str, task_id: str, data: dict) -> None:
     """Persist task_progress event fields to the AgentTask row."""
     from sqlalchemy import update
     from api.models.conversation import AgentTask
@@ -1454,7 +1700,12 @@ async def _update_task_progress(db, task_id: str, data: dict) -> None:
     if not values:
         return
     await db.execute(
-        update(AgentTask).where(AgentTask.task_id == task_id).values(**values)
+        update(AgentTask)
+        .where(
+            AgentTask.conversation_id == conversation_id,
+            AgentTask.task_id == _norm_task_id(task_id),
+        )
+        .values(**values)
     )
     await db.commit()
 
@@ -1471,10 +1722,12 @@ async def _save_secret_from_response(
     from api.models.conversation import Conversation
     from api.models.project_secret import ProjectSecret
     from api.services.token_vault import encrypt_project_secret, key_hint
-    from sqlalchemy import select
+    from sqlalchemy import or_, select
 
     service_key = msg.get("service_key", "")
-    environment = msg.get("environment")
+    # Normalize a missing environment to "" so the unique constraint can
+    # enforce uniqueness (SQL Server unique indexes treat NULL as distinct).
+    environment = msg.get("environment") or ""
     value = msg.get("value", "")
     if not service_key or not value:
         return False
@@ -1495,7 +1748,17 @@ async def _save_secret_from_response(
             # Upsert by unique key — must check ALL rows (not just is_active=True)
             # so that a previously soft-deleted row doesn't block the INSERT.
             from datetime import datetime, timezone
-            env_clause = ProjectSecret.environment == environment
+            # Match legacy NULL rows too — they predate the "" normalization;
+            # SQL Server unique indexes treat NULL as distinct, so both can
+            # exist for the same key. Prefer the "" row and collapse stale
+            # NULL duplicates onto it.
+            if environment:
+                env_clause = ProjectSecret.environment == environment
+            else:
+                env_clause = or_(
+                    ProjectSecret.environment.is_(None),
+                    ProjectSecret.environment == "",
+                )
             existing = await db.execute(
                 select(ProjectSecret).where(
                     ProjectSecret.project_id == project_id,
@@ -1504,11 +1767,21 @@ async def _save_secret_from_response(
                     ProjectSecret.secret_name == "default",
                 ).with_for_update()
             )
-            secret = existing.scalar_one_or_none()
+            secrets = existing.scalars().all()
+            secret = None
+            if secrets:
+                secret = next(
+                    (s for s in secrets if s.environment == environment),
+                    secrets[0],
+                )
+                for stale in secrets:
+                    if stale is not secret:
+                        await db.delete(stale)
             encrypted = encrypt_project_secret(value, project_id)
             hint = key_hint(value)
 
             if secret:
+                secret.environment = environment  # migrate a lone legacy NULL row to ""
                 secret.encrypted_value = encrypted
                 secret.key_hint = hint
                 secret.updated_by = user_id

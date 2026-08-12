@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import logging
 import uuid
 from urllib.parse import urlencode
@@ -29,6 +31,68 @@ from api.services.redis_client import (
 router = APIRouter(tags=["auth"])
 
 _log = logging.getLogger("agents_universe.auth")
+
+# Signed anchor cookie bound to an OAuth state. The duplicate-callback cache
+# is keyed by state alone, which made the state a replayable credential
+# : anyone who saw the callback URL could replay it within the
+# cache window and receive the victim's session cookie. Replays must now
+# also present this cookie, which only the browser that completed the
+# original login holds. Browser prefetch/speculative navigation still works
+# (top-level navigation responses set cookies); if a browser doesn't, the
+# flow degrades to the pre-cache behavior (redirect to login), never to
+# session theft.
+_ANCHOR_COOKIE = "oauth_anchor"
+_ANCHOR_TTL = 120  # must match the oauth_session cache TTL in redis_client.py
+
+
+def _anchor_value(state: str) -> str:
+    settings = get_settings()
+    return hmac.new(settings.secret_key.encode(), state.encode(), hashlib.sha256).hexdigest()
+
+
+def _check_logout_origin(request: Request, settings) -> None:
+    """Reject cross-site logout requests (CSRF on a GET endpoint).
+
+    Allowed referers: the web app origin, the SSO origin (the OAuth
+    end-session redirect chain can land here from the IdP), the API's own
+    host (the API serves the built frontend, and the user may reach it via
+    any hostname/IP), and loopback names for dev servers. A cross-site page
+    cannot place itself on the victim's loopback or forge its referer to the
+    API's own host, so these additions do not weaken the CSRF gate.
+    """
+    from urllib.parse import urlsplit
+
+    referer = request.headers.get("referer") or request.headers.get("origin")
+    if not referer:
+        return  # no referer: the user is acting directly (curl, API client)
+    try:
+        ref_origin = urlsplit(referer)
+        ref_host = ref_origin.hostname or ""
+    except ValueError:
+        return
+    allowed = set()
+    for base in (settings.web_base_url, settings.oauth_sso_domain):
+        try:
+            parsed = urlsplit(base)
+            if parsed.hostname:
+                allowed.add(parsed.hostname.lower())
+        except ValueError:
+            continue
+    # The API serves the frontend itself — the UI may be visited under any
+    # hostname the API is reachable by, not just web_base_url.
+    api_host = (request.headers.get("host") or "").strip()
+    if api_host:
+        try:
+            _h = urlsplit(f"//{api_host}").hostname
+            if _h:
+                allowed.add(_h.lower())
+        except ValueError:
+            pass
+    # Dev servers and direct local access (browser page on localhost).
+    allowed.update({"localhost", "127.0.0.1", "::1"})
+    if ref_host.lower() not in allowed:
+        _log.warning("Cross-site logout attempt blocked: referer=%s", referer[:120])
+        raise HTTPException(status_code=403, detail="Cross-site logout blocked")
 
 
 def _basic_auth(client_id: str, client_secret: str) -> str:
@@ -61,6 +125,7 @@ async def login(redis: Redis = Depends(get_redis)):
 async def auth_callback(
     code: str,
     state: str,
+    request: Request,
     redis: Redis = Depends(get_redis),
 ):
     """Exchange the authorization code for tokens, create a Redis session.
@@ -80,7 +145,7 @@ async def auth_callback(
         # session was already created for this state; if so, re-set the
         # cookie and redirect so the user lands inside the app.
         cached_session_id = await get_oauth_session(redis, state)
-        if cached_session_id:
+        if cached_session_id and request.cookies.get(_ANCHOR_COOKIE) == _anchor_value(state):
             _log.info(
                 "Duplicate OAuth callback; re-setting cookie from cached session. state=%s",
                 state[:8],
@@ -92,7 +157,7 @@ async def auth_callback(
                 max_age=settings.session_ttl,
                 httponly=True,
                 samesite="lax",
-                secure=settings.oauth_secure_cookie,
+                secure=settings.cookie_secure,
                 path="/",
             )
             return response
@@ -106,7 +171,7 @@ async def auth_callback(
 
     basic = _basic_auth(settings.oauth_client_id, settings.oauth_client_secret)
 
-    async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
+    async with httpx.AsyncClient(verify=settings.oauth_ssl_verify, timeout=10.0) as client:
         token_resp = await client.post(
             endpoints.token_endpoint,
             data={
@@ -164,7 +229,7 @@ async def auth_callback(
     # Cache the session for a short window so that a duplicate callback
     # (browser prefetch / proxy retry) can recover it without re-exchanging
     # the one-time authorization code.
-    await save_oauth_session(redis, state, session_id, ttl=120)
+    await save_oauth_session(redis, state, session_id, ttl=_ANCHOR_TTL)
 
     response = RedirectResponse(url=settings.web_base_url)
     response.set_cookie(
@@ -173,7 +238,19 @@ async def auth_callback(
         max_age=settings.session_ttl,
         httponly=True,
         samesite="lax",
-        secure=settings.oauth_secure_cookie,
+        secure=settings.cookie_secure,
+        path="/",
+    )
+    # Anchor cookie : proves to the duplicate-callback path that
+    # this browser is the one that completed the login. Not a credential
+    # itself — it's only compared against the HMAC of the state.
+    response.set_cookie(
+        key=_ANCHOR_COOKIE,
+        value=_anchor_value(state),
+        max_age=_ANCHOR_TTL,
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
         path="/",
     )
     return response
@@ -181,19 +258,33 @@ async def auth_callback(
 
 @router.get("/auth/logout")
 async def logout(request: Request, redis: Redis = Depends(get_redis)):
-    """Revoke the SSO token, delete the Redis session, and clear the cookie."""
+    """Revoke the SSO token, delete the Redis session, and clear the cookie.
+
+    a third-party page can trigger a cross-site GET (<img
+    src="/auth/logout">) to force-logout a victim — SameSite=Lax cookies are
+    sent on image requests. Logout is initiated by a top-level navigation
+    (no Origin header), so gate on the referer when present: requests with
+    no referer (curl, API clients) are the user acting on their own session.
+    """
     settings = get_settings()
-    endpoints = await discover(settings.oauth_sso_domain)
+    _check_logout_origin(request, settings)
+    try:
+        endpoints = await discover(settings.oauth_sso_domain)
+    except Exception as e:
+        # Discovery must never block logout — the local session still has to
+        # be dropped even when the IdP is unreachable.
+        _log.warning("SSO discovery failed during logout: %s", e)
+        endpoints = None
     session_id = request.cookies.get(settings.auth_cookie_name)
 
     if session_id:
         data = await get_session(redis, session_id)
         if data:
             access_token = data.get("access_token")
-            if access_token and endpoints.revocation_endpoint:
+            if access_token and endpoints and endpoints.revocation_endpoint:
                 basic = _basic_auth(settings.oauth_client_id, settings.oauth_client_secret)
                 try:
-                    async with httpx.AsyncClient(verify=False, timeout=5.0) as client:
+                    async with httpx.AsyncClient(verify=settings.oauth_ssl_verify, timeout=5.0) as client:
                         await client.post(
                             endpoints.revocation_endpoint,
                             data={"token": access_token, "token_type_hint": "access_token"},
@@ -206,7 +297,7 @@ async def logout(request: Request, redis: Redis = Depends(get_redis)):
                     _log.warning("SSO token revocation failed during logout: %s", e)
         await delete_session(redis, session_id)
 
-    if endpoints.end_session_endpoint:
+    if endpoints and endpoints.end_session_endpoint:
         response = RedirectResponse(url=endpoints.end_session_endpoint)
     else:
         response = RedirectResponse(url=settings.web_base_url)
@@ -220,7 +311,10 @@ async def me(current_user: UserInfo = Depends(get_current_user)):
 
 
 @router.get("/api/active-users")
-async def active_users(redis: Redis = Depends(get_redis)):
+async def active_users(
+    redis: Redis = Depends(get_redis),
+    current_user: UserInfo = Depends(get_current_user),
+):
     settings = get_settings()
     count = await get_active_users_count(redis, settings.active_users_window)
     return {"count": count}

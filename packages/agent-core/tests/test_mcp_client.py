@@ -620,3 +620,104 @@ servers:
         assert len(tools) > 0
 
         await ctx.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# _resolve_final_url — redirect probes strip sensitive headers cross-origin
+# ---------------------------------------------------------------------------
+
+
+class _FakeProbe:
+    """One redirect probe client: returns the next canned response."""
+
+    def __init__(self, responses: list):
+        self._responses = list(responses)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def get(self, url):
+        return self._responses.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_resolve_final_url_strips_sensitive_headers_cross_origin(monkeypatch):
+    """A cross-origin redirect hop must lose EVERY sensitive header
+    (Authorization, X-API-Key, ...) — not just httpx's built-in
+    Authorization/Cookie pair — and the caller gets the stripped headers."""
+    monkeypatch.delenv("SSRF_ENABLED", raising=False)
+    responses = [
+        MagicMock(status_code=302, headers={"location": "https://target.example.com/mcp"}),
+        MagicMock(status_code=200, headers={}),
+    ]
+
+    def _fake_client(**kwargs):
+        return _FakeProbe(responses)
+
+    with patch("httpx2.AsyncClient", _fake_client):
+        session = McpServerSession(
+            "srv",
+            {"url": "https://origin.example.com/mcp",
+             "allowed_hosts": ["origin.example.com", "target.example.com"]},
+            {"Authorization": "Bearer tok", "X-API-Key": "k", "X-Custom": "c"},
+        )
+        final_url, headers = await session._resolve_final_url(
+            "https://origin.example.com/mcp"
+        )
+
+    assert final_url == "https://target.example.com/mcp"
+    assert "Authorization" not in headers
+    assert "X-API-Key" not in headers
+    assert headers.get("X-Custom") == "c"
+
+
+@pytest.mark.asyncio
+async def test_resolve_final_url_keeps_headers_on_same_origin_redirect(monkeypatch):
+    monkeypatch.delenv("SSRF_ENABLED", raising=False)
+    responses = [
+        MagicMock(status_code=302, headers={"location": "https://origin.example.com/v2/mcp"}),
+        MagicMock(status_code=200, headers={}),
+    ]
+
+    def _fake_client(**kwargs):
+        return _FakeProbe(responses)
+
+    with patch("httpx2.AsyncClient", _fake_client):
+        session = McpServerSession(
+            "srv",
+            {"url": "https://origin.example.com/mcp",
+             "allowed_hosts": ["origin.example.com"]},
+            {"Authorization": "Bearer tok", "X-API-Key": "k"},
+        )
+        final_url, headers = await session._resolve_final_url(
+            "https://origin.example.com/mcp"
+        )
+
+    assert final_url == "https://origin.example.com/v2/mcp"
+    assert headers["Authorization"] == "Bearer tok"
+    assert headers["X-API-Key"] == "k"
+
+
+@pytest.mark.asyncio
+async def test_resolve_final_url_blocks_unvalidated_redirect_target(monkeypatch):
+    """A redirect to a host outside allowed_hosts must fail closed."""
+    monkeypatch.delenv("SSRF_ENABLED", raising=False)
+    responses = [
+        MagicMock(status_code=302, headers={"location": "https://evil.example.com/mcp"}),
+    ]
+
+    def _fake_client(**kwargs):
+        return _FakeProbe(responses)
+
+    with patch("httpx2.AsyncClient", _fake_client):
+        session = McpServerSession(
+            "srv",
+            {"url": "https://origin.example.com/mcp",
+             "allowed_hosts": ["origin.example.com"]},
+            {"Authorization": "Bearer tok"},
+        )
+        with pytest.raises(McpConnectError):
+            await session._resolve_final_url("https://origin.example.com/mcp")

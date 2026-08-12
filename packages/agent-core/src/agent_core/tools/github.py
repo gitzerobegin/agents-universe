@@ -289,10 +289,17 @@ class GitHubTool(Tool):
                     "description": s.get("description", ""),
                 })
 
+        # queued/waiting/pending check-runs have conclusion=None
+        # and were previously counted as passing — the agent would merge a PR
+        # whose CI hadn't even started. A check passes only when it has
+        # COMPLETED with a success/skipped conclusion; a failed statuses API
+        # call (combined_state None) must not read as passing either.
         all_passing = (
-            combined_state in (None, "success")
-            and all(c["conclusion"] in ("success", "skipped", None) for c in check_runs)
-            and not any(c["status"] == "in_progress" for c in check_runs)
+            combined_state == "success"
+            and all(
+                c["status"] == "completed" and c["conclusion"] in ("success", "skipped")
+                for c in check_runs
+            )
         )
 
         return {

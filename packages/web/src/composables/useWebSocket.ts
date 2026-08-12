@@ -1,4 +1,4 @@
-import { ref, watch, computed } from 'vue'
+import { ref, watch, computed, reactive } from 'vue'
 import type { Ref } from 'vue'
 import { useConversationStore } from '@/stores/conversation'
 import { useKnowledgeStore } from '@/stores/knowledge'
@@ -10,6 +10,10 @@ import type { WsStatus, WsMessage, ToolCallRecord, ImageRecord, SelectionPrompt,
 const MAX_RETRIES = 3
 const BACKOFF_MS = [1000, 2000, 4000]
 const PING_INTERVAL_MS = 30_000
+// Half-open detection: the server answers every ping with a pong, so a
+// healthy connection always produces a frame within one interval. 3× gives
+// slack for busy agent runs where the server event loop may lag.
+const STALE_MS = PING_INTERVAL_MS * 3
 const MAX_CONNECTIONS = 5
 
 interface ConnectionEntry {
@@ -20,27 +24,34 @@ interface ConnectionEntry {
   pingTimer: ReturnType<typeof setInterval> | null
   connectedConversationId: string | null
   terminalMessageId: string | null
+  lastMessageAt: number
+  staleProbeSent: boolean
 }
 
 // Module-level state: one entry per conversation with an open WS
 const _connections = new Map<string, ConnectionEntry>()
 
-/** Close the oldest idle (non-streaming) connection to stay under the limit. */
-function _closeOldestIdle(excludeId: string) {
+// conversations whose retries were exhausted. The connection
+// ENTRY is removed from _connections (it must not count toward
+// MAX_CONNECTIONS forever), but the UI still needs to show "连接失败" — the
+// status computed checks this set first. Reactive so the computed re-runs
+// when a conversation enters/leaves the failed state (a plain Set mutation
+// never triggers it, leaving the UI stuck on 'disconnected').
+const _failedConversations = reactive(new Set<string>())
+
+/** Close the oldest idle (non-streaming) connection to stay under the limit.
+ * Returns true if a connection was evicted. */
+function _closeOldestIdle(excludeId: string): boolean {
   const conv = useConversationStore()
   for (const [id] of _connections) {
     if (id === excludeId) continue
     const isStreaming = !!conv.streamingIds[id]
     if (!isStreaming) {
       _cleanupConnection(id)
-      return
+      return true
     }
   }
-  // If all are streaming, close the oldest anyway
-  const firstId = _connections.keys().next().value
-  if (firstId && firstId !== excludeId) {
-    _cleanupConnection(firstId)
-  }
+  return false
 }
 
 function _cleanupConnection(id: string) {
@@ -55,6 +66,7 @@ function _cleanupConnection(id: string) {
     entry.retryTimer = null
   }
   if (entry.ws) {
+    entry.ws.onopen = null
     entry.ws.onclose = null
     entry.ws.onerror = null
     entry.ws.onmessage = null
@@ -71,6 +83,11 @@ export function closeAllConnections() {
   }
 }
 
+/** Close the WS connection for a single conversation (e.g. on delete). */
+export function closeConnection(id: string) {
+  _cleanupConnection(id)
+}
+
 export function useWebSocket(conversationId: Ref<string | null>) {
   const conv = useConversationStore()
   const knowledge = useKnowledgeStore()
@@ -78,10 +95,13 @@ export function useWebSocket(conversationId: Ref<string | null>) {
 
   const status = computed<WsStatus>(() => {
     if (!conversationId.value) return 'disconnected'
+    if (_failedConversations.has(conversationId.value)) return 'failed'
     return _connections.get(conversationId.value)?.status.value ?? 'disconnected'
   })
 
   function connect(id: string) {
+    // A fresh attempt clears the failed marker; retries start over.
+    _failedConversations.delete(id)
     // If already connected and open, just ensure status is correct
     const existing = _connections.get(id)
     if (existing?.ws && existing.ws.readyState === WebSocket.OPEN) {
@@ -90,8 +110,59 @@ export function useWebSocket(conversationId: Ref<string | null>) {
     }
 
     // Enforce max connections
-    if (_connections.size >= MAX_CONNECTIONS) {
-      _closeOldestIdle(id)
+    if (_connections.size >= MAX_CONNECTIONS && !_closeOldestIdle(id)) {
+      // Every existing connection is streaming a live run. Evicting one
+      // would permanently kill that conversation's UI updates: its entry is
+      // deleted, streamingIds[id] never clears (events stop arriving) and
+      // the conversationId watch never refires, so the sidebar shows
+      // "运行中" forever. Refuse this connection instead and retry shortly,
+      // in case a stream ends and a slot frees up .
+      // If an entry already exists for this id (CONNECTING handshake or a
+      // retry backoff), it must be cleaned up BEFORE the map is overwritten —
+      // otherwise its onopen still fires, starts a ping timer and reloads
+      // history, and the conversation ends up with TWO parallel connections
+      // (every stream_delta appended twice).
+      if (existing) _cleanupConnection(id)
+      const statusRef = ref<WsStatus>('connecting')
+      const entry: ConnectionEntry = {
+        ws: null,
+        status: statusRef,
+        retries: 0,
+        retryTimer: null,
+        pingTimer: null,
+        connectedConversationId: null,
+        terminalMessageId: null,
+        lastMessageAt: 0,
+        staleProbeSent: false,
+      }
+      _connections.set(id, entry)
+      // Re-arms the same entry instead of re-entering connect(): connect()
+      // rebuilds the entry with retries: 0, so the give-up check below was
+      // dead code and a saturated server retried forever with the UI stuck
+      // on 'connecting' (no 'failed' state ever surfaced).
+      const retryWhenFull = () => {
+        entry.retryTimer = setTimeout(() => {
+          entry.retryTimer = null
+          if (entry.retries >= MAX_RETRIES) {
+            // no slot freed up in time — drop the pending
+            // entry instead of leaving a 'failed' tombstone in _connections
+            // forever; the UI failure state lives in _failedConversations.
+            _failedConversations.add(id)
+            _cleanupConnection(id)
+            return
+          }
+          entry.retries++
+          // A stream may have ended since the last attempt, freeing a slot —
+          // evict an idle connection if possible, otherwise keep waiting.
+          if (_connections.size >= MAX_CONNECTIONS && !_closeOldestIdle(id)) {
+            retryWhenFull()
+            return
+          }
+          _open(id, entry)
+        }, 5000)
+      }
+      retryWhenFull()
+      return
     }
 
     // Clean up any broken connection for this ID
@@ -108,6 +179,8 @@ export function useWebSocket(conversationId: Ref<string | null>) {
       pingTimer: null,
       connectedConversationId: null,
       terminalMessageId: null,
+      lastMessageAt: 0,
+      staleProbeSent: false,
     }
     _connections.set(id, entry)
     _open(id, entry)
@@ -120,18 +193,29 @@ export function useWebSocket(conversationId: Ref<string | null>) {
     entry.ws = ws
 
     ws.onopen = () => {
-      const reconnecting = entry.connectedConversationId === id
       entry.connectedConversationId = id
       entry.status.value = 'connected'
       entry.retries = 0
+      entry.lastMessageAt = Date.now()
+      entry.staleProbeSent = false
       _startPing(id, entry)
-      if (reconnecting) {
-        conv.clearStreamingState(id)
-        void _reloadHistory(id)
-      }
+      // Reconcile local streaming state on EVERY successful connection, not
+      // just reconnects: a connection that died while the server turn kept
+      // running (and finished before the retries gave up) leaves
+      // isStreaming/isThinking/stale streamingContent behind with no event
+      // to clear them — the server sends nothing once the turn is over —
+      // and the panel would show "正在输出…" / "运行中" forever.
+      // preserveDraft keeps the localStorage draft so loadHistory →
+      // _applyDraft can rebuild an interrupted-execution recovery message.
+      conv.clearStreamingState(id, { preserveDraft: true })
+      void _reloadHistory(id)
     }
 
     ws.onmessage = (event) => {
+      // Any frame (including the server's {type:'pong'} reply) proves the
+      // connection is alive — refresh the watchdog timestamp before parsing.
+      entry.lastMessageAt = Date.now()
+      entry.staleProbeSent = false
       try {
         const msg = JSON.parse(event.data as string) as WsMessage
         _dispatch(id, msg, entry)
@@ -170,7 +254,15 @@ export function useWebSocket(conversationId: Ref<string | null>) {
 
   function _scheduleRetry(id: string, entry: ConnectionEntry) {
     if (entry.retries >= MAX_RETRIES) {
-      entry.status.value = 'failed'
+      // Give up: stop the watchdog and drop the entry entirely. Leaving a
+      // 'failed' tombstone in _connections would permanently count against
+      // MAX_CONNECTIONS, so _closeOldestIdle could evict a HEALTHY idle
+      // connection to make room for a dead one  — and the tombstone
+      // itself is never removed unless the user reopens that conversation.
+      // remove the entry; the failure state for the UI is
+      // kept in _failedConversations.
+      _failedConversations.add(id)
+      _cleanupConnection(id)
       return
     }
     entry.retryTimer = setTimeout(() => {
@@ -180,6 +272,10 @@ export function useWebSocket(conversationId: Ref<string | null>) {
   }
 
   function _dispatch(convId: string, msg: WsMessage, entry: ConnectionEntry) {
+    // Background connections stay open after switching conversations, so
+    // global (non-conversation-scoped) stores must only be updated when this
+    // event belongs to the conversation currently shown in the UI.
+    const isActiveConversation = convId === conv.conversationId
     switch (msg.type) {
       case 'sync':
         conv.applySync(convId, {
@@ -212,10 +308,10 @@ export function useWebSocket(conversationId: Ref<string | null>) {
         break
       case 'knowledge_loaded':
         conv.setLoadedKnowledge((msg.files ?? msg.slugs) as string[], convId)
-        knowledge.setLoadedThisTurn((msg.files ?? msg.slugs) as string[])
+        if (isActiveConversation) knowledge.setLoadedThisTurn((msg.files ?? msg.slugs) as string[])
         break
       case 'knowledge_updated':
-        knowledge.triggerRefresh()
+        if (isActiveConversation) knowledge.triggerRefresh()
         break
       case 'task_plan_created':
         conv.setTasks(msg.tasks, convId)
@@ -283,11 +379,11 @@ export function useWebSocket(conversationId: Ref<string | null>) {
         }, convId)
         break
       case 'knowledge_dynamic_load':
-        knowledge.addDynamicLoad({ slug: msg.slug as string, boundToTask: (msg.task_id as string) ?? null })
+        if (isActiveConversation) knowledge.addDynamicLoad({ slug: msg.slug as string, boundToTask: (msg.task_id as string) ?? null })
         break
       case 'knowledge_dynamic_unload': {
         const unloadSlugs = (msg.slugs as string[] | undefined) ?? (msg.slug ? [msg.slug as string] : [])
-        for (const s of unloadSlugs) knowledge.removeDynamicLoad(s)
+        if (isActiveConversation) for (const s of unloadSlugs) knowledge.removeDynamicLoad(s)
         break
       }
       case 'model_selected':
@@ -296,10 +392,10 @@ export function useWebSocket(conversationId: Ref<string | null>) {
       case 'image_output': {
         const images = msg.images as ImageRecord[]
         conv.addStreamingImages(images, convId)
-        // Cache images to IndexedDB for offline access
-        import('@/utils/imageCache').then(({ cacheImages }) => {
-          cacheImages(images.map((i) => i.url))
-        })
+        // removed the IndexedDB cache write here — cacheImages
+        // downloaded every image to an object store that nothing ever read
+        // (display goes straight through /api/media), so it was pure network
+        // + storage waste. Delete utils/imageCache.ts too.
         break
       }
       case 'user_selection_required':
@@ -328,20 +424,24 @@ export function useWebSocket(conversationId: Ref<string | null>) {
         }
         break
       case 'memory_saved':
-        if (msg.memory) {
-          memory.addPersonalMemory(msg.memory as PersonalMemory)
-        } else {
-          memory.triggerRefresh()
+        if (isActiveConversation) {
+          if (msg.memory) {
+            memory.addPersonalMemory(msg.memory as PersonalMemory)
+          } else {
+            memory.triggerRefresh()
+          }
         }
         break
       case 'memory_archived':
-        memory.archivePersonalMemory(msg.memory_id as string)
+        if (isActiveConversation) memory.archivePersonalMemory(msg.memory_id as string)
         break
       case 'session_memory_added':
-        memory.addSessionNote(msg.note as string)
+        if (isActiveConversation) memory.addSessionNote(msg.note as string)
         break
       case 'episode_generated':
-        memory.addEpisode(msg.episode as EpisodicMemory)
+        // Guard the payload: EpisodicTimeline renders ep.summary and would
+        // crash on an undefined entry .
+        if (isActiveConversation && msg.episode) memory.addEpisode(msg.episode as EpisodicMemory)
         break
       case 'secrets_updated':
         Promise.all([
@@ -385,14 +485,33 @@ export function useWebSocket(conversationId: Ref<string | null>) {
     return true
   }
 
-  function abort() {
-    send({ type: 'abort' })
+  function abort(): boolean {
+    // the caller needs to know whether the abort frame actually
+    // left the client — on a dead connection the server keeps running.
+    return send({ type: 'abort' })
   }
 
   function _startPing(_id: string, entry: ConnectionEntry) {
     if (entry.pingTimer) clearInterval(entry.pingTimer)
     entry.pingTimer = setInterval(() => {
       if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+        // Half-open detection: TCP can drop without FIN/RST (laptop sleep,
+        // captive portal) — onclose never fires, sends vanish silently and
+        // the UI shows "connected" forever. BUT background-tab timer
+        // throttling can also starve ping/pong for minutes on a HEALTHY
+        // connection; closing immediately on stale would kill it and churn
+        // clearStreamingState + history reload. So the first stale tick only
+        // sends a probe ping; only if the NEXT tick still has no frame
+        // (probe unanswered) is the connection declared dead and closed.
+        if (Date.now() - entry.lastMessageAt > STALE_MS) {
+          if (entry.staleProbeSent) {
+            entry.ws.close()
+            return
+          }
+          entry.staleProbeSent = true
+          entry.ws.send(JSON.stringify({ type: 'ping' }))
+          return
+        }
         entry.ws.send(JSON.stringify({ type: 'ping' }))
       }
     }, PING_INTERVAL_MS)

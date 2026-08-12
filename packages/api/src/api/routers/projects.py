@@ -8,10 +8,11 @@ import shutil
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 _log = logging.getLogger("agents_universe.projects")
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.database import get_db
@@ -28,8 +29,10 @@ def _to_slug(name: str) -> str:
 
 
 class ProjectCreateBody(BaseModel):
-    display_name: str
-    category: str = DEFAULT_CATEGORY
+    # display_name column is Unicode(255) — MSSQL DataError (500) on
+    # overflow .
+    display_name: str = Field(max_length=255)
+    category: str = Field(default=DEFAULT_CATEGORY, max_length=100)
 
 
 class ProjectDeleteBody(BaseModel):
@@ -48,8 +51,26 @@ def _error(exc) -> HTTPException:
     )
 
 
-async def _serialize_project(project: Project, db: AsyncSession, user_id: str) -> dict:
-    child = await db.execute(select(Project.project_id).where(Project.parent_id == project.project_id).limit(1))
+def _project_fs_path(project: Project, parent_slug: str | None = None) -> Path:
+    """Workspace path for a project — mirrors paths.resolve_project_fs_path.
+
+    listings returned ``PROJECTS_ROOT / slug`` unconditionally, so
+    child projects (workspace at ``PROJECTS_ROOT/{parent.slug}/projects/
+    {child.slug}``) reported a nonexistent root-level path.
+    """
+    if project.parent_id and parent_slug:
+        return PROJECTS_ROOT / parent_slug / "projects" / project.slug
+    return PROJECTS_ROOT / project.slug
+
+
+def _serialize_project(
+    project: Project,
+    user_id: str,
+    child_ids: set[str] | None = None,
+    parent_slug: str | None = None,
+) -> dict:
+    # child_ids is precomputed once for the whole listing instead of
+    # one subquery per project (N+1).
     category = project.category or DEFAULT_CATEGORY
     return {
         "project_id": str(project.project_id),
@@ -59,8 +80,10 @@ async def _serialize_project(project: Project, db: AsyncSession, user_id: str) -
         "category": category,
         "category_label": (get_category(category) or {}).get("label", category),
         "parent_id": str(project.parent_id) if project.parent_id else None,
-        "can_delete": project.created_by is not None and project.created_by == user_id and child.first() is None,
-        "fs_path": str(PROJECTS_ROOT / project.slug),
+        "can_delete": project.created_by is not None
+            and project.created_by == user_id
+            and (child_ids is None or project.project_id not in child_ids),
+        "fs_path": str(_project_fs_path(project, parent_slug)),
     }
 
 
@@ -100,15 +123,34 @@ async def create_project(
     # 2. Compute filesystem path
     fs_path = PROJECTS_ROOT / slug
 
-    # 3. Insert project record — commit DB first to release locks quickly
-    project = Project(
-        slug=slug,
-        display_name=body.display_name,
-        category=category,
-        created_by=current_user.user_id,
-    )
-    db.add(project)
-    await db.commit()
+    # 3. Insert project record — commit DB first to release locks quickly.
+    # The slug check above is check-then-insert: a concurrent request can win
+    # between the SELECT and the INSERT, so retry with an incremented suffix
+    # on IntegrityError instead of surfacing a 500 to the client.
+    for attempt in range(10):
+        project = Project(
+            slug=slug,
+            display_name=body.display_name,
+            category=category,
+            created_by=current_user.user_id,
+        )
+        db.add(project)
+        try:
+            await db.commit()
+            break
+        except IntegrityError:
+            await db.rollback()
+            suffix += 1
+            slug = f"{base_slug}-{suffix}"
+            fs_path = PROJECTS_ROOT / slug
+    else:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "slug_conflict",
+                "message": "并发创建项目冲突，请重试",
+            },
+        )
     await db.refresh(project)
 
     # 4. Create directories and copy templates AFTER commit (no lock held)
@@ -157,7 +199,24 @@ async def create_project(
                 shutil.copy2(template_file, dest)
         return knowledge_dir
 
-    knowledge_dir = await asyncio.to_thread(_init_filesystem)
+    # filesystem init failing after the DB commit (disk full,
+    # permission error, PROJECTS_ROOT/slug occupied by a file) left a zombie
+    # project: visible in listings but unusable — resolve_project_fs_path
+    # fails and it can never be created again. Deactivate the row so it
+    # disappears from listings and authorize_project rejects it.
+    try:
+        knowledge_dir = await asyncio.to_thread(_init_filesystem)
+    except Exception:
+        _log.error("Filesystem init failed for project %s; deactivating row", slug, exc_info=True)
+        project.is_active = False
+        await db.commit()
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "filesystem_init_failed",
+                "message": "项目工作区创建失败（磁盘或权限问题），请检查服务端环境后重试",
+            },
+        )
 
     # 5. Index knowledge files, then reset scores to 0 for fresh templates
     project_id = str(project.project_id)
@@ -176,7 +235,7 @@ async def create_project(
     except Exception:
         _log.warning("Knowledge auto-index failed for project %s", project_id, exc_info=True)
 
-    serialized = await _serialize_project(project, db, current_user.user_id)
+    serialized = _serialize_project(project, current_user.user_id)
     serialized["onboarding_recommended"] = True
     return serialized
 
@@ -202,7 +261,30 @@ async def list_projects(
         len(projects),
         [(p.slug, p.created_by, p.is_active) for p in projects],
     )
-    return [await _serialize_project(p, db, current_user.user_id) for p in projects]
+    # Precompute parent membership once (N+1 → 1 extra query).
+    child_rows = await db.execute(
+        select(Project.project_id).where(
+            Project.parent_id.in_([p.project_id for p in projects]),
+            Project.is_active == True,  # noqa: E712
+        )
+    )
+    child_ids: set[str] = {str(c) for c in child_rows.scalars().all()}
+    # Precompute parent slug map for correct child fs_paths .
+    parent_ids = [str(p.parent_id) for p in projects if p.parent_id]
+    parent_slugs: dict[str, str] = {}
+    if parent_ids:
+        parent_rows = await db.execute(
+            select(Project.project_id, Project.slug).where(
+                Project.project_id.in_(parent_ids),
+            )
+        )
+        parent_slugs = {str(pid): slug for pid, slug in parent_rows.all()}
+    return [
+        _serialize_project(
+            p, current_user.user_id, child_ids, parent_slugs.get(str(p.parent_id))
+        )
+        for p in projects
+    ]
 
 
 def _all_template_count() -> int:
@@ -233,7 +315,15 @@ async def get_project(
     project: Project = Depends(authorize_project),
     current_user: UserInfo = Depends(get_current_user),
 ):
-    return await _serialize_project(project, db, current_user.user_id)
+    # resolve the parent slug so child projects report their real
+    # workspace path (PROJECTS_ROOT/{parent.slug}/projects/{child.slug}).
+    parent_slug = None
+    if project.parent_id:
+        parent_row = await db.execute(
+            select(Project.slug).where(Project.project_id == project.parent_id)
+        )
+        parent_slug = parent_row.scalar_one_or_none()
+    return _serialize_project(project, current_user.user_id, parent_slug=parent_slug)
 
 
 @router.get("/{project_id}/mcp-servers")
@@ -258,9 +348,18 @@ async def list_mcp_servers(
     from api.models.project_secret import ProjectSecret
     from api.models.user import UserToken
 
-    catalog_path = (
-        PROJECTS_ROOT / project.slug / "knowledge" / "integrations" / "mcp-servers.md"
-    )
+    # The raw PROJECTS_ROOT/slug join below pointed child projects (workspace
+    # at PROJECTS_ROOT/{parent.slug}/projects/{child.slug}) at a nonexistent
+    # root-level dir, and load_mcp_servers_from_dir silently returned {} for
+    # a missing file — the UI showed an empty catalog. Resolve via the same
+    # parent-slug logic as get_project.
+    parent_slug = None
+    if project.parent_id:
+        parent_row = await db.execute(
+            select(Project.slug).where(Project.project_id == project.parent_id)
+        )
+        parent_slug = parent_row.scalar_one_or_none()
+    catalog_path = _project_fs_path(project, parent_slug) / "knowledge" / "integrations" / "mcp-servers.md"
     servers = await asyncio.to_thread(
         load_mcp_servers_from_dir, catalog_path, True
     )

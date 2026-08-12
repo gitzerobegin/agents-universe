@@ -71,12 +71,14 @@ class ToolContext:
         session_memories: list | None = None,
         upload_file_lookup: Callable[[str], bytes | None] | None = None,
         upload_file_names: Callable[[], list[str]] | None = None,
+        db_session_factory: Callable[[], Any] | None = None,
     ) -> None:
         self.project_id = project_id
         self.project_fs_path = project_fs_path
         self.conversation_id = conversation_id
         self.user_id = user_id
         self.db_session = db_session
+        self.db_session_factory = db_session_factory
         self.http_client = http_client
         self.browser = browser
         self.project_context = project_context
@@ -110,6 +112,15 @@ class ToolContext:
         clone = copy.copy(self)  # shallow - shared refs for all resources
         clone.current_task_id = task_id
         clone.current_turn = turn
+        # Concurrent tasks must not share one SQLAlchemy async session:
+        # interleaved executes on the same session corrupt its state machine.
+        # When a factory is provided, give each task its own session — the
+        # caller (_execute_single_task) closes it when the task loop ends.
+        if self.db_session_factory is not None and self.db_session is not None:
+            try:
+                clone.db_session = self.db_session_factory()
+            except Exception:
+                _log.warning("db_session_factory failed, sharing parent session", exc_info=True)
         return clone
 
     async def ensure_browser(self):
@@ -172,10 +183,24 @@ class ToolContext:
     _ENV_DENY_PREFIXES = (
         "DB_", "DATABASE", "REDIS", "SECRET", "PASSWORD",
         "TOKEN", "CREDENTIAL", "AUTH", "API_KEY", "PRIVATE",
+        # Cloud credential prefixes — keys like AWS_REGION are harmless but
+        # stripping them wholesale is the conservative default for
+        # LLM-generated code (missing region config just fails, never leaks).
+        "AWS_", "AZURE_", "GOOGLE_", "GCP_", "ALICLOUD_",
     )
     # Exact-match keys: PROJECTS_ROOT would reveal sibling-project locations
-    # to LLM-generated code, enabling cross-project path construction.
-    _ENV_DENY_EXACT = frozenset({"PROJECTS_ROOT"})
+    # to LLM-generated code, enabling cross-project path construction. The
+    # credential keys below have suffixes that dodge the suffix/prefix rules
+    # (ID, URI, CREDENTIALS, PWD).
+    _ENV_DENY_EXACT = frozenset({
+        "PROJECTS_ROOT",
+        "AWS_ACCESS_KEY_ID",
+        "SQLALCHEMY_DATABASE_URI",
+        "DATABASE_URL",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "MYSQL_PWD",
+        "PGPASSWORD",
+    })
 
     def safe_env(self, *, extra: dict[str, str] | None = None) -> dict[str, str]:
         """Return os.environ with credential-like keys stripped.

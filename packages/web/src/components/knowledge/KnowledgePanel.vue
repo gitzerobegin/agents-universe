@@ -80,6 +80,7 @@
 
     <KnowledgeFileViewer
       v-if="viewerSlug"
+      :key="viewerSlug"
       :slug="viewerSlug"
       @close="viewerSlug = null"
     />
@@ -87,7 +88,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { BarChart3, Zap, FileCheck, RefreshCw, Sparkles, Library, FolderOpen, FileText } from 'lucide-vue-next'
 import { useKnowledgeStore } from '@/stores/knowledge'
 import { useKnowledgeData } from '@/composables/useKnowledgeData'
@@ -97,6 +98,11 @@ import KnowledgeFileViewer from './KnowledgeFileViewer.vue'
 const props = defineProps<{ projectId?: string }>()
 const knowledgeStore = useKnowledgeStore()
 const viewerSlug = ref<string | null>(null)
+
+// A viewer opened for the previous project must not survive a project switch:
+// its slug would resolve against the new project's knowledge (wrong file or
+// a 404). Close it — the viewer's navStack is rebuilt from scratch on reopen.
+watch(() => props.projectId, () => { viewerSlug.value = null })
 
 const projectIdRef = computed(() => props.projectId)
 useKnowledgeData(projectIdRef)

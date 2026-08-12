@@ -626,12 +626,15 @@ async function saveIntegration(svc: IntegrationService) {
     const toUser = scope !== 'project'
     const toProject = scope !== 'user' && !!projectId && !!projectSecretByKey[svc.key]
     const baseUrlVal = formValues[svc.key + ':base_url'] ?? ''
+    // Snapshot the value first: the user branch clears the input below, and
+    // the project branch must still see what was typed .
+    const tokenVal = formValues[svc.key] ?? ''
     if (toUser) {
       // Save token value (or keep existing if empty)
-      if (formValues[svc.key]) {
+      if (tokenVal) {
         const res = await apiFetch<{ key_hint: string }>(`/api/tokens/${svc.key}`, {
           method: 'PUT',
-          body: JSON.stringify({ value: formValues[svc.key], base_url: baseUrlVal || null }),
+          body: JSON.stringify({ value: tokenVal, base_url: baseUrlVal || null }),
         })
         savedKeys[svc.key] = res.key_hint
         formValues[svc.key] = ''
@@ -644,10 +647,13 @@ async function saveIntegration(svc: IntegrationService) {
       }
       savedBaseUrls[svc.key] = baseUrlVal || null
     }
-    // Project-scoped copy of the value, when the integration also lives there
-    if (toProject && formValues[svc.key]) {
+    // Project-scoped copy of the value, when the integration also lives there.
+    // this used formValues[svc.key], which the user branch above
+    // just cleared — on 'both' scope the project secret was overwritten with
+    // an empty string. Use the snapshot taken before the user branch ran.
+    if (toProject && tokenVal) {
       const res = await updateProjectSecret(projectId!, projectSecretByKey[svc.key].secret_id, {
-        value: formValues[svc.key],
+        value: tokenVal,
       })
       projectSecretByKey[svc.key].key_hint = res.key_hint
       formValues[svc.key] = ''
@@ -785,8 +791,14 @@ const newIntegrationService = computed(() =>
 
 function cancelAddIntegration() {
   showAddIntegrationForm.value = false
+  if (newIntegrationKey.value) {
+    // The form binds token and base_url to formValues[key] / [key + ':base_url']
+    // — the old literal '__new_integration_base_url__' key never existed, so
+    // the value stayed behind in memory and would pre-fill the next attempt.
+    delete formValues[newIntegrationKey.value]
+    delete formValues[newIntegrationKey.value + ':base_url']
+  }
   newIntegrationKey.value = ''
-  delete formValues['__new_integration_base_url__']
   delete messages['__new_integration__']
 }
 

@@ -21,6 +21,7 @@
     </div>
 
     <div class="knowledge-browser-content">
+      <div v-if="error" class="knowledge-browser-error">{{ error }}</div>
       <div v-if="!selectedSlug" class="knowledge-browser-empty">请从左侧选择一个知识文件</div>
       <template v-else>
         <div class="knowledge-content-header">
@@ -72,19 +73,43 @@ const knowledgeStore = useKnowledgeStore()
 const projectId = computed(() => route.params.projectId as string)
 useKnowledgeData(projectId)
 
+// Direct URL navigation between projects reuses this component — reset the
+// local selection so an edit can't be saved into the newly routed project
+// under the OLD project's slug/content (cross-project overwrite).
+watch(projectId, () => {
+  selectedSlug.value = null
+  currentFile.value = null
+  editing.value = false
+  editContent.value = ''
+  error.value = null
+  // An in-flight load for the previous project bumps fileLoadSeq and skips
+  // its own finally — without this reset, loading stays stuck at true until
+  // the next file selection .
+  loading.value = false
+  // Invalidate any in-flight file load from the previous project: without
+  // this, a slow getFile(A) response still matches its seq and its content
+  // is shown inside the new project's browser page.
+  fileLoadSeq++
+})
+
 const selectedSlug = ref<string | null>(null)
 const currentFile = ref<Awaited<ReturnType<typeof knowledgeApi.getFile>> | null>(null)
 const loading = ref(false)
 const editing = ref(false)
 const editContent = ref('')
 const saving = ref(false)
+const error = ref<string | null>(null)
 
 // Build tree with depth from parent_slug chain
 const treeItems = computed(() => {
   const items = knowledgeStore.items
   const slugToDepth = new Map<string, number>()
   function getDepth(slug: string): number {
+    // Mark visited BEFORE recursing: a parent_slug cycle (A→B→A) would
+    // otherwise recurse forever (the node never reaches memo) and stack-overflow
+    // the page. Re-entry in a cycle is treated as depth 0.
     if (slugToDepth.has(slug)) return slugToDepth.get(slug)!
+    slugToDepth.set(slug, 0)
     const item = items.find((i) => i.slug === slug)
     const depth = item?.parent_slug ? getDepth(item.parent_slug) + 1 : 0
     slugToDepth.set(slug, depth)
@@ -103,21 +128,35 @@ const htmlContent = computed(() =>
 
 const mermaidBlocks = computed(() => {
   if (!currentFile.value) return []
-  const matches = [...currentFile.value.content.matchAll(/```mermaid\n([\s\S]*?)```/g)]
+  // \r? — knowledge files edited on Windows carry CRLF, which would otherwise
+  // make the fence never match and silently drop every mermaid block.
+  // (?:```|$) — an unclosed fence at EOF (no trailing ```) must still render.
+  const matches = [...currentFile.value.content.matchAll(/```\s*mermaid\s*\r?\n([\s\S]*?)(?:```|$)/g)]
   return matches.map((m) => m[1].trim())
 })
 
+// Monotonic guard: a slow in-flight file load must not clobber the result of
+// a newer selection (rapid switching between knowledge files).
+let fileLoadSeq = 0
+
 watch(selectedSlug, async (slug) => {
   if (!slug || !projectId.value) return
+  const seq = ++fileLoadSeq
   loading.value = true
   editing.value = false
+  error.value = null
   try {
-    currentFile.value = await knowledgeApi.getFile(projectId.value, slug)
-    editContent.value = currentFile.value.content
+    const file = await knowledgeApi.getFile(projectId.value, slug)
+    if (seq !== fileLoadSeq) return
+    currentFile.value = file
+    editContent.value = file.content
   } catch (e) {
-    console.error('Failed to load file', e)
+    if (seq === fileLoadSeq) {
+      error.value = e instanceof Error ? e.message : '加载知识文件失败'
+      console.error('Failed to load file', e)
+    }
   } finally {
-    loading.value = false
+    if (seq === fileLoadSeq) loading.value = false
   }
 })
 
@@ -132,16 +171,36 @@ function cancelEdit() {
 
 async function saveEdit() {
   if (!selectedSlug.value || !projectId.value) return
+  const slug = selectedSlug.value
+  const pid = projectId.value
   saving.value = true
+  error.value = null
   try {
-    await knowledgeApi.saveFile(projectId.value, selectedSlug.value, editContent.value)
-    if (currentFile.value) currentFile.value = { ...currentFile.value, content: editContent.value }
-    editing.value = false
+    await knowledgeApi.saveFile(pid, slug, editContent.value)
+    // Only write the edited content back into the display when the user is
+    // still looking at the SAME file — a slow save for A must not overwrite
+    // the freshly loaded content of B .
+    if (selectedSlug.value === slug && projectId.value === pid && currentFile.value) {
+      currentFile.value = { ...currentFile.value, content: editContent.value }
+      editing.value = false
+    }
     knowledgeStore.triggerRefresh()
   } catch (e) {
+    error.value = e instanceof Error ? e.message : '保存知识文件失败，请重试'
     console.error('Failed to save file', e)
   } finally {
     saving.value = false
   }
 }
 </script>
+
+<style scoped>
+.knowledge-browser-error {
+  font-size: 0.8rem;
+  color: var(--color-danger, #e53e3e);
+  padding: 0.5rem 1rem;
+  background: color-mix(in srgb, var(--color-danger, #e53e3e) 8%, transparent);
+  border-radius: 6px;
+  margin-bottom: 0.5rem;
+}
+</style>

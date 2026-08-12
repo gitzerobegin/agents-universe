@@ -25,7 +25,12 @@ async def discover(issuer_url: str) -> OIDCEndpoints:
         return _cache[issuer_url]
 
     url = f"{issuer_url.rstrip('/')}/.well-known/openid-configuration"
-    async with httpx.AsyncClient(verify=False, timeout=10.0) as client:
+    # verify flag was hardcoded False; honor the oauth_ssl_verify
+    # setting so self-hosted SSO stays usable while production can enforce
+    # real TLS verification.
+    from api.config import get_settings
+    verify = get_settings().oauth_ssl_verify
+    async with httpx.AsyncClient(verify=verify, timeout=10.0) as client:
         resp = await client.get(url)
         resp.raise_for_status()
 

@@ -5,6 +5,7 @@ import json
 import logging
 
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 
 from api.database import AsyncSessionLocal
 from api.models.conversation import Conversation, Message as DbMessage
@@ -21,6 +22,28 @@ You are a conversation summarizer. Given a conversation between a user and an AI
 Respond ONLY with valid JSON, no markdown fences."""
 
 MIN_USER_MESSAGES = 3
+
+
+def _bounded_json_list(items: object, limit: int = 2000) -> str:
+    """Serialize a list to JSON that ALWAYS parses, kept under *limit* bytes.
+
+    Never slice the serialized output — cutting inside an escape sequence or
+    mid-multibyte produces an unterminated document and json.loads() crashes
+    on every read of the stored value. Instead each element is truncated and
+    the tail of the list is dropped until the whole document fits.
+    """
+    if not isinstance(items, list):
+        return "[]"
+    out = ""
+    for item in items:
+        chunk = json.dumps(item, ensure_ascii=False)
+        if len(chunk) > limit // 2:
+            chunk = json.dumps(str(item)[: limit // 2], ensure_ascii=False)
+        candidate = f"[{out}{', ' if out else ''}{chunk}]"
+        if len(candidate) > limit:
+            break
+        out = f"{out}{', ' if out else ''}{chunk}"
+    return f"[{out}]"
 
 
 async def generate_episodic_summary(conversation_id: str, user_id: str) -> None:
@@ -93,12 +116,18 @@ async def generate_episodic_summary(conversation_id: str, user_id: str) -> None:
             user_id=user_id,
             project_id=project_id,
             summary=summary_data.get("summary", "")[:4000],
-            key_findings=json.dumps(summary_data.get("key_findings", []))[:2000],
-            open_questions=json.dumps(summary_data.get("open_questions", []))[:2000],
+            key_findings=_bounded_json_list(summary_data.get("key_findings", [])),
+            open_questions=_bounded_json_list(summary_data.get("open_questions", [])),
             generated_by="auto",
         )
         db.add(episode)
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError:
+            # The pre-check raced with a concurrent generation task and the
+            # unique constraint fired. The first summary wins.
+            await db.rollback()
+            return
         _log.info("Episodic summary generated for conversation %s", conversation_id)
 
 
@@ -169,6 +198,24 @@ async def _call_llm_for_summary(transcript: str, user_id: str, db) -> dict | Non
         tier_row = tier_result.scalar_one_or_none()
         model = tier_row.model_id if tier_row else _default_model(provider)
 
+    # Same SSRF gate as routers/model_configs.py `_do_test` — custom_base_url is
+    # user-controlled and this function POSTs the decrypted API key to it. The
+    # guard is always-on for literal IPs/metadata hosts (port allowlist NOT
+    # applied: self-hosted gateways on arbitrary ports are legitimate), DNS
+    # resolution follows SSRF_ENABLED. A raised SSRFError is caught by the
+    # caller and the episode is silently skipped (fire-and-forget task).
+    if custom_base_url:
+        # resolve_and_validate directly — validate_outbound_url would
+        # re-apply the port allowlist and defeat allow_any_port .
+        from agent_core.tools._ssrf import validate_url as _ssrf_validate_url
+        _ssrf_validate_url(custom_base_url, allow_any_port=True)
+        from agent_core.tools._http import _is_ssrf_enabled
+        if _is_ssrf_enabled():
+            from agent_core.tools._ssrf import resolve_and_validate
+            from urllib.parse import urlparse
+            _p = urlparse(custom_base_url)
+            resolve_and_validate(_p.hostname, _p.port or (443 if _p.scheme == "https" else 80))
+
     messages_payload = [
         {"role": "system", "content": EPISODIC_SYSTEM_PROMPT},
         {"role": "user", "content": f"Summarize this conversation:\n\n{transcript}"},
@@ -206,10 +253,11 @@ async def _call_llm_for_summary(transcript: str, user_id: str, db) -> dict | Non
                 content_path = ("choices", 0, "message", "content")
             elif provider == "google_gemini":
                 endpoint = (custom_base_url or "https://generativelanguage.googleapis.com").rstrip("/")
+                # Key goes in the x-goog-api-key header, never in the URL —
+                # query params end up in request logs and httpx exception reprs.
                 resp = await client.post(
                     f"{endpoint}/v1beta/models/{model}:generateContent",
-                    params={"key": api_key},
-                    headers={"content-type": "application/json"},
+                    headers={"x-goog-api-key": api_key, "content-type": "application/json"},
                     json={
                         "systemInstruction": {"parts": [{"text": EPISODIC_SYSTEM_PROMPT}]},
                         "contents": [{"role": "user", "parts": [{"text": f"Summarize this conversation:\n\n{transcript}"}]}],

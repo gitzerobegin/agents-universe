@@ -1,5 +1,7 @@
 """Tests for api_request endpoint_key resolution from the integration catalog."""
-from unittest.mock import AsyncMock, patch
+import json
+
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -11,11 +13,24 @@ class FakeResponse:
     def __init__(self, status_code=200, payload=None, text=""):
         self.status_code = status_code
         self._payload = payload
-        self.text = text
+        # Streaming reads consume self.text — default it from the payload so
+        # fake responses without explicit text still carry a body.
+        self.text = text if text else (json.dumps(payload) if payload is not None else "")
         self.headers = {"content-type": "application/json"}
+        self.encoding = "utf-8"
 
     def json(self):
         return self._payload
+
+    # httpx stream protocol — api_request reads the body streamingly now.
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def aiter_bytes(self):
+        yield self.text.encode(self.encoding or "utf-8")
 
 
 class FakeSession:
@@ -80,6 +95,16 @@ endpoints:
 """
 
 
+def _mock_stream_response(http, response):
+    """Configure an AsyncMock *http* so `async with http.stream(...) as r`
+    yields *response* and the call is recorded on http.stream."""
+    stream = Mock()
+    stream.return_value = AsyncMock()
+    stream.return_value.__aenter__.return_value = response
+    stream.return_value.__aexit__.return_value = False
+    http.stream = stream
+    return http
+
 def make_catalog_context(
     tmp_path,
     catalog_content: str,
@@ -109,7 +134,7 @@ async def _run(params, context: ToolContext):
 
 
 def _sent_request(http):
-    return http.request.await_args
+    return http.stream.call_args
 
 
 def _sent_url(http) -> str:
@@ -125,8 +150,7 @@ def _sent_headers(http) -> dict:
 @pytest.mark.asyncio
 async def test_endpoint_key_happy_path(tmp_path):
     """method/path/base_url/allowed_hosts/response_json_path/auth all from catalog."""
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {"data": {"status": "ok"}})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"data": {"status": "ok"}}))
     ctx = make_catalog_context(tmp_path, DUMMY_CATALOG, http=http)
 
     with patch("agent_core.tools._auth.get_secret_optional", new=AsyncMock(return_value="tok-1")):
@@ -152,8 +176,7 @@ async def test_endpoint_key_happy_path(tmp_path):
 
 @pytest.mark.asyncio
 async def test_base_url_precedence_params_over_catalog(tmp_path):
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(tmp_path, DUMMY_CATALOG, http=http)
 
     with patch("agent_core.tools._auth.get_secret_optional", new=AsyncMock(return_value="tok")):
@@ -174,8 +197,7 @@ async def test_base_url_precedence_params_over_catalog(tmp_path):
 
 @pytest.mark.asyncio
 async def test_base_url_precedence_catalog_over_env_var(tmp_path):
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(
         tmp_path,
         DUMMY_CATALOG,
@@ -197,8 +219,7 @@ async def test_base_url_precedence_catalog_over_env_var(tmp_path):
 
 @pytest.mark.asyncio
 async def test_environment_selects_catalog_env(tmp_path):
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(tmp_path, DUMMY_CATALOG, http=http)
 
     with patch("agent_core.tools._auth.get_secret_optional", new=AsyncMock(return_value="tok")):
@@ -214,8 +235,7 @@ async def test_environment_selects_catalog_env(tmp_path):
 
 @pytest.mark.asyncio
 async def test_environment_none_selects_first_catalog_env(tmp_path):
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(tmp_path, DUMMY_CATALOG, http=http)
 
     with patch("agent_core.tools._auth.get_secret_optional", new=AsyncMock(return_value="tok")):
@@ -229,8 +249,7 @@ async def test_environment_none_selects_first_catalog_env(tmp_path):
 
 @pytest.mark.asyncio
 async def test_unknown_environment_falls_back_to_env_var(tmp_path):
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(
         tmp_path,
         DUMMY_CATALOG,
@@ -253,8 +272,7 @@ async def test_unknown_environment_falls_back_to_env_var(tmp_path):
 @pytest.mark.asyncio
 async def test_no_catalog_raw_path_still_works(tmp_path):
     """Without endpoint_key the legacy raw-path flow is untouched."""
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(tmp_path, "", http=http)
 
     result = await _run(
@@ -319,8 +337,7 @@ endpoints:
     side_effect: false
 ```
 """
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(tmp_path, broken, http=http)
 
     result = await _run({"integration_key": "good", "endpoint_key": "ping", "method": "GET"}, ctx)
@@ -348,8 +365,7 @@ integration_key: [unclosed
 
 @pytest.mark.asyncio
 async def test_agent_method_overrides_catalog(tmp_path):
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     session = FakeSession(result="allow")
     ctx = make_catalog_context(tmp_path, DUMMY_CATALOG, http=http, session=session)
 
@@ -366,8 +382,7 @@ async def test_agent_method_overrides_catalog(tmp_path):
 
 @pytest.mark.asyncio
 async def test_side_effect_forces_confirmation_on_get(tmp_path):
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     session = FakeSession(result="allow")
     ctx = make_catalog_context(tmp_path, DUMMY_CATALOG, http=http, session=session)
 
@@ -382,8 +397,7 @@ async def test_side_effect_forces_confirmation_on_get(tmp_path):
 
 @pytest.mark.asyncio
 async def test_no_side_effect_get_skips_confirmation(tmp_path):
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     session = FakeSession()
     ctx = make_catalog_context(tmp_path, DUMMY_CATALOG, http=http, session=session)
 
@@ -416,8 +430,7 @@ endpoints:
     side_effect: false
 ```
 """
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(tmp_path, catalog, http=http)
 
     with patch("agent_core.tools._auth.get_secret_optional", new=AsyncMock(return_value="tok")):
@@ -430,8 +443,7 @@ endpoints:
 @pytest.mark.asyncio
 async def test_catalog_file_without_frontmatter_parses(tmp_path):
     no_frontmatter = DUMMY_CATALOG.split("---\n", 2)[2]  # strip the frontmatter block
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(tmp_path, no_frontmatter, http=http)
 
     with patch("agent_core.tools._auth.get_secret_optional", new=AsyncMock(return_value="tok")):
@@ -463,8 +475,7 @@ endpoints:
     side_effect: false
 ```
 """
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {}))
     ctx = make_catalog_context(tmp_path, catalog, http=http)
 
     with patch("agent_core.tools._auth.get_secret_optional", new=AsyncMock(return_value="k-9")):

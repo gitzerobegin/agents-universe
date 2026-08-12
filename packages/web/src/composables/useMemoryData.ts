@@ -10,11 +10,16 @@ export function useMemoryData(projectId: Ref<string | undefined>) {
   async function load(id: string) {
     controller?.abort()
     controller = new AbortController()
+    const signal = controller.signal
     try {
       const [personal, episodic] = await Promise.all([
-        memoriesApi.getPersonal(id),
-        memoriesApi.getEpisodic(id),
+        memoriesApi.getPersonal(id, signal),
+        memoriesApi.getEpisodic(id, signal),
       ])
+      // The abort can arrive between the fetch resolving and this write —
+      // a stale response for a previous project must not overwrite the
+      // current project's data.
+      if (signal.aborted) return
       store.setPersonalMemories(personal)
       store.setEpisodes(episodic)
     } catch (e) {

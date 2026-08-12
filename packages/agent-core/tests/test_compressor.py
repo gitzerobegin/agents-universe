@@ -93,3 +93,23 @@ async def test_compress_keeps_recent_tail_unchanged_when_cut_is_clean():
     tail = result[2:]
     assert tail[0].role == "user"
     assert tail[-1] is messages[-1]
+
+
+async def test_compress_keeps_full_history_when_summarization_fails():
+    """A failed summarization must NOT replace the early history with a
+    placeholder — compression is a soft budget optimization, so the next turn
+    retries with the full history intact ."""
+    messages: list[Message] = []
+    for i in range(10):
+        messages.append(_message("user", f"user payload {i} " * 12))
+        messages.append(_assistant_with_call(i))
+        messages.append(_tool_response(i))
+
+    provider = AsyncMock()
+    provider.complete.side_effect = RuntimeError("transient 429")
+
+    result = await compress_history(messages, token_budget=100, provider=provider)
+
+    # Same list object returned: nothing compressed, nothing dropped
+    assert result is messages
+    assert len(result) == len(messages)

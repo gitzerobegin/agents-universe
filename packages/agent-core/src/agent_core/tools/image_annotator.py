@@ -9,6 +9,10 @@ from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
 
+# pixel dimension cap checked BEFORE decoding (decompression-bomb
+# guard) — RGBA is 4 bytes/pixel, so a 20000x20000 PNG would allocate ~1.6GB.
+_MAX_IMAGE_DIMENSION = 8192
+
 
 class ImageAnnotatorTool(Tool):
     name = "image_annotator"
@@ -107,6 +111,17 @@ class ImageAnnotatorTool(Tool):
             return {"error": "Pillow not installed. Run: pip install Pillow"}
 
         try:
+            # Image.open is lazy (header only), but .convert("RGBA")
+            # decodes every pixel — a small compressed PNG can be
+            # 20000x20000 and allocate ~1.6GB RGBA. Check dimensions BEFORE
+            # decoding (PIL reads the header without touching pixel data).
+            with Image.open(image_path) as probe:
+                p_w, p_h = probe.size
+            if p_w > _MAX_IMAGE_DIMENSION or p_h > _MAX_IMAGE_DIMENSION:
+                return {"error": (
+                    f"Image too large: {p_w}x{p_h} (max dimension "
+                    f"{_MAX_IMAGE_DIMENSION}) — downscale it first"
+                )}
             img = Image.open(image_path).convert("RGBA")
         except Exception as e:
             _log.warning("image_annotator: failed to open/convert %s: %s", image_path, e)
@@ -130,6 +145,9 @@ class ImageAnnotatorTool(Tool):
         canvas_h = img_h + header_height + footer_height
         canvas = Image.new("RGBA", (img_w, canvas_h), (255, 255, 255, 255))
         canvas.paste(img, (0, header_height))
+        # Release the source file handle (focus_template.py does the same).
+        # Without this, Windows keeps the file locked until GC runs.
+        img.close()
 
         draw = ImageDraw.Draw(canvas)
 
@@ -228,11 +246,13 @@ class ImageAnnotatorTool(Tool):
         # Determine output path — default to the conversation media dir so the
         # returned /api/media URL actually resolves. Any explicit output path
         # must stay inside the project workspace.
+        media_dir = Path(context.conversation_media_dir)
+        url: str | None = None
         output_path = params.get("output_path")
         if not output_path:
-            media_dir = Path(context.conversation_media_dir)
             media_dir.mkdir(parents=True, exist_ok=True)
             output_path = str(media_dir / f"{Path(image_path).stem}-annotated.png")
+            url = f"/api/media/{context.project_id}/{context.conversation_id}/{Path(output_path).name}"
         else:
             out = Path(output_path)
             if not out.is_absolute():
@@ -251,14 +271,24 @@ class ImageAnnotatorTool(Tool):
             _log.warning("image_annotator: failed to save %s: %s", output_path, e)
             return {"error": f"Failed to save annotated image: {e}"}
 
-        rel = f"/api/media/{context.project_id}/{context.conversation_id}/{Path(output_path).name}"
+        if url is None:
+            # Explicit output path outside the conversation media dir is not
+            # servable via /api/media — returning a dead URL would render a
+            # broken image in the UI.
+            return {
+                "annotated_path": output_path,
+                "width": img_w,
+                "height": canvas_h,
+                "focus_areas_count": len(focus_areas),
+                "annotations_count": len(annotations),
+            }
 
         return {
             "annotated_path": output_path,
-            "url": rel,
+            "url": url,
             "width": img_w,
             "height": canvas_h,
             "focus_areas_count": len(focus_areas),
             "annotations_count": len(annotations),
-            "images": [{"id": "annotated", "url": rel, "alt": title or "Annotated screenshot", "path": output_path}],
+            "images": [{"id": "annotated", "url": url, "alt": title or "Annotated screenshot", "path": output_path}],
         }

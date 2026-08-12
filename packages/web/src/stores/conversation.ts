@@ -161,6 +161,13 @@ export const useConversationStore = defineStore('conversation', () => {
     rt.isStreaming = false
     rt.isThinking = false
     rt.streamingStartTime = null
+    // a finished turn must not leak its in-flight state into the
+    // next one — otherwise the TaskPlanCard re-renders last turn's tasks and
+    // the next message snapshots stale tool calls/images. Message bubbles
+    // already carry their own copies (pushStreamingMessage snapshots).
+    rt.activeToolCalls = []
+    rt.streamingImages = []
+    rt.tasks = []
     _updateStreamingFlag(id, false)
   }
 
@@ -228,7 +235,13 @@ export const useConversationStore = defineStore('conversation', () => {
       }
       if (!draft.activeToolCalls?.length && !draft.streamingContent) return
       const recovered: Message = {
-        id: `recovered-${targetId}`,
+        // Unique per interruption: with a fixed `recovered-{targetId}` id, a
+        // SECOND interruption in the same runtime (draft re-saved, loadHistory
+        // re-run) hits the dedup guard below and silently drops the recovery
+        // message — plus deletes the fresh draft. Keying on savedAt gives each
+        // interruption its own message and lets the guard keep working as the
+        // once-per-draft dedup it is.
+        id: `recovered-${targetId}-${draft.savedAt}`,
         role: 'assistant',
         content: draft.streamingContent || '',
         toolCalls: draft.activeToolCalls?.map((tc) => ({
@@ -241,6 +254,12 @@ export const useConversationStore = defineStore('conversation', () => {
         images: draft.streamingImages?.length ? draft.streamingImages : undefined,
         isError: true,
         timestamp: draft.savedAt,
+      }
+      // Dedup: _applyDraft runs again on reconnect/history refresh — without
+      // this guard the same recovery message is appended once per load.
+      if (rt.messages.some((m) => m.id === recovered.id)) {
+        localStorage.removeItem(`agents-universe:draft:${targetId}`)
+        return
       }
       rt.messages = [...rt.messages, recovered]
       if (draft.tasks?.length) rt.tasks = draft.tasks
@@ -300,10 +319,34 @@ export const useConversationStore = defineStore('conversation', () => {
     // the in-flight assistant response for this same conversation.
     if (rt.isThinking || rt.isStreaming) {
       const persisted = new Set(history.map((message) => message.id))
-      rt.messages = [...history, ...rt.messages.filter((message) => !persisted.has(message.id))]
+      // the server may have persisted the optimistic user
+      // message under a server-generated id, so an id-only filter would keep
+      // the local copy next to the persisted one — same role + same content
+      // counts as the same message within this short in-flight window.
+      rt.messages = [...history, ...rt.messages.filter((message) => {
+        if (persisted.has(message.id)) return false
+        if (message.role === 'user'
+            && history.some((h) => h.role === 'user' && h.content === message.content)) {
+          return false
+        }
+        return true
+      })]
       return
     }
+    // `rt.messages = history` would drop locally-recovered
+    // draft messages (they live only in localStorage, never in the DB) — a
+    // reconnect right after an interruption would then re-append them via
+    // _applyDraft with a fresh id. Preserve already-recovered messages
+    // across the history reload so the _applyDraft dedup guard can match
+    // them by id.
+    // Preserve already-recovered messages across the history reload so the
+    // _applyDraft dedup guard can match them by id. They are recovery notes
+    // for an interrupted execution — semantically the LAST message, so they
+    // belong at the tail, not the top (prepending moved them above the whole
+    // history on a second reconnect).
+    const localRecovered = rt.messages.filter((m) => m.id.startsWith('recovered-'))
     rt.messages = history
+    rt.messages = [...rt.messages, ...localRecovered]
     // Append any in-progress execution that was interrupted before DB persist
     if (id) _applyDraft(id)
   }
@@ -313,7 +356,18 @@ export const useConversationStore = defineStore('conversation', () => {
     rt.messages.push(msg)
   }
 
+  function removeMessage(messageId: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = getRuntime(id)
+    if (!rt) return
+    rt.messages = rt.messages.filter((m) => m.id !== messageId)
+  }
+
   function appendDelta(delta: string, taskId?: string, targetId?: string) {
+    // A malformed frame missing `delta` must not render the literal string
+    // "undefined" into the message text .
+    if (!delta) return
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
     if (taskId) {
@@ -333,7 +387,7 @@ export const useConversationStore = defineStore('conversation', () => {
     return rt?.streamingByTask[taskId] ?? ''
   }
 
-  function clearStreamingState(targetId?: string) {
+  function clearStreamingState(targetId?: string, opts?: { preserveDraft?: boolean }) {
     const id = targetId ?? activeId.value
     if (!id) return
     const rt = ensureRuntime(id)
@@ -344,18 +398,41 @@ export const useConversationStore = defineStore('conversation', () => {
     rt.streamingStartTime = null
     rt.activeToolCalls = []
     rt.streamingImages = []
-    _clearDraft(id)
+    // completed tasks must not leak into the next turn's
+    // TaskPlanCard. The reconnect path (preserveDraft) is safe: _applyDraft
+    // restores tasks from the draft right after this runs.
+    rt.tasks = []
+    // The WS reconnect path passes preserveDraft: _reloadHistory → _applyDraft
+    // runs right after and needs the draft to rebuild the interrupted-execution
+    // recovery message. Deleting it first would silently destroy the only
+    // record of the interruption .
+    if (!opts?.preserveDraft) _clearDraft(id)
     _updateStreamingFlag(id, false)
   }
 
   function pushStreamingMessage(messageId: string, content?: string, isError = false, targetId?: string) {
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
+    // A main-stream stream_end must not wipe parallel task streams: capture
+    // the flag BEFORE clearStreamingState clears streamingByTask .
+    const hasParallelTasks = Object.keys(rt.streamingByTask).length > 0
     const msg: Message = {
       id: messageId || `assistant-${Date.now()}`,
       role: 'assistant',
       content: content ?? rt.streamingContent,
-      toolCalls: rt.activeToolCalls.length > 0 ? [...rt.activeToolCalls] : undefined,
+      // the snapshot must not carry tools still in
+      // running/preparing — this message is final (stream ended), and a
+      // forever-spinning tool chip would render beside it. Normalize them
+      // to error, mirroring _applyDraft's recovery semantics.
+      toolCalls: rt.activeToolCalls.length > 0
+        ? rt.activeToolCalls.map((tc) => ({
+            ...tc,
+            status: (tc.status === 'running' || tc.status === 'preparing') ? 'error' as const : tc.status,
+            output: (tc.status === 'running' || tc.status === 'preparing')
+              ? { error: '工具调用未正常结束' }
+              : tc.output,
+          }))
+        : undefined,
       images: rt.streamingImages.length > 0 ? [...rt.streamingImages] : undefined,
       modelTier: rt.currentModelTier ?? undefined,
       modelName: rt.currentModelName ?? undefined,
@@ -363,7 +440,18 @@ export const useConversationStore = defineStore('conversation', () => {
       timestamp: Date.now(),
     }
     rt.messages.push(msg)
-    clearStreamingState(id)
+    if (hasParallelTasks) {
+      // Tasks still streaming: reset only the main-stream state, keep the
+      // per-task buffers and running tool calls alive for their own
+      // stream_end / tool_call_end events.
+      rt.streamingContent = ''
+      rt.isThinking = false
+      rt.streamingStartTime = null
+      _updateStreamingFlag(id, true)
+      _clearDraft(id)
+    } else {
+      clearStreamingState(id)
+    }
   }
 
   function finalizeStreaming(messageId: string, taskId?: string, targetId?: string) {
@@ -561,7 +649,12 @@ export const useConversationStore = defineStore('conversation', () => {
     if (sync.toolCalls?.length && !rt.activeToolCalls.length) {
       rt.activeToolCalls = sync.toolCalls
     }
-    _updateStreamingFlag(targetId, true)
+    // Empty sync (reconnect after the turn already finished server-side)
+    // must NOT re-arm the streaming flag — nothing would ever clear it and
+    // the conversation would show "running" forever in the tree.
+    if (sync.streamingContent || sync.toolCalls?.length) {
+      _updateStreamingFlag(targetId, true)
+    }
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────────
@@ -609,6 +702,7 @@ export const useConversationStore = defineStore('conversation', () => {
     startConversation,
     loadHistory,
     addMessage,
+    removeMessage,
     appendDelta,
     finalizeStreaming,
     taskStreamingText,

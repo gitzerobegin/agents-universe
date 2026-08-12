@@ -21,6 +21,11 @@ from api.dependencies.auth import UserInfo, get_current_user
 from api.models.user import UserToken
 from api.services.token_vault import decrypt
 
+# SSRF validation for user-controlled outbound URLs (Kong proxy). Literal-IP
+# checks run unconditionally; DNS resolution follows the SSRF_ENABLED opt-in
+# convention shared with agent-core's outbound http client.
+from agent_core.tools._ssrf import SSRFError
+
 router = APIRouter(prefix="/api/integrations")
 
 _log = logging.getLogger("agents_universe.integrations")
@@ -62,6 +67,15 @@ async def _get_user_token(db: AsyncSession, user_id: str, service_key: str) -> s
     return token
 
 
+async def _resolve_atlassian_email(db: AsyncSession, user_id: str) -> str:
+    """Email is only needed for Jira basic auth; bearer/pat setups never
+    send it, so requiring jira:email there would 400 every integration call."""
+    from api.config import get_settings
+    if get_settings().atlassian_auth_type == "basic":
+        return await _get_user_token(db, user_id, "jira:email")
+    return ""
+
+
 async def _get_user_token_and_base_url(
     db: AsyncSession, user_id: str, service_key: str,
 ) -> tuple[str, str | None]:
@@ -75,7 +89,36 @@ async def _get_user_token_and_base_url(
     row = result.scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=400, detail=f"Token not configured: {service_key}")
-    return decrypt(row.encrypted_value, user_id), row.base_url
+    base_url = row.base_url
+    if base_url:
+        # SSRF guard on user-supplied base URLs (same gate as the Kong proxy
+        # below): a misconfigured or malicious base_url must not turn these
+        # endpoints into an open proxy against internal hosts. Empty falls
+        # back to system config, which is trusted.
+        try:
+            from agent_core.tools._ssrf import validate_url as ssrf_validate_url
+            ssrf_validate_url(base_url, allow_any_port=True)
+            # DNS-level check per SSRF_ENABLED — resolve_and_validate directly
+            # (validate_outbound_url would re-apply the port allowlist and
+            # defeat allow_any_port; same policy as tokens.py/model_configs.py/
+            # episodic_service.py.
+            from agent_core.tools._http import _is_ssrf_enabled
+            if _is_ssrf_enabled():
+                from agent_core.tools._ssrf import resolve_and_validate
+                from urllib.parse import urlparse
+                _p = urlparse(base_url)
+                resolve_and_validate(_p.hostname, _p.port or (443 if _p.scheme == "https" else 80))
+        except SSRFError as e:
+            _log.warning("integration %s: blocked outbound base_url: %s", service_key, e)
+            raise HTTPException(status_code=400, detail=f"Blocked URL: {e}")
+    try:
+        plain = decrypt(row.encrypted_value, user_id)
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Stored token is corrupted — delete and re-save it: {service_key}",
+        )
+    return plain, base_url
 
 
 # ── Jira ─────────────────────────────────────────────────────────────────
@@ -96,7 +139,7 @@ async def get_jira_issue(
     current_user: UserInfo = Depends(get_current_user),
 ):
     token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
-    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    email = await _resolve_atlassian_email(db, current_user.user_id)
     try:
         client = _jira_client(email, token, base_url)
         return await client.get_issue(issue_key)
@@ -113,7 +156,7 @@ async def get_jira_comments(
     current_user: UserInfo = Depends(get_current_user),
 ):
     token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
-    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    email = await _resolve_atlassian_email(db, current_user.user_id)
     try:
         client = _jira_client(email, token, base_url)
         return await client.get_issue_comments(issue_key)
@@ -130,7 +173,7 @@ async def get_jira_transitions(
     current_user: UserInfo = Depends(get_current_user),
 ):
     token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
-    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    email = await _resolve_atlassian_email(db, current_user.user_id)
     try:
         client = _jira_client(email, token, base_url)
         return await client.get_issue_transitions(issue_key)
@@ -148,7 +191,7 @@ async def add_jira_comment(
     current_user: UserInfo = Depends(get_current_user),
 ):
     token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
-    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    email = await _resolve_atlassian_email(db, current_user.user_id)
     try:
         client = _jira_client(email, token, base_url)
         return await client.add_comment(issue_key, body.body)
@@ -165,7 +208,7 @@ async def search_jira(
     current_user: UserInfo = Depends(get_current_user),
 ):
     token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "jira")
-    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    email = await _resolve_atlassian_email(db, current_user.user_id)
     try:
         client = _jira_client(email, token, base_url)
         return await client.search_issues(jql)
@@ -185,7 +228,7 @@ async def get_confluence_page(
 ):
     from api.services.confluence_client import ConfluenceClient
     token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "confluence")
-    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    email = await _resolve_atlassian_email(db, current_user.user_id)
     try:
         client = ConfluenceClient(email=email, api_token=token, base_url=base_url or "")
         page = await client.get_page(page_id)
@@ -212,7 +255,7 @@ async def get_confluence_tree(
 ):
     from api.services.confluence_client import ConfluenceClient
     token, base_url = await _get_user_token_and_base_url(db, current_user.user_id, "confluence")
-    email = await _get_user_token(db, current_user.user_id, "jira:email")
+    email = await _resolve_atlassian_email(db, current_user.user_id)
     try:
         client = ConfluenceClient(email=email, api_token=token, base_url=base_url or "")
         return await client.get_page_tree(root_page_id, max_pages=max_pages)
@@ -328,6 +371,27 @@ async def kong_request(
     settings = get_settings()
     base = req.base_url or settings.app_base_url
     url = f"{base.rstrip('/')}{req.path}"
+
+    # SSRF guard: scheme/port/literal-IP checks are always on (private IPs,
+    # metadata hosts and non-standard ports are rejected even when the target
+    # is a legitimate gateway); DNS-resolved checks follow the SSRF_ENABLED
+    # opt-in convention used by the rest of the framework, so internal Kong
+    # hostnames that resolve to private IPs keep working by default.
+    try:
+        from agent_core.tools._ssrf import validate_url as ssrf_validate_url
+        ssrf_validate_url(url, allow_any_port=True)
+        # DNS-level check per SSRF_ENABLED — resolve_and_validate directly
+        # (validate_outbound_url would re-apply the port allowlist.
+        from agent_core.tools._http import _is_ssrf_enabled
+        if _is_ssrf_enabled():
+            from agent_core.tools._ssrf import resolve_and_validate
+            from urllib.parse import urlparse
+            _p = urlparse(url)
+            resolve_and_validate(_p.hostname, _p.port or (443 if _p.scheme == "https" else 80))
+    except SSRFError as e:
+        _log.warning("kong_request: blocked outbound URL: %s", e)
+        raise HTTPException(status_code=400, detail=f"Blocked URL: {e}")
+
     headers = {"x-api-key": token, "Accept": "application/json"}
 
     try:

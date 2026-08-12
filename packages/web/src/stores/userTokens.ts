@@ -8,15 +8,21 @@ export const useUserTokensStore = defineStore('userTokens', () => {
   const loading = ref(false)
   const error = ref<string | null>(null)
 
+  // Seq guard: overlapping load()s (e.g. rapid WS refresh + manual open) must
+  // not let a slow stale response clobber a fresher one.
+  let loadSeq = 0
+
   async function load() {
+    const seq = ++loadSeq
     loading.value = true
     error.value = null
     try {
-      tokens.value = await userTokensApi.list()
+      const list = await userTokensApi.list()
+      if (seq === loadSeq) tokens.value = list
     } catch (e: unknown) {
-      error.value = e instanceof Error ? e.message : 'Failed to load user tokens'
+      if (seq === loadSeq) error.value = e instanceof Error ? e.message : 'Failed to load user tokens'
     } finally {
-      loading.value = false
+      if (seq === loadSeq) loading.value = false
     }
   }
 
@@ -37,6 +43,8 @@ export const useUserTokensStore = defineStore('userTokens', () => {
     tokens.value = []
     loading.value = false
     error.value = null
+    // Invalidate any in-flight load (same race as projectSecrets).
+    loadSeq++
   }
 
   return { tokens, loading, error, load, upsert, remove, reset }

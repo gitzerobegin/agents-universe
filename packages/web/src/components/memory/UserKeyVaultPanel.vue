@@ -23,6 +23,8 @@
 
     <div v-if="store.loading" class="loading">加载中...</div>
 
+    <div v-else-if="store.error" class="empty error-text">{{ store.error }}</div>
+
     <div v-else-if="store.tokens.length === 0" class="empty">
       暂无用户密钥
     </div>
@@ -58,17 +60,25 @@ onMounted(() => {
 
 async function handleAdd() {
   if (!newKey.value.service_key || !newKey.value.value) return
-  await store.upsert(newKey.value.service_key, {
-    value: newKey.value.value,
-    display_name: newKey.value.display_name || undefined,
-    base_url: newKey.value.base_url || null,
-  })
-  newKey.value = { service_key: '', display_name: '', base_url: '', value: '' }
-  showAddForm.value = false
+  try {
+    await store.upsert(newKey.value.service_key, {
+      value: newKey.value.value,
+      display_name: newKey.value.display_name || undefined,
+      base_url: newKey.value.base_url || null,
+    })
+    newKey.value = { service_key: '', display_name: '', base_url: '', value: '' }
+    showAddForm.value = false
+  } catch (e) {
+    window.alert(e instanceof Error ? e.message : '保存失败，请重试')
+  }
 }
 
 async function handleDelete(serviceKey: string) {
-  await store.remove(serviceKey)
+  try {
+    await store.remove(serviceKey)
+  } catch (e) {
+    window.alert(e instanceof Error ? e.message : '删除失败，请重试')
+  }
 }
 </script>
 
@@ -149,6 +159,9 @@ async function handleDelete(serviceKey: string) {
   color: var(--color-text-muted);
   text-align: center;
   padding: 1rem 0;
+}
+.error-text {
+  color: var(--color-danger, #e53e3e);
 }
 .token-list {
   list-style: none;

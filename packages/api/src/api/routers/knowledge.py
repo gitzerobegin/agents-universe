@@ -7,9 +7,9 @@ import re
 from pathlib import Path
 
 import frontmatter as _fm
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agent_core.paths import KNOWLEDGE_SLUG_RE, PathEscapeError, is_within, resolve_within
@@ -80,7 +80,8 @@ async def list_knowledge(
     current_user: UserInfo = Depends(get_current_user),
     project: Project = Depends(authorize_project),
 ):
-    limit = min(limit, 500)
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
     query = select(KnowledgeMetadata).where(
         (KnowledgeMetadata.project_id == project_id) | (KnowledgeMetadata.project_id == None),  # noqa: E711
         KnowledgeMetadata.is_archived == False,  # noqa: E712
@@ -176,6 +177,14 @@ async def get_knowledge_ancestors(
                 KnowledgeMetadata.slug == current_slug,
                 (KnowledgeMetadata.project_id == project_id) | (KnowledgeMetadata.project_id == None),  # noqa: E711
             )
+            # Same slug may exist globally and project-scoped — project row
+            # wins, and the limit keeps one_or_none() from raising when both
+            # rows exist (MultipleResultsFound would 500 the endpoint).
+            # CASE instead of a bare predicate: T-SQL rejects ORDER BY on a
+            # boolean expression (ORDER BY project_id IS NOT NULL is a syntax
+            # error on SQL Server), so NULL rows sort last via 1/0.
+            .order_by(case((KnowledgeMetadata.project_id.is_(None), 1), else_=0))
+            .limit(1)
         )
         row = result.one_or_none()
         if not row or not row[0]:
@@ -186,6 +195,8 @@ async def get_knowledge_ancestors(
                 KnowledgeMetadata.slug == parent_slug,
                 (KnowledgeMetadata.project_id == project_id) | (KnowledgeMetadata.project_id == None),  # noqa: E711
             )
+            .order_by(case((KnowledgeMetadata.project_id.is_(None), 1), else_=0))
+            .limit(1)
         )
         parent_row = parent_result.one_or_none()
         if not parent_row:
@@ -252,6 +263,13 @@ async def get_knowledge(
             KnowledgeMetadata.slug == slug,
             (KnowledgeMetadata.project_id == project_id) | (KnowledgeMetadata.project_id == None),  # noqa: E711
         )
+        # The same slug can exist as both a global row (project_id NULL) and
+        # a project row — the project-specific one wins. Without the ORDER BY,
+        # .first() would be nondeterministic; without .limit(1) the scalar
+        # variants raise MultipleResultsFound → 500. CASE (not a boolean
+        # predicate) — T-SQL rejects boolean ORDER BY expressions.
+        .order_by(case((KnowledgeMetadata.project_id.is_(None), 1), else_=0))
+        .limit(1)
     )
     km = result.scalar_one_or_none()
 
@@ -338,6 +356,7 @@ async def update_knowledge(
     slug: str,
     body: KnowledgeWrite,
     background_tasks: BackgroundTasks,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
     project: Project = Depends(authorize_project),
@@ -380,10 +399,16 @@ async def update_knowledge(
             db=db,
         )
 
+        # Process-level knowledge cache must be evicted after the reindex
+        # lands, or the next conversation keeps serving stale entries.
+        cache = getattr(request.app.state, "knowledge_cache", None)
+
         async def _reindex_in_new_session():
             from api.database import AsyncSessionLocal
             async with AsyncSessionLocal() as new_db:
                 await reindex_knowledge(km.fs_path, project_id, new_db)
+            if cache is not None:
+                cache.invalidate(project_id)
 
         background_tasks.add_task(_reindex_in_new_session)
         return {"slug": slug, "updated": True}
@@ -406,6 +431,7 @@ async def update_knowledge(
 async def trigger_reindex(
     project_id: str,
     background_tasks: BackgroundTasks,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
     project: Project = Depends(authorize_project),
@@ -415,10 +441,14 @@ async def trigger_reindex(
     fs_path = await get_project_fs_path(project_id, db)
     knowledge_dir = Path(fs_path) / "knowledge"
 
+    cache = getattr(request.app.state, "knowledge_cache", None)
+
     async def _run():
         from api.database import AsyncSessionLocal
         async with AsyncSessionLocal() as new_db:
             await index_directory(knowledge_dir, project_id=project_id, db_session=new_db)
+        if cache is not None:
+            cache.invalidate(project_id)
 
     background_tasks.add_task(_run)
     return {"status": "reindex_started", "project_id": project_id}

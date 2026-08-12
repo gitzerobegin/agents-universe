@@ -154,11 +154,33 @@ class UserConfirmTool(Tool):
             return {"error": str(exc)}
 
         if is_secret:
+            # The frontend cancels with value='__cancelled__' on a *non-secret*
+            # response frame, so it never reaches the secret-save path — the
+            # old code then reported "secret_saved" even though the user
+            # dismissed the dialog and no secret was stored.
+            if selected_value == "__cancelled__":
+                return {
+                    "field_key": field_key,
+                    "secret_ref": service_key,
+                    "secret_scope": "user" if save_to_user else "project",
+                    "cancelled": True,
+                    "status": "cancelled",
+                }
             return {
                 "field_key": field_key,
                 "secret_ref": service_key,
                 "secret_scope": "user" if save_to_user else "project",
-                "status": selected_value if selected_value in ("secret_saved", "secret_save_failed") else "secret_saved",
+                # Only two statuses exist (session.py resolve_user_selection_secret);
+            # anything else is a protocol drift — report failure rather than
+            # claiming a secret was stored when we cannot confirm it.
+            "status": selected_value if selected_value in ("secret_saved", "secret_save_failed") else "secret_save_failed",
+            }
+
+        if selected_value == "__cancelled__":
+            return {
+                "field_key": field_key,
+                "cancelled": True,
+                "selected_value": None,
             }
 
         return {

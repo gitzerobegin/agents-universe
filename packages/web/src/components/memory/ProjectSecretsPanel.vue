@@ -23,6 +23,8 @@
 
     <div v-if="store.loading" class="loading">加载中...</div>
 
+    <div v-else-if="store.error" class="empty error-text">{{ store.error }}</div>
+
     <div v-else-if="store.secrets.length === 0" class="empty">
       暂无项目密钥
     </div>
@@ -65,19 +67,27 @@ watch(projectId, (id) => {
 
 async function handleAdd() {
   if (!projectId.value || !newKey.value.service_key || !newKey.value.value) return
-  await store.create(projectId.value, {
-    service_key: newKey.value.service_key,
-    environment: newKey.value.environment || undefined,
-    display_name: newKey.value.display_name || undefined,
-    value: newKey.value.value,
-  })
-  newKey.value = { service_key: '', environment: '', display_name: '', value: '' }
-  showAddForm.value = false
+  try {
+    await store.create(projectId.value, {
+      service_key: newKey.value.service_key,
+      environment: newKey.value.environment || undefined,
+      display_name: newKey.value.display_name || undefined,
+      value: newKey.value.value,
+    })
+    newKey.value = { service_key: '', environment: '', display_name: '', value: '' }
+    showAddForm.value = false
+  } catch (e) {
+    window.alert(e instanceof Error ? e.message : '保存失败，请重试')
+  }
 }
 
 async function handleDelete(secretId: string) {
   if (!projectId.value) return
-  await store.remove(projectId.value, secretId)
+  try {
+    await store.remove(projectId.value, secretId)
+  } catch (e) {
+    window.alert(e instanceof Error ? e.message : '删除失败，请重试')
+  }
 }
 </script>
 
@@ -158,6 +168,9 @@ async function handleDelete(secretId: string) {
   color: var(--color-text-muted);
   text-align: center;
   padding: 1rem 0;
+}
+.error-text {
+  color: var(--color-danger, #e53e3e);
 }
 .secret-list {
   list-style: none;

@@ -81,6 +81,7 @@ import { ChevronLeft, ChevronRight, Bot, Menu, PanelRight, MessageSquare, BookOp
 import { useProjectStore } from '@/stores/project'
 import { useAgentStore } from '@/stores/agent'
 import { useConversationStore } from '@/stores/conversation'
+import { projectsApi } from '@/api/projects'
 import ProjectTree from '@/components/sidebar/ProjectTree.vue'
 import AgentSwitcher from '@/components/sidebar/AgentSwitcher.vue'
 import SidebarFooter from '@/components/sidebar/SidebarFooter.vue'
@@ -89,6 +90,7 @@ import ConversationTreePanel from '@/components/conversations/ConversationTreePa
 import KnowledgePanel from '@/components/knowledge/KnowledgePanel.vue'
 import MemoryPanel from '@/components/memory/MemoryPanel.vue'
 import { closeAllConnections } from '@/composables/useWebSocket'
+import { invalidateLatestConversation } from '@/pages/ChatPage.vue'
 import { useProjectData } from '@/composables/useProjectData'
 
 useProjectData()
@@ -190,6 +192,32 @@ const agentStore = useAgentStore()
 const convStore = useConversationStore()
 const router = useRouter()
 
+/* ── Route param ↔ project store sync ─────────────────────────── */
+// ProjectTree pushes both together, but direct URL navigation / back-forward
+// (same route record, component reused) changes only route.params.projectId.
+// Without this, pages reading currentProject (ChatPage, ScriptExecutorPage)
+// keep showing the OLD project while the URL says otherwise, and
+// KnowledgeBrowserPage could even save edits into the wrong project.
+const routePid = computed(() => route.params.projectId as string | undefined)
+let pidSyncSeq = 0
+watch(routePid, async (pid) => {
+  if (!pid) return
+  if (projectStore.currentProject?.project_id === pid) return
+  const seq = ++pidSyncSeq
+  let list = projectStore.projects
+  if (list.length === 0) {
+    try {
+      list = await projectsApi.getProjects()
+      projectStore.setProjects(list)
+    } catch {
+      return // auth/network errors surface via the route guard; leave as-is
+    }
+  }
+  if (seq !== pidSyncSeq) return
+  const match = list.find((p) => p.project_id === pid)
+  if (match) projectStore.setCurrentProject(match)
+}, { immediate: true })
+
 const currentProjectId = computed(() => projectStore.currentProject?.project_id)
 const currentAgentSlug = computed(() => agentStore.currentAgent?.slug)
 
@@ -212,7 +240,12 @@ const panelProps = computed(() => {
 function handleNewConversation() {
   closeAllConnections()
   convStore.reset()
+  // Invalidate any in-flight latest-conversation load: its response would
+  // otherwise resurrect the old conversation over the fresh empty state
+  // . The ?new=1 marker stops the (possibly re-mounted) ChatPage
+  // from auto-restoring the latest conversation after a non-chat-page click.
+  invalidateLatestConversation()
   const id = projectStore.currentProject?.project_id
-  if (id) router.push(`/projects/${id}/chat`)
+  if (id) router.push(`/projects/${id}/chat?new=1`)
 }
 </script>

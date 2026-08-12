@@ -2,11 +2,11 @@ import { apiFetch } from './client'
 import type { PersonalMemory, EpisodicMemory } from '@/types'
 
 export const memoriesApi = {
-  getPersonal: (projectId: string) =>
-    apiFetch<PersonalMemory[]>(`/api/projects/${projectId}/memories/personal`),
+  getPersonal: (projectId: string, signal?: AbortSignal) =>
+    apiFetch<PersonalMemory[]>(`/api/projects/${projectId}/memories/personal`, { signal }),
 
-  getEpisodic: (projectId: string) =>
-    apiFetch<EpisodicMemory[]>(`/api/projects/${projectId}/memories/episodic`),
+  getEpisodic: (projectId: string, signal?: AbortSignal) =>
+    apiFetch<EpisodicMemory[]>(`/api/projects/${projectId}/memories/episodic`, { signal }),
 
   createPersonal: (projectId: string, content: string, tags: string[]) =>
     apiFetch<PersonalMemory>(`/api/projects/${projectId}/memories/personal`, {

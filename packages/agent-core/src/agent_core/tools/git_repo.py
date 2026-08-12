@@ -22,7 +22,28 @@ _MAX_OUTPUT = 20_000
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _REPO_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_REF_RE = re.compile(r"^(?!-)[A-Za-z0-9._~/@^:-]+$")
+# git log options may not carry file-writing flags. git log accepts
+# --output=<file> / -o <file> (and -o can combine: "-on" = -o -n) — with the
+# agent's params flowing straight into argv, a crafted "options" value could
+# truncate/write files OUTSIDE the repo (absolute paths allowed). Only
+# printable-safe short/long options, no -o/--output, no non-option tokens.
+_LOG_OPTION_RE = re.compile(r"^(?:-[A-Za-z0-9]+|--[a-z][a-z0-9-]*)(?:=[A-Za-z0-9.,_:/+@%^~-]*)?$")
 _UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+
+
+def _valid_log_options(tokens: list[str]) -> str | None:
+    """Validate git log option tokens; return an error message or None."""
+    for tok in tokens:
+        if not tok.startswith("-"):
+            return f"options must be git flags, got {tok!r}"
+        if not _LOG_OPTION_RE.match(tok):
+            return f"unsupported git log option: {tok!r}"
+        if tok == "-o" or (tok.startswith("-o") and not tok.startswith("--")):
+            return "option '-o' (--output) is not allowed"
+        if tok.startswith("--output"):
+            return "option '--output' is not allowed"
+    return None
 
 
 def _find_git() -> str | None:
@@ -58,6 +79,30 @@ def _extract_repo_name(repository: str) -> str:
 
 def _sanitize_output(text: str, token: str | None) -> str:
     return text.replace(token, "***") if token and text else text
+
+
+def _safe_git_env() -> dict[str, str]:
+    """os.environ with credential-like keys stripped for the git subprocess.
+
+    Git hooks (post-commit, pre-push, ...) execute with this environment, so
+    DB passwords / API keys in the server env must not reach them. Mirrors
+    ToolContext.safe_env() filtering; GIT_ASKPASS_TOKEN is re-added by the
+    caller after filtering.
+    """
+    deny_suffixes = ToolContext._ENV_DENY_SUFFIXES
+    deny_prefixes = ToolContext._ENV_DENY_PREFIXES
+    deny_exact = ToolContext._ENV_DENY_EXACT
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if upper in deny_exact:
+            continue
+        if upper.rsplit("_", 1)[-1] in deny_suffixes:
+            continue
+        if any(upper.startswith(p) for p in deny_prefixes):
+            continue
+        env[key] = value
+    return env
 
 
 class GitRepoTool(Tool):
@@ -233,7 +278,7 @@ class GitRepoTool(Tool):
     ) -> dict[str, Any]:
         if not _GIT_BIN:
             return _dependency_missing("Git executable was not found")
-        env = os.environ.copy()
+        env = _safe_git_env()
         askpass: Path | None = None
         if token:
             suffix = ".cmd" if sys.platform == "win32" else ".sh"
@@ -263,6 +308,11 @@ class GitRepoTool(Tool):
                 GIT_ASKPASS_TOKEN=token,
                 GIT_TERMINAL_PROMPT="0",
             )
+        # process is pre-declared: a cancellation landing between the await of
+        # create_subprocess_exec and its assignment would otherwise hit a
+        # NameError in the CancelledError handler below (same pattern as
+        # code_executor.py / shell.py).
+        process: asyncio.subprocess.Process | None = None
         try:
             try:
                 process = await asyncio.create_subprocess_exec(
@@ -271,9 +321,15 @@ class GitRepoTool(Tool):
                 )
                 stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                if process is not None:
+                    process.kill()
+                    await process.wait()
                 return {"error": f"Git command timed out after {timeout}s"}
+            except asyncio.CancelledError:
+                if process is not None:
+                    process.kill()
+                    await process.wait()
+                raise
             except OSError as exc:
                 return _dependency_missing(f"Git could not be started: {exc}")
             out = _sanitize_output(stdout.decode(errors="replace"), token)[:_MAX_OUTPUT]
@@ -480,7 +536,14 @@ class GitRepoTool(Tool):
             return error
         command = ["log", "--oneline", "-30"]
         if params.get("options"):
-            command += params["options"].split()
+            # options used to flow straight into argv — git log's
+            # --output=/-o can write files outside the repo (SSRF-adjacent
+            # server-side file write). Whitelist-validate every token.
+            option_tokens = params["options"].split()
+            option_error = _valid_log_options(option_tokens)
+            if option_error:
+                return {"error": f"Invalid git log options: {option_error}"}
+            command += option_tokens
         if params.get("path"):
             command += ["--", params["path"]]
         return await self._run_git(command, repo)
@@ -490,6 +553,11 @@ class GitRepoTool(Tool):
         if error:
             return error
         ref = params.get("ref", "HEAD")
+        # ref flowed into argv unvalidated — `git show --output=/x`
+        # (no ref) still writes outside the repo. Restrict to ref-safe chars,
+        # and a leading '-' is a flag, not a ref.
+        if not _REF_RE.match(ref):
+            return {"error": f"Invalid ref: {ref!r}"}
         target = f"{ref}:{params['path']}" if params.get("path") else ref
         return await self._run_git(["show", target], repo)
 
@@ -499,7 +567,9 @@ class GitRepoTool(Tool):
             return error
         if not params.get("path"):
             return {"error": "Parameter 'path' is required for blame"}
-        return await self._run_git(["blame", params["path"]], repo)
+        # -- separates the path so a leading-dash path (or option-
+        # injection value) can't be parsed as a git flag.
+        return await self._run_git(["blame", "--", params["path"]], repo)
 
     async def _op_list_repos(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         directory = self._repos_dir(context)
@@ -754,7 +824,13 @@ class GitRepoTool(Tool):
         if error:
             return error
 
-        staged_before = await self._run_git(["diff", "--cached", "--name-only"], repo)
+        # default core.quotepath=true makes git C-escape non-ASCII
+        # paths ("\346\265\213\350\257\225.txt"), which never matches the raw
+        # path the caller passed — Chinese/emoji filenames could never be
+        # committed. `-c core.quotepath=false` keeps the raw bytes; note
+        # `git diff` rejects the `--no-quotepath` flag (usage error 129), so
+        # the config form is mandatory here.
+        staged_before = await self._run_git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only"], repo)
         if "error" in staged_before:
             return staged_before
         unexpected_before = [
@@ -770,7 +846,7 @@ class GitRepoTool(Tool):
         add = await self._run_git(["add", "--", *paths], repo)
         if "error" in add:
             return add
-        staged = await self._run_git(["diff", "--cached", "--name-only"], repo)
+        staged = await self._run_git(["-c", "core.quotepath=false", "diff", "--cached", "--name-only"], repo)
         if "error" in staged:
             return staged
         staged_files = [path for path in staged["stdout"].splitlines() if path]

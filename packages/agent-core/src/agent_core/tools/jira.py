@@ -254,7 +254,10 @@ class JiraTool(Tool):
         rel_path = params.get("file_path", "")
         if not key or not rel_path:
             return {"error": "issue_key and file_path are required"}
-        full_path = Path(ctx.project_fs_path) / rel_path
+        base = Path(ctx.project_fs_path).resolve()
+        full_path = (base / rel_path).resolve()
+        if not full_path.is_relative_to(base):
+            return {"error": f"Access denied: path {rel_path!r} is outside project scope"}
         if not full_path.exists():
             return {"error": f"File not found: {rel_path}"}
         result = await client.attach_file(key, str(full_path))

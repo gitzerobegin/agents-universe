@@ -7,6 +7,28 @@ const md = new MarkdownIt({ html: false, linkify: true, typographer: true })
 const mdKnowledge = new MarkdownIt({ html: false, linkify: true, typographer: true, breaks: true })
   .use(hljs, { auto: true })
 
+// Open external links in a new tab: a plain <a> would navigate the SPA away
+// mid-stream and lose the editor draft and in-flight streaming state.
+// knowledge-link anchors are in-app navigation and keep default behavior.
+function openExternalLinks(instance: MarkdownIt) {
+  const defaultLinkOpen = instance.renderer.rules.link_open
+  instance.renderer.rules.link_open = (tokens, idx, options, env, self) => {
+    const token = tokens[idx]
+    if (!token.attrGet('class')?.includes('knowledge-link')) {
+      token.attrSet('target', '_blank')
+      token.attrSet('rel', 'noopener noreferrer')
+    }
+    // link_open is not pre-defined in this markdown-it version — fall back
+    // to the stock renderToken behavior.
+    return defaultLinkOpen
+      ? defaultLinkOpen(tokens, idx, options, env, self)
+      : self.renderToken(tokens, idx, options)
+  }
+}
+
+openExternalLinks(md)
+openExternalLinks(mdKnowledge)
+
 // Mark mermaid blocks in knowledge renderer too
 const defaultFenceKnowledge = mdKnowledge.renderer.rules.fence!
 mdKnowledge.renderer.rules.fence = (tokens, idx, options, env, self) => {
@@ -57,11 +79,6 @@ export function renderMarkdown(src: string): string {
 
 // Render [[slug]] cross-links
 export function renderKnowledgeMarkdown(src: string, onSlugClick?: (slug: string) => void): string {
-  // Unescape literal escape sequences that may come from serialized strings
-  const unescaped = src
-    .replace(/\\n/g, '\n')
-    .replace(/\\t/g, '\t')
-    .replace(/\\\\/g, '\\')
   void onSlugClick // handled by click delegation in component
-  return mdKnowledge.render(unescaped)
+  return mdKnowledge.render(src)
 }

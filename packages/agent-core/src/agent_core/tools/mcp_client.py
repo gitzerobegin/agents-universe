@@ -26,6 +26,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+# Byte caps for MCP image content blocks : ~7.5MB decoded.
+_MAX_IMAGE_BASE64 = 10_000_000
+_MAX_IMAGE_BYTES = 7_000_000
+# text content blocks had no cap — a chatty/malicious MCP server
+# could dump tens of MB straight into the LLM context. Mirrors the byte caps
+# on images and on api_request/web_fetch responses.
+_MAX_TEXT_CHARS = 1_000_000
+
 from .base import Tool, ToolContext
 from ._mcp_catalog import load_mcp_servers, sanitize_slug
 
@@ -68,6 +76,10 @@ def _validate_mcp_url(url: str, allowed_hosts: list[str] | None, allow_private: 
         try:
             from ._ssrf import validate_url as ssrf_validate_url
             ssrf_validate_url(url, allow_any_port=True)
+            # DNS-level check (SSRF_ENABLED gate): a hostname resolving to an
+            # internal address is invisible to the literal checks above.
+            from ._http import validate_outbound_url
+            validate_outbound_url(url)
         except Exception as exc:
             return f"SSRF check failed: {exc}"
 
@@ -211,6 +223,67 @@ class McpServerSession:
 
         raise ValueError(f"Unknown MCP transport: {transport!r}")
 
+    async def _resolve_final_url(self, url: str) -> tuple[str, dict[str, str]]:
+        """Follow the redirect chain manually, validating every hop .
+
+        follow_redirects=True let httpx follow redirects with NO re-validation
+        of the target (a compromised MCP server could 302 to an internal
+        address and escape the SSRF/private-IP checks) and forward custom auth
+        headers (X-API-Key) to arbitrary hosts. Each hop is validated with the
+        same policy as the original URL; cross-origin hops drop EVERY
+        sensitive header (mirroring httpx's own Authorization/Cookie
+        stripping, but covering all injected credential headers like
+        X-API-Key). Returns (final_url, headers) — the caller must connect
+        with the returned headers so a cross-origin final hop never receives
+        the configured credentials.
+        """
+        import httpx2
+        from urllib.parse import urljoin, urlsplit
+        from mcp.shared._httpx_utils import MCP_DEFAULT_TIMEOUT
+
+        allowed_hosts = [h.lower() for h in (self.cfg.get("allowed_hosts") or [])]
+        allow_private = bool(self.cfg.get("allow_private_network", False))
+        current = url
+        headers = dict(self._headers)
+        for _ in range(5):
+            try:
+                async with httpx2.AsyncClient(
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT),
+                    verify=self._ssl_verify,
+                ) as probe:
+                    resp = await probe.get(current)
+            except Exception as exc:
+                # Probe failures (405 on GET-only endpoints, TLS, etc.) must
+                # not break the real connect — return the last validated URL
+                # and let the SDK surface the actual error. Any redirects we
+                # did follow were validated; anything we didn't follow will
+                # fail closed because the real client uses follow_redirects=False.
+                _log.debug("MCP redirect probe for %r failed: %s", current, exc)
+                return current, headers
+            if resp.status_code not in (301, 302, 303, 307, 308):
+                return current, headers
+            location = resp.headers.get("location")
+            if not location:
+                return current, headers
+            next_url = urljoin(current, location)
+            error = _validate_mcp_url(next_url, allowed_hosts, allow_private)
+            if error:
+                raise McpConnectError(
+                    f"MCP server {self.slug!r}: redirect to {next_url!r} blocked ({error})"
+                )
+            if urlsplit(next_url).netloc.lower() != urlsplit(current).netloc.lower():
+                # Strip ALL sensitive headers before the next hop is probed —
+                # httpx's built-in stripping covers only Authorization/Cookie,
+                # while auth here can also ride in X-API-Key and friends.
+                headers = {
+                    k: v for k, v in headers.items() if not _is_sensitive_header(k)
+                }
+            current = next_url
+        _log.warning("MCP server %r: redirect chain exceeded 5 hops, connecting to last URL", self.slug)
+        return current, headers
+
     async def _connect_streamable_http(self, url: str) -> None:
         import httpx2
         from mcp.client.streamable_http import streamable_http_client
@@ -218,13 +291,15 @@ class McpServerSession:
         from mcp.shared._httpx_utils import MCP_DEFAULT_TIMEOUT, MCP_DEFAULT_SSE_READ_TIMEOUT
 
         self._transport_used = "streamable_http"
-        # Use MCP SDK-appropriate timeouts (30s connect/pool, 300s read for SSE
-        # streams) and follow_redirects=True.  The SDK's streamable_http_client
-        # does NOT close a client it didn't create, so we must wrap it in an
-        # async with to avoid leaking the connection pool.
+        # pre-follow the redirect chain with per-hop validation, then
+        # connect with follow_redirects=False so any un-validated 3xx fails.
+        # _resolve_final_url also returns the headers to use: cross-origin
+        # hops strip the sensitive ones so credentials never leave the
+        # configured origin.
+        url, connect_headers = await self._resolve_final_url(url)
         async with httpx2.AsyncClient(
-            headers=self._headers,
-            follow_redirects=True,
+            headers=connect_headers,
+            follow_redirects=False,
             timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
             verify=self._ssl_verify,
         ) as http_client:
@@ -241,18 +316,22 @@ class McpServerSession:
         from mcp import ClientSession
 
         self._transport_used = "sse"
+        # same redirect policy as streamable_http — pre-validate the
+        # chain, then connect without auto-following. Use the returned
+        # (cross-origin-stripped) headers, not self._headers.
+        url, connect_headers = await self._resolve_final_url(url)
         # sse_client uses create_mcp_http_client internally (correct timeouts,
         # follow_redirects).  When ssl_verify is disabled, inject a custom
         # factory so the same setting applies to SSE connections.
-        kwargs: dict[str, Any] = {"headers": self._headers}
+        kwargs: dict[str, Any] = {"headers": connect_headers}
         if not self._ssl_verify:
             import httpx2
             from mcp.shared._httpx_utils import MCP_DEFAULT_TIMEOUT, MCP_DEFAULT_SSE_READ_TIMEOUT
 
             def _factory() -> httpx2.AsyncClient:
                 return httpx2.AsyncClient(
-                    headers=self._headers,
-                    follow_redirects=True,
+                    headers=connect_headers,
+                    follow_redirects=False,
                     timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
                     verify=False,
                 )
@@ -586,11 +665,22 @@ class McpProxyTool(Tool):
 
         text_parts: list[str] = []
         images: list[dict] = []
+        text_chars = 0
 
         for block in content_blocks:
             block_type = getattr(block, "type", None)
             if block_type == "text":
-                text_parts.append(getattr(block, "text", ""))
+                # cap accumulated text (see _MAX_TEXT_CHARS).
+                part = getattr(block, "text", "")
+                remaining = _MAX_TEXT_CHARS - text_chars
+                if remaining <= 0:
+                    continue
+                if len(part) > remaining:
+                    text_parts.append(part[:remaining] + "\n…[truncated: MCP text content too large]")
+                    text_chars = _MAX_TEXT_CHARS
+                else:
+                    text_parts.append(part)
+                    text_chars += len(part)
             elif block_type == "image":
                 img = self._save_image(block, context)
                 if img:
@@ -617,12 +707,28 @@ class McpProxyTool(Tool):
             mime_type = getattr(block, "mime_type", "image/png")
             ext = mime_type.split("/")[-1].split(";")[0] or "png"
 
+            # Byte-level cap BEFORE decoding: a huge or malicious image block
+            # must not exhaust memory or project disk (mirrors the 5MB cap in
+            # api_request.
+            if len(data) > _MAX_IMAGE_BASE64:
+                _log.warning(
+                    "MCP image from %s too large: %d base64 chars, skipping",
+                    self._server_name, len(data),
+                )
+                return None
+
             media_dir = Path(context.conversation_media_dir)
             media_dir.mkdir(parents=True, exist_ok=True)
             filename = f"mcp_{uuid.uuid4().hex[:8]}.{ext}"
             output_path = media_dir / filename
 
-            raw = base64.b64decode(data)
+            raw = base64.b64decode(data, validate=True)
+            if len(raw) > _MAX_IMAGE_BYTES:
+                _log.warning(
+                    "MCP image from %s too large: %d bytes, skipping",
+                    self._server_name, len(raw),
+                )
+                return None
             output_path.write_bytes(raw)
 
             url = f"/api/media/{context.project_id}/{context.conversation_id}/{filename}"

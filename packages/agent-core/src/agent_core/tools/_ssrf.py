@@ -22,7 +22,10 @@ _METADATA_IPS = frozenset({
 
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 
-_ALLOWED_PORTS = frozenset({80, 443, 8080, 8443, 8000, 3000, 5000, 9090})
+# Frontend dev servers (Vite 5173/4173/5174, others) are legitimate targets
+# for browser/web_fetch tools even with SSRF_ENABLED=false — without them in
+# the allowlist an agent can never open its own dev frontend.
+_ALLOWED_PORTS = frozenset({80, 443, 8080, 8443, 8000, 3000, 5000, 9090, 5173, 4173, 5174})
 
 _MAX_REDIRECTS = 5
 
@@ -93,8 +96,14 @@ def validate_url(url: str, *, allow_any_port: bool = False) -> None:
     except ValueError:
         pass  # Not an IP literal (it's a hostname) — will be resolved later
 
-    # Port check
-    port = parsed.port
+    # Port check — `parsed.port` raises ValueError on non-numeric
+    # or out-of-range ports ("http://h:abc/", "http://h:99999/"); callers
+    # catch SSRFError only, so the error escaped the tool and surfaced as a
+    # cryptic exception string. Normalize to the structured error.
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SSRFError(f"Invalid port in URL: {exc}") from exc
     if port is not None and not allow_any_port and port not in _ALLOWED_PORTS:
         raise SSRFError(f"Blocked port: {port} (allowed: {sorted(_ALLOWED_PORTS)})")
 

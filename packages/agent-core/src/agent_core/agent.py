@@ -14,7 +14,19 @@ from typing import Any
 def _json_default(obj: Any) -> Any:
     if isinstance(obj, (datetime, date)):
         return obj.isoformat()
-    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+    if isinstance(obj, bytes):
+        try:
+            return obj.decode("utf-8")
+        except UnicodeDecodeError:
+            return f"<bytes length={len(obj)}>"
+    if isinstance(obj, (set, frozenset)):
+        return sorted(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    # Last resort: MCP-injected tools may return arbitrary objects. Keep the
+    # turn alive with a text rendering instead of letting TypeError escape the
+    # tool-loop try/except (the _dumps call sits outside it).
+    return str(obj)
 
 
 def _dumps(obj: Any) -> str:
@@ -139,6 +151,11 @@ class Agent:
         self._turn = 0
         self._current_task_id: str | None = None
         self._prompt_dirty = False
+        # _prompt_dirty is a shared boolean — with parallel tasks
+        # task A's change marks it, task B's next iteration consumes and
+        # clears it, so A's prompt never rebuilds. _prompt_revision makes
+        # each loop rebuild independently (see _mark_prompt_dirty).
+        self._prompt_revision = 0
         self._static_prompt_cache: str | None = None
         self._provider_cache: dict[str, LLMProvider] = {}
         self._task_plan: list[dict] | None = None  # Live task status tracking
@@ -164,6 +181,19 @@ class Agent:
             self._tools[name] = tool
             self._tool_ctx.register_tool(tool)
 
+    async def close(self) -> None:
+        """Release provider HTTP clients and cached connections.
+
+        Safe to call multiple times. Must be awaited after run() completes so
+        per-message Agent instances don't leak httpx.AsyncClient connections.
+        """
+        for provider in self._provider_cache.values():
+            try:
+                await provider.close()
+            except Exception:
+                pass
+        self._provider_cache.clear()
+
     def _get_provider(self, config_id: str) -> LLMProvider:
         """Instantiate (or retrieve cached) LLM provider for a given config_id."""
         model_cfg = self._tier_models.get(config_id)
@@ -186,6 +216,44 @@ class Agent:
         return provider
 
     @staticmethod
+    def _merge_tool_args(existing: str, delta: str) -> str:
+        """Merge streaming tool-call argument fragments.
+
+        OpenAI-style providers split one JSON document across chunks (plain
+        string concatenation is correct); Gemini sends per-chunk incremental
+        field dicts, so naive concatenation yields invalid JSON like
+        ``{"a":1}{"b":2}``. Concatenation wins whenever the combined text is
+        already a single valid JSON document — the dict merge is tried only
+        when concatenation does not parse (so a fragment split that happens to
+        land on a JSON boundary never changes the argument semantics). The
+        result is capped at _MAX_TOOL_ARGS_CHARS.
+        """
+        if not delta:
+            return existing
+        if not existing:
+            return delta
+        combined = existing + delta
+        try:
+            json.loads(combined)
+            result = combined
+        except (json.JSONDecodeError, TypeError, ValueError):
+            try:
+                base = json.loads(existing)
+                add = json.loads(delta)
+                if isinstance(base, dict) and isinstance(add, dict):
+                    merged = dict(base)
+                    merged.update(add)
+                    result = json.dumps(merged, ensure_ascii=False)
+                else:
+                    result = combined
+            except (json.JSONDecodeError, TypeError, ValueError):
+                result = combined
+        if len(result) > _MAX_TOOL_ARGS_CHARS:
+            _log.warning("Tool call arguments exceeded %d chars; truncating", _MAX_TOOL_ARGS_CHARS)
+            result = result[:_MAX_TOOL_ARGS_CHARS]
+        return result
+
+    @staticmethod
     def _accumulate_tool_delta(buffer: dict, delta: dict) -> None:
         """Accumulate a streaming tool-call delta chunk into the buffer keyed by index."""
         idx = delta.get("index", 0)
@@ -198,7 +266,9 @@ class Agent:
         fn = delta.get("function", {})
         if fn.get("name"):
             tc["function"]["name"] = fn["name"]
-        tc["function"]["arguments"] = tc["function"].get("arguments", "") + fn.get("arguments", "")
+        tc["function"]["arguments"] = Agent._merge_tool_args(
+            tc["function"].get("arguments", ""), fn.get("arguments", "")
+        )
 
     @staticmethod
     def _drop_orphan_tool_messages(messages: list[Message]) -> list[Message]:
@@ -206,7 +276,10 @@ class Agent:
 
         Interrupted runs or history slicing can leave a tool result without its
         preceding assistant tool_calls message; OpenAI-compatible providers
-        reject that combination with a 400. Assistant messages are kept intact.
+        reject that combination with a 400. A dangling assistant tool_calls at
+        the tail (its tool results never arrived) is equally rejected, so it
+        is dropped too. Mid-history pairs are kept — the loop always appends a
+        tool result immediately after the assistant message that requested it.
         """
         pending: set[str] = set()
         cleaned: list[Message] = []
@@ -224,6 +297,12 @@ class Agent:
                     continue
                 pending.discard(message.tool_call_id)
             cleaned.append(message)
+        while cleaned and cleaned[-1].role == "assistant" and cleaned[-1].tool_calls:
+            _log.warning(
+                "Dropping dangling assistant tool_calls message (tool_calls=%s)",
+                [str(c.get("id")) for c in cleaned[-1].tool_calls],
+            )
+            cleaned.pop()
         return cleaned
 
     @staticmethod
@@ -396,9 +475,21 @@ class Agent:
                 + sum(estimate_history_tokens([Message(role="system", content=f"{t.name}\n{t.description}\n{t.parameters}")]) for t in tool_defs)
                 + self._config.max_tokens
             )
-            available_budget = max(comp_provider.context_window - reserved_context, 1)
-            async with _asyncio.timeout(30):
-                history = await compress_history(history, available_budget, comp_provider)
+            available_budget = comp_provider.context_window - reserved_context
+            if available_budget <= 0:
+                # The reserved content (system + user + tools + max_tokens)
+                # already overflows the window — compression has no room to
+                # help (its summary + recent tail would also overflow) and
+                # `max(budget, 1)` would force-compress on every turn with a
+                # threshold of 0, failing pointlessly. Skip it; the provider's
+                # context_exceeded handling takes over .
+                _log.warning(
+                    "agent.run: skip compression — reserved context (%d) exceeds window (%d)",
+                    reserved_context, comp_provider.context_window,
+                )
+            else:
+                async with _asyncio.timeout(30):
+                    history = await compress_history(history, available_budget, comp_provider)
         except TimeoutError:
             _log.warning("History compression timed out, keeping recent messages only")
             await session.emit("warning", message="History compression timed out, keeping recent messages only")
@@ -406,7 +497,13 @@ class Agent:
             if len(history) > RECENT_TURNS_KEEP:
                 system_msgs = [m for m in history if m.role == "system"]
                 trimmed = history[-RECENT_TURNS_KEEP:]
-                while trimmed and trimmed[0].role == "tool":
+                # Same pair-wise pop as compressor.split_early_recent: a tool
+                # message must not lead the request, and an assistant tool_calls
+                # must not dangle without its tool results (provider 400).
+                while trimmed and (
+                    trimmed[0].role == "tool"
+                    or (trimmed[0].role == "assistant" and trimmed[0].tool_calls)
+                ):
                     trimmed.pop(0)
                 history = system_msgs + trimmed
         except Exception as e:
@@ -426,6 +523,18 @@ class Agent:
         _log.info("agent.run: step8 _run_loop start, provider=%s", provider_key)
         await self._run_loop(messages, tool_defs, provider, session, config_id)
         _log.info("agent.run: step8 _run_loop done")
+
+    def _mark_prompt_dirty(self) -> None:
+        """Record that the system prompt must be rebuilt before the next turn.
+
+        _prompt_dirty alone was a shared boolean — with parallel
+        tasks, task A's knowledge change set it, task B's next iteration saw
+        the flag, rebuilt B's prompt and cleared it, so A's prompt never
+        refreshed (random, schedule-dependent staleness). The monotonic
+        revision lets every loop rebuild independently.
+        """
+        self._prompt_dirty = True
+        self._prompt_revision += 1
 
     def _build_system_prompt(self) -> str:
         """Build the full system prompt with cached static portion + dynamic parts."""
@@ -598,6 +707,9 @@ class Agent:
         max_pause_continuations = 3
         pause_count = 0
         emitted_end = False
+        # per-loop prompt revision — each loop tracks its own last
+        # build; a change by ANY parallel task bumps the shared revision.
+        prompt_revision = self._prompt_revision
 
         try:
             for iteration in range(max_iterations):
@@ -611,9 +723,9 @@ class Agent:
                     emitted_end = True
                     break
 
-                if self._prompt_dirty:
+                if self._prompt_revision != prompt_revision:
                     messages[0] = Message(role="system", content=self._build_system_prompt())
-                    self._prompt_dirty = False
+                    prompt_revision = self._prompt_revision
 
                 # Stream the response
                 full_text = ""
@@ -654,12 +766,7 @@ class Agent:
                                 preparing_emitted.add(idx)
                                 await session.emit("tool_call_preparing", tool=tc["function"]["name"], call_id=tc["id"])
                             current_args = tc["function"].get("arguments", "")
-                            extra_args = fn.get("arguments", "")
-                            if len(current_args) + len(extra_args) <= _MAX_TOOL_ARGS_CHARS:
-                                tc["function"]["arguments"] = current_args + extra_args
-                            elif len(current_args) < _MAX_TOOL_ARGS_CHARS:
-                                _log.warning("Tool call arguments exceeded %d chars; truncating", _MAX_TOOL_ARGS_CHARS)
-                                tc["function"]["arguments"] = current_args + extra_args[: _MAX_TOOL_ARGS_CHARS - len(current_args)]
+                            tc["function"]["arguments"] = self._merge_tool_args(current_args, fn.get("arguments", ""))
 
                         if chunk.stop_reason:
                             stop_reason = chunk.stop_reason
@@ -831,23 +938,26 @@ class Agent:
 
                     if tool_name == "knowledge_rw" and self._project_context:
                         op = args.get("operation")
-                        if op == "write":
+                        if op == "write" and not result.get("error"):
                             from .knowledge.loader import update_context_file
                             slug = args.get("slug", "")
                             content = args.get("content", "")
                             if slug and content:
                                 update_context_file(self._project_context, slug, content)
                                 self._invalidate_static_cache()
-                                self._prompt_dirty = True
+                                self._mark_prompt_dirty()
                                 await session.emit("knowledge_updated")
-                        elif op in ("load", "unload", "refresh"):
-                            self._prompt_dirty = True
+                        elif op in ("load", "unload", "refresh", "delete", "purge"):
+                            # delete/purge remove files or index rows — the
+                            # prompt's knowledge listing must be rebuilt or the
+                            # agent keeps reasoning about deleted files.
+                            self._mark_prompt_dirty()
 
                     if tool_name == "memory_rw":
                         op = args.get("operation")
                         if op in ("save", "update", "archive"):
                             self._invalidate_static_cache()
-                            self._prompt_dirty = True
+                            self._mark_prompt_dirty()
 
                     messages.append(Message(
                         role="tool",
@@ -904,6 +1014,34 @@ class Agent:
         if progress:
             await session.emit("task_progress", task_id=task_id, **progress)
 
+    async def _emit_task_stream_end(
+        self,
+        session: ConversationSession,
+        task_tool_ctx: ToolContext,
+        task_id: str,
+    ) -> None:
+        """Close the task's stream on the frontend after a failure/abort path.
+
+        _run_task_loop emits stream_end on its normal return paths, but
+        timeout / API-error / refusal bypass them — and the frontend
+        only stops the per-task typing indicator on stream_end, not on
+        task_failed. When the failure happened before _run_task_loop opened
+        its stream (no message_id yet), nothing was ever started — emit
+        nothing instead of a stream_end with message_id=None.
+        """
+        message_id = getattr(task_tool_ctx, "current_message_id", None)
+        if message_id is None:
+            return
+        try:
+            await session.emit(
+                "stream_end",
+                message_id=message_id,
+                total_tokens=session.tokens_used,
+                task_id=task_id,
+            )
+        except Exception:
+            _log.debug("stream_end emit failed after task failure", exc_info=True)
+
     async def _run_task_mode(
         self,
         plan_args: dict,
@@ -922,8 +1060,6 @@ class Agent:
 
         Returns summary string.
         """
-        from .knowledge.loader import unload_by_task
-
         tasks = self._normalize_task_plan(plan_args.get("tasks", []))
         await session.emit("task_plan_created", tasks=tasks)
 
@@ -937,7 +1073,7 @@ class Agent:
             }
             for t in tasks
         ]
-        self._prompt_dirty = True
+        self._mark_prompt_dirty()
 
         if not tasks:
             summary = "No tasks to execute."
@@ -980,7 +1116,7 @@ class Agent:
                         tp["status"] = "skipped"
                         tp["error"] = "Skipped: dependency failed"
                         break
-                self._prompt_dirty = True
+                self._mark_prompt_dirty()
                 await session.emit("task_failed", task_id=dep_tid, error="Skipped: dependency failed")
                 task_results[dep_tid] = f"[SKIPPED] {task_map[dep_tid]['title']}"
                 await _cascade_skip(dep_tid)
@@ -1013,10 +1149,29 @@ class Agent:
                             tp["error"] = "Aborted"
                             break
                     return
-                result = await self._execute_single_task(
-                    task_map[task_id], provider, session, messages,
-                    tool_defs, provider_key, plan_tool_id,
-                )
+                try:
+                    result = await self._execute_single_task(
+                        task_map[task_id], provider, session, messages,
+                        tool_defs, provider_key, plan_tool_id,
+                    )
+                except Exception as e:
+                    # A crash must not leave the task stuck at "running" with
+                    # its dependents forever undispatchable (gather with
+                    # return_exceptions=True would silently swallow it).
+                    _log.error("Task %s crashed: %s", task_id, e, exc_info=True)
+                    for tp in self._task_plan:
+                        if tp["id"] == task_id:
+                            tp["status"] = "failed"
+                            tp["error"] = f"Execution error: {e}"[:500]
+                            break
+                    self._mark_prompt_dirty()
+                    await session.emit("task_failed", task_id=task_id, error=f"Execution error: {e}"[:500])
+                    failed.add(task_id)
+                    task_results[task_id] = f"[FAILED] {task_map[task_id]['title']}"
+                    await _cascade_skip(task_id)
+                    if not session.is_aborted():
+                        await _dispatch_ready()
+                    return
 
             status = result["status"]
             task_results[task_id] = result["summary"]
@@ -1080,6 +1235,8 @@ class Agent:
         plan_tool_id: str,
     ) -> dict:
         """Execute one planned task. Returns {task_id, status, summary}."""
+        from .knowledge.loader import unload_by_task
+
         task_id = task["id"]
         self._turn += 1
         turn = self._turn
@@ -1091,7 +1248,7 @@ class Agent:
             if tp["id"] == task_id:
                 tp["status"] = "running"
                 break
-        self._prompt_dirty = True
+        self._mark_prompt_dirty()
 
         progress = self._compute_task_progress(task_id)
         await session.emit(
@@ -1114,6 +1271,20 @@ class Agent:
             pending_task_tool_ids,
         )
 
+        async def _close_task_db() -> None:
+            """Release the per-task DB session copy_for_task created (if any).
+
+            The shared tool_db owned by the handler is closed there; per-task
+            sessions must be closed here so concurrent tasks don't leak
+            connection-pool slots.
+            """
+            _sess = task_tool_ctx.db_session
+            if _sess is not None and _sess is not self._tool_ctx.db_session:
+                try:
+                    await _sess.close()
+                except Exception:
+                    _log.debug("Failed to close per-task db session", exc_info=True)
+
         try:
             async with asyncio.timeout(300):
                 full_text = await self._run_task_loop(
@@ -1123,35 +1294,69 @@ class Agent:
         except TimeoutError:
             error_text = "Task timed out (5 min)"
             await session.emit("task_failed", task_id=task_id, error=error_text)
+            await self._emit_task_stream_end(session, task_tool_ctx, task_id)
             for tp in self._task_plan:
                 if tp["id"] == task_id:
                     tp["status"] = "failed"
                     tp["error"] = error_text
                     break
-            self._prompt_dirty = True
+            self._mark_prompt_dirty()
             await self._emit_task_progress(session, task_id)
             if self._project_context:
                 unloaded = unload_by_task(self._project_context, task_id)
                 if unloaded:
                     await session.emit("knowledge_dynamic_unload", slugs=unloaded, reason="task_end")
-                    self._prompt_dirty = True
+                    self._mark_prompt_dirty()
             return {"task_id": task_id, "status": "failed", "summary": f"[TIMEOUT] {task['title']}"}
         except Exception as e:
             error_text = str(e)[:500]
             await session.emit("task_failed", task_id=task_id, error=error_text)
+            await self._emit_task_stream_end(session, task_tool_ctx, task_id)
             for tp in self._task_plan:
                 if tp["id"] == task_id:
                     tp["status"] = "failed"
                     tp["error"] = error_text
                     break
-            self._prompt_dirty = True
+            self._mark_prompt_dirty()
             await self._emit_task_progress(session, task_id)
             if self._project_context:
                 unloaded = unload_by_task(self._project_context, task_id)
                 if unloaded:
                     await session.emit("knowledge_dynamic_unload", slugs=unloaded, reason="task_end")
-                    self._prompt_dirty = True
+                    self._mark_prompt_dirty()
             return {"task_id": task_id, "status": "failed", "summary": f"[ERROR] {task['title']}: {e}"}
+        finally:
+            await _close_task_db()
+
+        # Success path (no exception raised in the try above): the finally
+        # branch already ran, but the per-task session must also be closed
+        # when the loop finished cleanly — this line is reached for both the
+        # aborted and completed cases below.
+        await _close_task_db()
+
+        # An abort that fired mid-loop must not report the in-flight task as
+        # completed — _run_task_mode's abort block marks the remaining pending
+        # tasks "skipped", so keep the same semantics here. Otherwise this
+        # task's completion event gets persisted and its result shows as done.
+        # No stream_end here: _run_task_loop emits it on its normal return
+        # paths (the abort break included) — a second emit with the same
+        # message_id would finalize the frontend stream twice.
+        if session.is_aborted():
+            error_text = "Aborted"
+            await session.emit("task_failed", task_id=task_id, error=error_text)
+            for tp in self._task_plan:
+                if tp["id"] == task_id:
+                    tp["status"] = "skipped"
+                    tp["error"] = error_text
+                    break
+            self._mark_prompt_dirty()
+            await self._emit_task_progress(session, task_id)
+            if self._project_context:
+                unloaded = unload_by_task(self._project_context, task_id)
+                if unloaded:
+                    await session.emit("knowledge_dynamic_unload", slugs=unloaded, reason="task_end")
+                    self._mark_prompt_dirty()
+            return {"task_id": task_id, "status": "skipped", "summary": f"[ABORTED] {task['title']}"}
 
         # Success
         await session.emit("task_completed", task_id=task_id, summary=full_text[:500])
@@ -1160,7 +1365,7 @@ class Agent:
                 tp["status"] = "completed"
                 tp["summary"] = full_text[:500]
                 break
-        self._prompt_dirty = True
+        self._mark_prompt_dirty()
 
         # Emit updated progress after task status change
         await self._emit_task_progress(session, task_id)
@@ -1170,7 +1375,7 @@ class Agent:
             unloaded = unload_by_task(self._project_context, task_id)
             if unloaded:
                 await session.emit("knowledge_dynamic_unload", slugs=unloaded, reason="task_end")
-                self._prompt_dirty = True
+                self._mark_prompt_dirty()
 
         return {"task_id": task_id, "status": "completed", "summary": f"[DONE] {task['title']}: {full_text[:200]}"}
 
@@ -1194,15 +1399,25 @@ class Agent:
         max_pause_continuations = 3
         pause_count = 0
         message_id = session.new_message()
+        # failure paths below _run_task_loop (timeout, API error,
+        # refusal) must still close the stream on the frontend — task_failed
+        # alone leaves the typing indicator stuck. Expose the id on the
+        # per-task context so _run_task can emit stream_end from its except
+        # branches (task_tool_ctx is a per-task shallow copy; no cross-task
+        # clobbering).
+        task_tool_ctx.current_message_id = message_id
         full_text = ""
+        # per-loop prompt revision (see _run_loop) — parallel tasks
+        # each rebuild their own system prompt on the shared revision bump.
+        prompt_revision = self._prompt_revision
 
         for _ in range(max_iterations):
             if session.is_aborted():
                 break
 
-            if self._prompt_dirty:
+            if self._prompt_revision != prompt_revision:
                 messages[0] = Message(role="system", content=self._build_system_prompt())
-                self._prompt_dirty = False
+                prompt_revision = self._prompt_revision
 
             full_text = ""
             tool_calls_buffer: dict[int, dict] = {}
@@ -1356,16 +1571,16 @@ class Agent:
                         if slug and content:
                             update_context_file(self._project_context, slug, content)
                             self._invalidate_static_cache()
-                            self._prompt_dirty = True
+                            self._mark_prompt_dirty()
                             await session.emit("knowledge_updated")
-                    elif op in ("load", "unload", "refresh"):
-                        self._prompt_dirty = True
+                    elif op in ("load", "unload", "refresh", "delete", "purge"):
+                        self._mark_prompt_dirty()
 
                 if tool_name == "memory_rw":
                     op = args.get("operation")
                     if op in ("save", "update", "archive"):
                         self._invalidate_static_cache()
-                        self._prompt_dirty = True
+                        self._mark_prompt_dirty()
 
                 messages.append(Message(
                     role="tool",

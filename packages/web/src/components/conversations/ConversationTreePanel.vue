@@ -5,6 +5,7 @@
       <button class="conv-tree-new-btn" title="新建对话" @click="emit('new-conversation')">+</button>
     </div>
 
+    <div v-if="error" class="conv-tree-error">{{ error }}</div>
     <div v-if="!conversations.length" class="conv-tree-empty">暂无对话</div>
     <div v-else class="conv-tree-list">
       <ConversationTreeItem
@@ -27,6 +28,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useConversationStore } from '@/stores/conversation'
 import { conversationsApi } from '@/api/conversations'
+import { closeConnection } from '@/composables/useWebSocket'
 import { mapDbTasks } from '@/stores/conversation'
 import type { ConversationItem, AgentTask } from '@/types'
 import ConversationTreeItem from './ConversationTreeItem.vue'
@@ -40,13 +42,23 @@ const expandedIds = reactive(new Set<string>())
 const taskCache = reactive(new Map<string, AgentTask[]>())
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
+const error = ref<string | null>(null)
+
+// Seq guard: a stale response for a previous project/agent must not
+// overwrite the current list (the 5s poll + watch both fire overlapping loads).
+let loadSeq = 0
 
 async function load() {
   if (!props.projectId || !props.agentSlug) return
+  const seq = ++loadSeq
   try {
     const list = await conversationsApi.list(props.projectId, props.agentSlug)
+    if (seq !== loadSeq) return
     conversations.value = list
+    error.value = null
   } catch (e) {
+    if (seq !== loadSeq) return
+    error.value = e instanceof Error ? e.message : '加载会话列表失败'
     console.error('Failed to load conversations', e)
   }
 }
@@ -65,6 +77,7 @@ async function selectConversation(conv: ConversationItem) {
       taskCache.set(conv.conversation_id, mapDbTasks(tasks))
     }
   } catch (e) {
+    error.value = e instanceof Error ? e.message : '加载会话失败'
     console.error('Failed to load conversation', e)
   }
 }
@@ -93,8 +106,15 @@ async function deleteConversation(id: string) {
   try {
     await conversationsApi.delete(id)
     conversations.value = conversations.value.filter((c) => c.conversation_id !== id)
+    // Tear down the client-side session for the deleted conversation: close
+    // its WS connection (background connections stay open on switch — a
+    // deleted conversation must not keep one alive) and drop its runtime
+    // (messages, streaming state, localStorage draft).
+    closeConnection(id)
+    convStore.removeRuntime(id)
     if (convStore.conversationId === id) convStore.reset()
   } catch (e) {
+    error.value = e instanceof Error ? e.message : '删除会话失败'
     console.error('Failed to delete conversation', e)
   }
 }
@@ -117,3 +137,12 @@ onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
 })
 </script>
+
+<style scoped>
+.conv-tree-error {
+  font-size: 0.78rem;
+  color: var(--color-danger, #e53e3e);
+  padding: 0.5rem 0.75rem;
+  text-align: center;
+}
+</style>

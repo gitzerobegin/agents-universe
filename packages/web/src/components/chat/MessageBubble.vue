@@ -5,7 +5,10 @@
       <span v-if="message.role === 'assistant'" class="message-avatar-dot" />
       <span class="message-role">{{ roleLabel }}</span>
       <span v-if="message.modelTier" class="model-tier-badge">{{ message.modelTier }}</span>
-      <span class="message-time">{{ relativeTime(new Date(message.timestamp).toISOString()) }}</span>
+      <!-- new Date(ts).toISOString() threw RangeError on invalid/
+      missing timestamps (locally recovered messages can lack one) and broke
+      the whole message tree. relativeTime already guards null/invalid. -->
+      <span class="message-time">{{ relativeTime(message.timestamp) }}</span>
     </div>
 
     <!-- Task plan (from plan_task tool call output) -->
@@ -48,10 +51,6 @@
           class="message-image"
           @error="($event.target as HTMLImageElement).classList.add('image-broken')"
         />
-        <div v-if="false" class="image-placeholder">
-          <ImageOff :size="24" />
-          <span>{{ img.alt || '图片' }}</span>
-        </div>
       </div>
     </div>
 
@@ -98,7 +97,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, onUnmounted } from 'vue'
 import { FileText } from 'lucide-vue-next'
 import { renderMarkdown } from '@/utils/markdown'
 import { relativeTime } from '@/utils/time'
@@ -163,7 +162,10 @@ const renderedContent = computed(() => {
 })
 
 const mermaidBlocks = computed(() => {
-  const matches = [...props.message.content.matchAll(/```\s*mermaid\s*\r?\n([\s\S]*?)```/gi)]
+  // (?:```|$) — an aborted stream can end INSIDE the mermaid fence; the
+  // unclosed block is stripped from renderedContent above and must still be
+  // extracted here, or the diagram silently vanishes from the message.
+  const matches = [...props.message.content.matchAll(/```\s*mermaid\s*\r?\n([\s\S]*?)(?:```|$)/gi)]
   return matches.map((m) => m[1].trim())
 })
 
@@ -236,4 +238,13 @@ function stopDrag() {
   window.removeEventListener('mousemove', onDrag)
   window.removeEventListener('mouseup', stopDrag)
 }
+
+// If the component unmounts mid-drag (e.g. conversation switch), the window
+// listeners would otherwise stay registered forever, keeping a dead handler
+// alive and mutating detached state on every mouse move.
+onUnmounted(() => {
+  dragging = false
+  window.removeEventListener('mousemove', onDrag)
+  window.removeEventListener('mouseup', stopDrag)
+})
 </script>

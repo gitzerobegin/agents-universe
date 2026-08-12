@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.database import get_db
@@ -16,7 +17,9 @@ VALID_PROVIDERS = {"anthropic", "openai", "azure_openai", "google_gemini"}
 
 
 class ModelConfigUpsert(BaseModel):
-    model_id: str
+    # unbounded model_id overran the model_id column String(200)
+    # with a DataError on MSSQL — bound to the column width.
+    model_id: str = Field(..., max_length=200)
 
 
 @router.get("")
@@ -85,7 +88,14 @@ async def upsert_model_config(
         )
         db.add(row)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # Concurrent PUTs for a missing row both pass the None branch above
+        # (with_for_update() locks only existing rows) — the loser violates
+        # uq_user_tier_model on commit.
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Model config already exists (concurrent creation)")
     return {"provider": provider, "model_id": body.model_id.strip()}
 
 

@@ -56,7 +56,11 @@ class KnowledgeMetadata(Base):
     __table_args__ = (
         Index("ix_knowledge_level_project", "project_id", "knowledge_level"),
         Index("ix_knowledge_parent", "parent_slug"),
-        Index("ix_knowledge_project_slug", "project_id", "slug"),
+        # unique — concurrent index_directory/reindex_one INSERT
+        # races otherwise silently duplicate (project_id, slug) rows, and
+        # downstream scalar_one_or_none() reads (reindex_one, purge_residue)
+        # then raise MultipleResultsFound.
+        Index("ix_knowledge_project_slug", "project_id", "slug", unique=True),
         Index("ix_knowledge_project_depth", "project_id", "depth"),
     )
 

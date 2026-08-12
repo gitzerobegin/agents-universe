@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_core.agent import Agent, AgentConfig
-from agent_core.session import ConversationSession
+from agent_core.session import ConversationSession, SessionEvent
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────
@@ -436,3 +436,59 @@ async def test_partial_failure_independent_task_continues():
     assert statuses["Task b"] == "completed", (
         f"B should complete even though A failed, got {statuses['Task b']}"
     )
+
+
+# ---------------------------------------------------------------------------
+# ConversationSession.close() — queue-full drain keeps the stream content
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_close_on_full_queue_keeps_stream_deltas_and_end():
+    """When the event queue is full at close(), the drain must preserve the
+    stream content (stream_delta + the final stream_end) so the handler still
+    persists the assistant message with its text — only UI-only events are
+    dropped. The sentinel must still fit so forward_events() can exit."""
+    session = ConversationSession(conversation_id="c", project_id="p", user_id="u")
+    queue = session._event_queue
+    # Fill the queue: UI-only events first, then the message stream.
+    for i in range(queue.maxsize - 3):
+        queue.put_nowait(SessionEvent(type="token_update", data={"i": i}))
+    queue.put_nowait(SessionEvent(type="stream_delta", data={"delta": "hello "}))
+    queue.put_nowait(SessionEvent(type="stream_delta", data={"delta": "world"}))
+    queue.put_nowait(SessionEvent(type="stream_end", data={"message_id": "m1"}))
+    assert queue.full()
+
+    await session.close()
+
+    drained: list[SessionEvent] = []
+    while not queue.empty():
+        drained.append(queue.get_nowait())
+
+    assert drained[-1] is None  # sentinel last — consumer can exit
+    types = [e.type for e in drained[:-1]]
+    assert types == ["stream_delta", "stream_delta", "stream_end"]
+    # The message text survives in order.
+    text = "".join(e.data["delta"] for e in drained[:-1] if e.type == "stream_delta")
+    assert text == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_close_keeps_content_when_queue_holds_only_stream_events():
+    """Worst case: every slot is a stream event — the tail (maxsize-1 events)
+    is kept so the sentinel still fits, and the final stream_end survives."""
+    session = ConversationSession(conversation_id="c", project_id="p", user_id="u")
+    queue = session._event_queue
+    for i in range(queue.maxsize - 1):
+        queue.put_nowait(SessionEvent(type="stream_delta", data={"delta": f"d{i}"}))
+    queue.put_nowait(SessionEvent(type="stream_end", data={"message_id": "m1"}))
+    assert queue.full()
+
+    await session.close()
+
+    drained: list[SessionEvent] = []
+    while not queue.empty():
+        drained.append(queue.get_nowait())
+    assert drained[-1] is None
+    assert drained[-2].type == "stream_end"
+    assert all(e.type == "stream_delta" for e in drained[:-2])

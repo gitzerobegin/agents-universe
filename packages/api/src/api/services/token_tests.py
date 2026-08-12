@@ -113,16 +113,20 @@ async def _resolve_atlassian_email(db, user_id: str, project_id: str | None, cfg
         from api.models.project_secret import ProjectSecret
         from api.services.token_vault import decrypt_project_secret
 
+        # Match both the legacy NULL environment and the normalized "" —
+        # .first() keeps a pre-normalization duplicate row from raising.
+        from sqlalchemy import or_
+
         ps_result = await db.execute(
             select(ProjectSecret).where(
                 ProjectSecret.project_id == project_id,
                 ProjectSecret.service_key == "jira:email",
-                ProjectSecret.environment.is_(None),
+                or_(ProjectSecret.environment.is_(None), ProjectSecret.environment == ""),
                 ProjectSecret.secret_name == "default",
                 ProjectSecret.is_active == True,  # noqa: E712
             )
         )
-        ps = ps_result.scalar_one_or_none()
+        ps = ps_result.scalars().first()
         if ps:
             return decrypt_project_secret(ps.encrypted_value, project_id)
     return None

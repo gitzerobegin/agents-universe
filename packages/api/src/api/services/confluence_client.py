@@ -26,6 +26,10 @@ class ConfluenceClient:
         self.api_token = api_token
         self.auth_type = auth_type or settings.atlassian_auth_type
         self.timeout = 30.0
+        # internal endpoints (Jira Server, Gitea, Confluence)
+        # frequently use self-signed certs; the verify flag was configured in
+        # settings but never passed to the per-call clients.
+        self.ssl_verify = settings.atlassian_ssl_verify
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -49,7 +53,7 @@ class ConfluenceClient:
         return f"{self.base_url}/wiki/rest/api"
 
     async def get_page(self, page_id: str, expand: str = "body.storage,version") -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(
                 f"{self._rest_base}/content/{page_id}",
                 headers=self._headers,
@@ -61,7 +65,7 @@ class ConfluenceClient:
     async def get_page_tree(self, root_page_id: str, max_pages: int = 100) -> list[dict]:
         pages = []
         start = 0
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             while len(pages) < max_pages:
                 resp = await client.get(
                     f"{self._rest_base}/content/search",

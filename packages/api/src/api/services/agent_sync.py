@@ -149,12 +149,20 @@ async def sync_agents_dir(
         # Global dir is expected to exist; nothing to manage if it does not.
         return [], []
 
-    # Remove managed rows whose definition files no longer exist.
+    # Remove managed rows whose definition file no longer exists. Matching on
+    # definition_path (not "not in synced") preserves rows whose file failed
+    # to parse this run — dropping them would NULL conversations.agent_id for
+    # a file that is still on disk.
     scope_q = select(Agent).where(
         Agent.project_id == project_id if project_id is not None else Agent.is_system == True  # noqa: E712
     )
-    if synced:
-        scope_q = scope_q.where(Agent.slug.notin_(synced))
+    if path.exists():
+        existing_files = {str(f) for f in path.glob("*.agent.md")}
+        if existing_files:
+            scope_q = scope_q.where(Agent.definition_path.notin_(existing_files))
+        # Dir exists but is empty: no definition files at all, so every
+        # managed row in this scope is stale. (NOT is_(None) — synced rows
+        # always carry a definition_path, so that filter would match nothing.)
     stale = (await session.execute(scope_q)).scalars().all()
 
     removed: list[str] = []
@@ -168,5 +176,11 @@ async def sync_agents_dir(
         removed.append(stale_agent.slug)
         log.info("Removed stale %s agent: %s", "project" if project_id else "system", stale_agent.slug)
 
-    await session.commit()
+    try:
+        await session.commit()
+    except Exception:
+        # A bad row (e.g. column over length) must not 500 the whole agents
+        # endpoint; roll back and report what was attempted.
+        await session.rollback()
+        log.exception("Failed to commit agent sync for %s", agents_dir)
     return synced, removed

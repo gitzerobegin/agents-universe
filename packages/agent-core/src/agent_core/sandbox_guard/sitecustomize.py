@@ -216,6 +216,29 @@ if _project_root:
         finally:
             _local.busy = False
 
+    def _from_socketpair(start_frame) -> bool:
+        # CPython's pure-Python socketpair fallback (Windows and any platform
+        # without native AF_UNIX socketpair) builds its two endpoints through
+        # ordinary socket.socket()/connect calls, so its audit events land in
+        # the socket block below. Exempting them is safe: the pair's endpoints
+        # connect only to each other (a loopback listener the process itself
+        # owns), so no network escape opens — and a direct
+        # socket.socket(AF_UNIX, ...) by user code has no socketpair frame on
+        # the stack and stays blocked. asyncio's event loop creates its
+        # self-pipe through socket.socketpair(), so this keeps `asyncio.run()`
+        # working inside the sandbox.
+        frame = start_frame
+        for _ in range(8):
+            if frame is None:
+                return False
+            if (
+                frame.f_code.co_name in ("_fallback_socketpair", "socketpair")
+                and frame.f_globals.get("__name__") == "socket"
+            ):
+                return True
+            frame = frame.f_back
+        return False
+
     def _dispatch(event: str, args: tuple) -> None:
         if event == "open":
             if not args:
@@ -258,6 +281,25 @@ if _project_root:
                     "sandbox; use the shell tool for external commands"
                 )
             return
+
+        if event in (
+            "socket.socket", "socket.__new__", "socket.connect", "socket.getaddrinfo",
+        ):
+            # No network access, enforced: a sandboxed script that connects to
+            # the deployment's Redis/MSSQL/API could read sessions or other
+            # secrets from inside the compose network. The socket constructor
+            # event is named socket.__new__ on Python 3.12 and was renamed to
+            # socket.socket in 3.13 — both are listed so every supported
+            # interpreter is covered (covers http.client, urllib, requests,
+            # raw ssl); connect/getaddrinfo close the direct-call gaps.
+            # socketpair's own internal socket()/connect calls are exempted
+            # (see _from_socketpair) so asyncio's self-pipe keeps working;
+            # getaddrinfo is never used by socketpair and stays blocked.
+            if event != "socket.getaddrinfo" and _from_socketpair(sys._getframe(2)):
+                return
+            raise PermissionError(
+                "[agent-guard] network access is blocked in the agent sandbox"
+            )
 
         if event == "import":
             name = args[0] if args else None

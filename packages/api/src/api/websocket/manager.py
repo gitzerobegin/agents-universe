@@ -35,6 +35,41 @@ class ConnectionManager:
         self._sessions: dict[str, Any] = {}  # ConversationSession keyed by conversation_id
         self._session_memories: dict[str, list[dict]] = {}  # Ephemeral session notes per conversation
         self._lock = asyncio.Lock()
+        self._claimed_turns: set[str] = set()  # conversations with an in-flight turn claim
+        self._turn_guard = asyncio.Lock()
+
+    async def claim_turn(self, conversation_id: str) -> bool:
+        """Atomically claim a conversation for a new agent turn.
+
+        register_session() only happens partway through _handle_message
+        (after history load), so two WebSocket connections sending within
+        that window would both pass is_session_active() and run concurrent
+        turns. The claim is taken when the message frame is received and
+        released when the turn ends (see release_turn).
+        """
+        async with self._turn_guard:
+            if conversation_id in self._claimed_turns:
+                return False
+            self._claimed_turns.add(conversation_id)
+            return True
+
+    def release_turn(self, conversation_id: str) -> None:
+        """Release a turn claim. Idempotent — safe on any turn end path."""
+        self._claimed_turns.discard(conversation_id)
+
+    def is_turn_active(self, conversation_id: str) -> bool:
+        """True while an agent turn runs on this conversation.
+
+        The turn claim is taken when the WS frame arrives, seconds before the
+        session is registered — REST endpoints (delete/compress) checking only
+        is_session_active() would see the conversation as idle in that window
+        and mutate it while the agent keeps writing into it.
+        """
+        return (
+            conversation_id in self._claimed_turns
+            or self.is_session_active(conversation_id)
+        )
+
 
     async def connect(self, conversation_id: str, ws: WebSocket) -> None:
         await ws.accept()
@@ -113,6 +148,19 @@ class ConnectionManager:
         for conv_id, sess in self._sessions.items():
             uid = getattr(sess, "user_id", None)
             if uid == user_id:
+                result.add(conv_id)
+        return result
+
+    def get_running_for_project(self, project_id: str) -> set[str]:
+        """Conversation IDs with active sessions whose project is *project_id*.
+
+        Used by project deletion: an in-flight agent session holds the
+        workspace open (tool calls, media dir, work dir); deleting underneath
+        it would make every subsequent tool call fail mid-turn.
+        """
+        result: set[str] = set()
+        for conv_id, sess in self._sessions.items():
+            if getattr(sess, "project_id", None) == project_id:
                 result.add(conv_id)
         return result
 

@@ -1,5 +1,5 @@
 <template>
-  <div class="selection-dialog" v-if="!submitted">
+  <div class="selection-dialog">
     <p v-if="title" class="selection-title">{{ title }}</p>
     <p class="selection-question">{{ question }}</p>
     <p v-if="secret" class="secret-notice">
@@ -52,17 +52,13 @@
 
     <div class="selection-actions">
       <button class="btn-cancel" @click="cancel">取消</button>
-      <button class="btn-primary" :disabled="!canSubmit" @click="submit">确认</button>
+      <button class="btn-primary" :disabled="!canSubmit || submitted" @click="submit">确认</button>
     </div>
-  </div>
-  <div v-else class="selection-resolved">
-    <span v-if="secret">已保存密钥</span>
-    <span v-else>已选择：{{ resolvedLabel }}</span>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, onUnmounted } from 'vue'
 
 const props = withDefaults(defineProps<{
   promptId: string
@@ -96,8 +92,12 @@ const isSelectionMode = computed(() => props.kind === 'selection' && props.optio
 const selected = ref('')
 const otherText = ref('')
 const textValue = ref('')
+// Double-click guard: once the response frame is emitted, further clicks are
+// swallowed until the button re-arms. On a successful send the parent
+// unmounts this component before the timer fires; on a failed send the
+// dialog stays open for retry, so the button must become clickable again.
 const submitted = ref(false)
-const resolvedLabel = ref('')
+let rearmTimer: ReturnType<typeof setTimeout> | null = null
 
 const canSubmit = computed(() => {
   if (isSelectionMode.value) {
@@ -113,12 +113,13 @@ function submit() {
   let value: string
   if (isSelectionMode.value) {
     value = selected.value === '__other__' ? otherText.value.trim() : selected.value
-    resolvedLabel.value = props.options?.find((o) => o.value === value)?.label ?? value
   } else {
     value = textValue.value.trim()
-    resolvedLabel.value = props.secret ? '***' : value
   }
   submitted.value = true
+  // ~800ms covers the browser double-click window; see the guard comment
+  // above for why the button must re-arm.
+  rearmTimer = setTimeout(() => { submitted.value = false }, 800)
   emit('resolve', props.promptId, value, {
     secret: props.secret || undefined,
     serviceKey: props.serviceKey,
@@ -126,12 +127,18 @@ function submit() {
     saveToProjectSecrets: props.saveToProjectSecrets || undefined,
     saveToUserTokens: props.saveToUserTokens || undefined,
   })
-  textValue.value = ''
+  // Intentionally NOT clearing textValue here: on a failed send the dialog
+  // stays open for retry, and the typed value must survive. The parent
+  // unmounts this component once the response frame actually left.
 }
 
 function cancel() {
   emit('cancel', props.promptId)
 }
+
+onUnmounted(() => {
+  if (rearmTimer) clearTimeout(rearmTimer)
+})
 </script>
 
 <style scoped>

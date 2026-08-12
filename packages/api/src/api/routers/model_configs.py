@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,7 +17,7 @@ from api.config import get_settings
 from api.database import get_db
 from api.dependencies.auth import UserInfo, get_current_user
 from api.models.user import UserModelConfig
-from api.services.token_vault import decrypt, encrypt, key_hint as make_hint
+from api.services.token_vault import decrypt_or_none, encrypt, key_hint as make_hint
 
 router = APIRouter()
 
@@ -46,11 +46,14 @@ def _validate_url_mode(value: str | None) -> str | None:
 
 
 class ModelConfigCreate(BaseModel):
-    provider: str
-    model_id: str
-    api_key: str | None = None
-    base_url: str | None = None
-    url_mode: str | None = None
+    provider: str = Field(max_length=50)
+    model_id: str = Field(max_length=200)
+    # bounded to the encrypted_key column (String(4000)): AES-GCM ciphertext
+    # is plaintext+28 bytes and base64 expands it ~4/3, so 2800 chars store as
+    # ~3772 chars — longer values raise DataError on MSSQL (500).
+    api_key: str | None = Field(None, max_length=2800)
+    base_url: str | None = Field(None, max_length=500)
+    url_mode: str | None = Field(None, max_length=20)
 
     @field_validator("base_url")
     @classmethod
@@ -64,10 +67,11 @@ class ModelConfigCreate(BaseModel):
 
 
 class ModelConfigUpdate(BaseModel):
-    model_id: str | None = None
-    api_key: str | None = None
-    base_url: str | None = None
-    url_mode: str | None = None
+    model_id: str | None = Field(None, max_length=200)
+    # same column-bound math as ModelConfigCreate.api_key.
+    api_key: str | None = Field(None, max_length=2800)
+    base_url: str | None = Field(None, max_length=500)
+    url_mode: str | None = Field(None, max_length=20)
 
     @field_validator("base_url")
     @classmethod
@@ -250,11 +254,12 @@ async def delete_model_config(
 
 
 class TestConnectionBody(BaseModel):
-    provider: str
-    model_id: str
-    api_key: str
-    base_url: str | None = None
-    url_mode: str | None = None
+    provider: str = Field(max_length=50)
+    model_id: str = Field(max_length=200)
+    # test-only (not persisted), but kept consistent with the saved configs.
+    api_key: str = Field(max_length=2800)
+    base_url: str | None = Field(None, max_length=500)
+    url_mode: str | None = Field(None, max_length=20)
 
     @field_validator("base_url")
     @classmethod
@@ -315,7 +320,9 @@ async def test_model_config(
         if row.provider == "azure_openai" and not row.base_url:
             return {"ok": False, "error": "Azure OpenAI requires a base URL"}
 
-        api_key = decrypt(row.encrypted_key, row.user_id)
+        api_key = decrypt_or_none(row.encrypted_key, row.user_id)
+        if api_key is None:
+            return {"ok": False, "error": "Stored API key is corrupted — delete and re-save the model config"}
         base_url = row.base_url
         model_id = row.model_id
         provider = row.provider
@@ -333,7 +340,9 @@ async def _do_test(provider: str, model_id: str, api_key: str, base_url: str | N
 
         if provider == "anthropic":
             url_base = (base_url or "https://api.anthropic.com").rstrip("/")
-            is_direct = "api.anthropic.com" in url_base
+            # Exact hostname match — a substring match would send the plaintext
+            # key to a lookalike domain (api.anthropic.com.evil.com).
+            is_direct = urlsplit(url_base).hostname == "api.anthropic.com"
             if url_mode == "full_url":
                 url = url_base
                 headers = {"Authorization": f"Bearer {api_key}", "content-type": "application/json"}
@@ -357,8 +366,8 @@ async def _do_test(provider: str, model_id: str, api_key: str, base_url: str | N
         elif provider == "google_gemini":
             url_base = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
             url = f"{url_base}/v1beta/models/{model_id}:generateContent"
-            request_params = {"key": api_key}
-            headers = {"content-type": "application/json"}
+            # Key in the header, never the URL: query params leak into logs.
+            headers = {"x-goog-api-key": api_key, "content-type": "application/json"}
             payload = {"contents": [{"parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 5}}
         else:
             url_base = (base_url or "https://api.openai.com").rstrip("/")
@@ -372,6 +381,21 @@ async def _do_test(provider: str, model_id: str, api_key: str, base_url: str | N
                 url = f"{url_base}/chat/completions"
             headers = {"Authorization": f"Bearer {api_key}", "content-type": "application/json"}
             payload = {"model": model_id, "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+
+        # User-controlled base_url must pass the same SSRF gate as every
+        # other outbound URL: literal-IP/metadata checks always on, port
+        # allowlist NOT applied (self-hosted gateways on arbitrary ports are
+        # legitimate targets), DNS-resolved checks follow the SSRF_ENABLED
+        # opt-in convention. resolve_and_validate directly — validate_outbound_url
+        # would re-apply the port allowlist .
+        from agent_core.tools._ssrf import SSRFError, validate_url as _ssrf_validate_url
+        _ssrf_validate_url(url, allow_any_port=True)
+        from agent_core.tools._http import _is_ssrf_enabled
+        if _is_ssrf_enabled():
+            from agent_core.tools._ssrf import resolve_and_validate
+            from urllib.parse import urlparse
+            _p = urlparse(url)
+            resolve_and_validate(_p.hostname, _p.port or (443 if _p.scheme == "https" else 80))
 
         async with httpx.AsyncClient(timeout=30.0, verify=ssl_verify) as http:
             resp = await http.post(
@@ -389,6 +413,8 @@ async def _do_test(provider: str, model_id: str, api_key: str, base_url: str | N
             body = {}
         error_msg = body.get("error", {}).get("message", "") or resp.text[:200]
         return {"ok": False, "error": f"HTTP {resp.status_code}: {error_msg}"}
+    except SSRFError as e:
+        return {"ok": False, "error": f"Blocked URL: {e}"}
     except Exception:
         _log.warning("Model config connection test failed", exc_info=True)
         return {"ok": False, "error": "Connection test failed"}

@@ -1,9 +1,10 @@
 """Conversation management router."""
 from __future__ import annotations
 
+import asyncio
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,10 +15,26 @@ from api.models.agent import Agent
 from api.models.conversation import AgentTask, Conversation, Message as DbMessage
 from api.models.task_event import TaskEvent
 from api.models.project import Project
-from api.services.compression import CompressionError, compress_conversation
+from api.services.compression import (
+    CompressionError,
+    compress_once,
+)
 from api.websocket.manager import manager as ws_manager
 
 router = APIRouter(prefix="/api")
+
+
+def _safe_payload(raw: str | None) -> dict:
+    """Parse a stored task-event payload defensively.
+
+    A corrupted/truncated row (e.g. written by an older buggy version) must
+    not 500 the whole timeline endpoint.
+    """
+    try:
+        data = json.loads(raw or "{}")
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, ValueError):
+        return {}
 
 
 def serialize_message(m: DbMessage) -> dict:
@@ -32,11 +49,17 @@ def serialize_message(m: DbMessage) -> dict:
             return None
 
     refs = _parse_refs(m)
+    # tool_calls is a JSON column; a corrupted/legacy row must not 500 the
+    # whole /messages endpoint (same guard as _parse_refs above).
+    try:
+        tool_calls = json.loads(m.tool_calls) if m.tool_calls else []
+    except (ValueError, TypeError):
+        tool_calls = []
     return {
         "message_id": str(m.message_id),
         "role": m.role,
         "content": m.content or "",
-        "tool_calls": json.loads(m.tool_calls) if m.tool_calls else [],
+        "tool_calls": tool_calls,
         "images": refs and refs.get("images") or None,
         "attachments": refs and refs.get("attachments") or None,
         "sequence_num": m.sequence_num,
@@ -46,7 +69,9 @@ def serialize_message(m: DbMessage) -> dict:
 
 class ConversationCreate(BaseModel):
     agent_id: str | None = None
-    title: str | None = None
+    # title column is Unicode(255) — MSSQL DataError (500) on overflow,
+    # SQLite silently accepts .
+    title: str | None = Field(default=None, max_length=255)
     token_budget: int = Field(default=128000, gt=0, le=2_000_000)
 
 
@@ -72,8 +97,10 @@ async def get_latest_conversation(
         query = query.outerjoin(Agent, Agent.agent_id == Conversation.agent_id).where(
             Agent.slug == agent_slug
         )
-    else:
-        query = query.where(Conversation.agent_id != None)  # noqa: E711
+    # the else branch filtered `agent_id != None`, hiding
+    # agent-less conversations (create_conversation allows agent_id=None)
+    # from the "latest" lookup forever — they existed in the DB but could
+    # never be resumed from the UI. Without a slug filter, list them all.
     result = await db.execute(query)
     conv = result.scalar_one_or_none()
     if not conv:
@@ -130,8 +157,9 @@ async def list_conversations(
     )
     if agent_slug:
         query = query.where(Agent.slug == agent_slug)
-    else:
-        query = query.where(Conversation.agent_id != None)  # noqa: E711
+    # the else branch filtered `agent_id != None`, hiding
+    # agent-less conversations (create_conversation allows agent_id=None)
+    # from listings. Show all active conversations without a slug filter.
 
     result = await db.execute(query)
     rows = result.all()
@@ -146,7 +174,7 @@ async def list_conversations(
             "message_count": row.message_count,
             "active_task_count": row.active_task_count,
             "total_task_count": row.total_task_count,
-            "is_running": ws_manager.is_session_active(str(row.Conversation.conversation_id)),
+            "is_running": ws_manager.is_turn_active(str(row.Conversation.conversation_id)),
             "created_at": row.Conversation.created_at.isoformat(),
         }
         for row in rows
@@ -193,8 +221,33 @@ async def delete_conversation(
     db: AsyncSession = Depends(get_db),
     conversation: Conversation = Depends(authorize_conversation),
 ):
+    # deleting a conversation with a live turn left the agent
+    # running into a soft-deleted (invisible, unrecoverable) conversation —
+    # user/assistant messages and episodes kept being written, then the
+    # conversation is gone and the deleted row lingers forever. Same 409
+    # policy as the compress endpoint.
+    if ws_manager.is_turn_active(conversation_id):
+        raise HTTPException(status_code=409, detail="Agent 正在运行，请等待完成后再删除。")
     conversation.status = "deleted"
     await db.flush()
+    # Best-effort disk cleanup: uploads and generated images for this
+    # conversation live under {PROJECTS_ROOT}/{slug}/.tmp/media/{id}/ and were
+    # never reclaimed on delete — soft-deleted conversations' media (privacy
+    # and disk growth) lingered forever.
+    try:
+        from pathlib import Path
+        from shutil import rmtree
+
+        from api.paths import resolve_project_fs_path
+
+        project_fs = await resolve_project_fs_path(str(conversation.project_id), db)
+        media_dir = Path(project_fs) / ".tmp" / "media" / conversation_id
+        if media_dir.exists():
+            await asyncio.to_thread(rmtree, media_dir, ignore_errors=True)
+    except Exception:
+        # The conversation delete itself must never fail because disk
+        # cleanup failed — media is best-effort only.
+        pass
     return {"ok": True}
 
 
@@ -203,13 +256,23 @@ async def list_messages(
     conversation_id: str,
     db: AsyncSession = Depends(get_db),
     conversation: Conversation = Depends(authorize_conversation),
+    limit: int = Query(500, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
 ):
+    # Unbounded full-table reads made a long conversation return multi-MB
+    # JSON on every history load. Cap the page at 500; the UI loads the most
+    # recent messages. The order was ascending, so with >500 messages the
+    # newest were never returned — fetch the newest window (desc) and reverse
+    # to chronological.
     result = await db.execute(
         select(DbMessage)
         .where(DbMessage.conversation_id == conversation_id)
-        .order_by(DbMessage.sequence_num)
+        .order_by(DbMessage.sequence_num.desc())
+        .offset(offset)
+        .limit(limit)
     )
-    messages = result.scalars().all()
+    messages = list(result.scalars().all())
+    messages.reverse()
     return [serialize_message(m) for m in messages]
 
 
@@ -221,10 +284,12 @@ async def compress_conversation_messages(
     conversation: Conversation = Depends(authorize_conversation),
 ):
     """Summarize the early conversation history and replace it with the summary."""
-    if ws_manager.is_session_active(conversation_id):
+    if ws_manager.is_turn_active(conversation_id):
         raise HTTPException(status_code=409, detail="Agent 正在运行，请等待完成后再压缩。")
     try:
-        result = await compress_conversation(db, conversation_id, current_user.user_id)
+        # Concurrent compressions of the same conversation share the in-flight
+        # call (singleflight) — no lock error, no duplicated summary pairs.
+        result = await compress_once(db, conversation_id, current_user.user_id)
     except CompressionError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message)
 
@@ -297,7 +362,7 @@ async def list_task_events(
                 "sequence": event.sequence,
                 "event_type": event.event_type,
                 "task_id": event.task_id,
-                "payload": json.loads(event.payload or "{}"),
+                "payload": _safe_payload(event.payload),
                 "created_at": event.created_at.isoformat(),
             }
             for event in rows
