@@ -236,6 +236,85 @@ async def get_project(
     return await _serialize_project(project, db, current_user.user_id)
 
 
+@router.get("/{project_id}/mcp-servers")
+async def list_mcp_servers(
+    project_id: str,
+    db: AsyncSession = Depends(get_db),
+    project: Project = Depends(authorize_project),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """Return the project's MCP server catalog (metadata only, never secrets).
+
+    Reads ``{PROJECTS_ROOT}/{slug}/knowledge/integrations/mcp-servers.md``
+    through the same parser the agent runtime uses, so the UI always shows
+    what agents would actually connect to. Disabled servers are included
+    with their ``enabled`` flag so the UI can show them as "停用".
+
+    Sensitive fields (``headers``, auth value templates) are never returned;
+    each server's ``auth.secret_ref`` is checked against project_secrets /
+    user_tokens to report whether its credential is already configured.
+    """
+    from agent_core.tools._mcp_catalog import load_mcp_servers_from_dir
+    from api.models.project_secret import ProjectSecret
+    from api.models.user import UserToken
+
+    catalog_path = (
+        PROJECTS_ROOT / project.slug / "knowledge" / "integrations" / "mcp-servers.md"
+    )
+    servers = await asyncio.to_thread(
+        load_mcp_servers_from_dir, catalog_path, True
+    )
+
+    refs = set()
+    for cfg in servers.values():
+        auth = cfg.get("auth")
+        if isinstance(auth, dict) and auth.get("secret_ref"):
+            refs.add(auth["secret_ref"])
+    configured_refs: set[str] = set()
+    if refs:
+        ps_result = await db.execute(
+            select(ProjectSecret.service_key).where(
+                ProjectSecret.project_id == project.project_id,
+                ProjectSecret.service_key.in_(refs),
+                ProjectSecret.is_active == True,  # noqa: E712
+            )
+        )
+        configured_refs.update(row[0] for row in ps_result.fetchall())
+        ut_result = await db.execute(
+            select(UserToken.service_key).where(
+                UserToken.user_id == current_user.user_id,
+                UserToken.service_key.in_(refs),
+            )
+        )
+        configured_refs.update(row[0] for row in ut_result.fetchall())
+
+    out = []
+    for slug, cfg in servers.items():
+        # Catalog entries are user-written YAML: auth/tools may be any type
+        # (e.g. `auth: none`), so guard before .get() to avoid 500 on bad data.
+        auth = cfg.get("auth")
+        auth = auth if isinstance(auth, dict) else {}
+        tools = cfg.get("tools")
+        tools = tools if isinstance(tools, dict) else {}
+        out.append({
+            # Show the slug as written in the catalog file (the dict key is
+            # the sanitized runtime variant used for mcp__<slug>__* tools).
+            "slug": cfg.get("slug") or slug,
+            "name": cfg.get("name") or slug,
+            "url": cfg.get("url"),
+            "transport": cfg.get("transport", "auto"),
+            "enabled": bool(cfg.get("enabled", True)),
+            "auth_type": auth.get("type", "none"),
+            "secret_ref": auth.get("secret_ref"),
+            "has_secret": bool(
+                auth.get("secret_ref") and auth["secret_ref"] in configured_refs
+            ),
+            "tool_allowlist": tools.get("allowlist") or [],
+            "tool_denylist": tools.get("denylist") or [],
+        })
+    return out
+
+
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_project_route(
     project_id: str,

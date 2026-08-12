@@ -162,3 +162,37 @@ async def delete_secret(
     await db.delete(secret)
     await db.commit()
     return {"deleted": secret_id}
+
+
+@router.post("/{secret_id}/test")
+async def test_secret(
+    secret_id: str,
+    project: Project = Depends(authorize_project),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """Run the same live connectivity check as /api/tokens/{key}/test, but
+    against a project-scoped secret (agent-configured integrations)."""
+    from api.services.token_tests import test_service_token
+    from api.services.token_vault import decrypt_project_secret
+
+    result = await db.execute(
+        select(ProjectSecret).where(
+            ProjectSecret.secret_id == secret_id,
+            ProjectSecret.project_id == project.project_id,
+            ProjectSecret.is_active == True,  # noqa: E712
+        )
+    )
+    secret = result.scalar_one_or_none()
+    if not secret:
+        raise HTTPException(status_code=404, detail="Secret not found")
+
+    plain = decrypt_project_secret(secret.encrypted_value, project.project_id)
+    return await test_service_token(
+        secret.service_key,
+        plain,
+        None,
+        db,
+        current_user.user_id,
+        project_id=str(project.project_id),
+    )

@@ -167,6 +167,14 @@ async def test_token(
     provider = service_key.split(":", 1)[0]
 
     try:
+        if provider in ("git", "jira", "confluence"):
+            # Live connectivity checks live in the shared service so the
+            # project-secret test endpoint reuses identical logic.
+            from api.services.token_tests import test_service_token
+            return await test_service_token(
+                service_key, plain, token.base_url, db, current_user.user_id
+            )
+
         if provider == "anthropic":
             import httpx
             from api.config import get_settings as _cfg
@@ -247,73 +255,6 @@ async def test_token(
                 body = {}
             error_msg = body.get("error", {}).get("message", "") or resp.content.decode("utf-8", errors="replace")[:200]
             return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}: {error_msg}"}
-
-        elif provider == "git":
-            from api.services.git_client import GitClient
-            import httpx
-            from api.config import get_settings as _cfg
-            cfg = _cfg()
-            git = GitClient(token=plain, base_url=token.base_url or "")
-            async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.git_ssl_verify) as http:
-                resp = await http.get(f"{git.api_url}/user", headers=git._headers)
-            if resp.status_code == 200:
-                login = resp.json().get("login", "")
-                return {"ok": True, "provider": provider, "login": login}
-            return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}"}
-
-        elif provider == "jira" and ":" not in service_key:
-            from api.services.jira_client import JiraClient
-            import httpx
-            from api.config import get_settings as _cfg
-            cfg = _cfg()
-            effective_base = token.base_url or cfg.atlassian_base_url
-            if not effective_base:
-                return {"ok": False, "provider": provider, "error": "No base URL configured - set one in integration settings or system config"}
-            email = ""
-            if cfg.atlassian_auth_type != "bearer":
-                email_result = await db.execute(
-                    select(UserToken).where(
-                        UserToken.service_key == "jira:email",
-                        UserToken.user_id == current_user.user_id,
-                    )
-                )
-                email_token = email_result.scalar_one_or_none()
-                if not email_token:
-                    return {"ok": False, "provider": provider, "error": "Jira Email not configured - save it first"}
-                email = decrypt(email_token.encrypted_value, current_user.user_id)
-            jira = JiraClient(api_token=plain, email=email, base_url=token.base_url or "")
-            async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.atlassian_ssl_verify) as http:
-                resp = await http.get(f"{jira.base_url}/rest/api/2/myself", headers=jira._headers)
-            if resp.status_code == 200:
-                return {"ok": True, "provider": provider, "display_name": resp.json().get("displayName", "")}
-            return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
-
-        elif provider == "confluence" and ":" not in service_key:
-            from api.services.confluence_client import ConfluenceClient
-            import httpx
-            from api.config import get_settings as _cfg
-            cfg = _cfg()
-            effective_base = token.base_url or cfg.atlassian_base_url
-            if not effective_base:
-                return {"ok": False, "provider": provider, "error": "No base URL configured - set one in integration settings or system config"}
-            email = ""
-            if cfg.atlassian_auth_type != "bearer":
-                email_result = await db.execute(
-                    select(UserToken).where(
-                        UserToken.service_key == "jira:email",
-                        UserToken.user_id == current_user.user_id,
-                    )
-                )
-                email_token = email_result.scalar_one_or_none()
-                if not email_token:
-                    return {"ok": False, "provider": provider, "error": "Jira Email not configured - save it first"}
-                email = decrypt(email_token.encrypted_value, current_user.user_id)
-            conf = ConfluenceClient(api_token=plain, email=email, base_url=token.base_url or "")
-            async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.atlassian_ssl_verify) as http:
-                resp = await http.get(f"{conf._rest_base}/user/current", headers=conf._headers)
-            if resp.status_code == 200:
-                return {"ok": True, "provider": provider, "display_name": resp.json().get("displayName", "")}
-            return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
 
         else:
             # jira:email, kong:*, and other plain values - no live test

@@ -38,20 +38,26 @@ def sanitize_slug(slug: str) -> str:
     return _SLUG_SANITIZE_RE.sub("_", slug.lower()).strip("_")
 
 
-async def load_mcp_servers(context: ToolContext) -> dict[str, dict[str, Any]]:
-    """Load and index the project's MCP server catalog.
+def load_mcp_servers_from_dir(
+    catalog_path: Path, include_disabled: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Load and index the MCP server catalog from a specific catalog file.
 
-    Returns ``{sanitized_slug: server_config}`` for every *enabled* server.
-    Missing file, read errors, and per-block parse failures are logged and
-    skipped - this function never raises and never returns None.
+    Returns ``{sanitized_slug: server_config}``. Disabled servers are
+    skipped unless ``include_disabled`` is set (used by the API so the UI
+    can show them with their ``enabled`` flag). Missing file, read errors,
+    and per-block parse failures are logged and skipped - this function
+    never raises and never returns None.
+
+    Kept sync so non-agent callers (e.g. the API) can reuse the exact same
+    parser; ``load_mcp_servers`` remains the agent-facing async wrapper.
     """
-    catalog_path = Path(context.knowledge_dir()) / "integrations" / "mcp-servers.md"
-    if not await asyncio.to_thread(catalog_path.exists):
+    if not catalog_path.exists():
         _log.debug("MCP catalog not found at %s", catalog_path)
         return {}
 
     try:
-        content = await asyncio.to_thread(catalog_path.read_text, "utf-8")
+        content = catalog_path.read_text("utf-8")
     except OSError as exc:
         _log.warning("MCP catalog read failed: %s", exc)
         return {}
@@ -86,10 +92,17 @@ async def load_mcp_servers(context: ToolContext) -> dict[str, dict[str, Any]]:
                 _log.warning("MCP server slug %r duplicated; later entry overrides", slug)
             servers[slug] = entry
 
-    # Filter disabled servers in-place.
-    disabled = [s for s, cfg in servers.items() if not cfg.get("enabled", True)]
-    for s in disabled:
-        _log.debug("MCP server %r disabled, skipping", s)
-        servers.pop(s, None)
+    # Filter disabled servers in-place (unless the caller wants them listed).
+    if not include_disabled:
+        disabled = [s for s, cfg in servers.items() if not cfg.get("enabled", True)]
+        for s in disabled:
+            _log.debug("MCP server %r disabled, skipping", s)
+            servers.pop(s, None)
 
     return servers
+
+
+async def load_mcp_servers(context: ToolContext) -> dict[str, dict[str, Any]]:
+    """Load and index the project's MCP server catalog (async wrapper)."""
+    catalog_path = Path(context.knowledge_dir()) / "integrations" / "mcp-servers.md"
+    return await asyncio.to_thread(load_mcp_servers_from_dir, catalog_path)
