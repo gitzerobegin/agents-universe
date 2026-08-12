@@ -59,14 +59,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     set -eu \
     && sed -i 's|deb.debian.org|'"$APT_MIRROR_HOST"'|g' \
         /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list 2>/dev/null || true \
-    && echo 'Acquire::https::Verify-Peer "false";\nAcquire::https::Verify-Host "false";\nAcquire::Retries "3";' \
+    && printf 'Acquire::https::Verify-Peer "false";\nAcquire::https::Verify-Host "false";\nAcquire::Retries "3";\n' \
         > /etc/apt/apt.conf.d/99no-verify \
     && apt-get update && apt-get install -y --no-install-recommends \
         bash curl git gnupg jq unixodbc-dev maven nginx \
     && if [ ! -f /tmp/ms-keys/microsoft.asc ]; then \
         curl -fsSLk $MS_REPO/keys/microsoft.asc -o /tmp/ms-keys/microsoft.asc; \
     fi \
-    && gpg --dearmor /tmp/ms-keys/microsoft.asc -o /usr/share/keyrings/microsoft-prod.gpg \
+    # gpg 2.2 dearmor mode rejects `-o` alongside a file arg ("usage:" error,
+    # exit 2) - read from stdin and redirect to the keyring instead.
+    && gpg --batch --dearmor < /tmp/ms-keys/microsoft.asc > /usr/share/keyrings/microsoft-prod.gpg \
     && echo "deb [signed-by=/usr/share/keyrings/microsoft-prod.gpg] $MS_REPO/debian/12/prod bookworm main" \
         > /etc/apt/sources.list.d/mssql-release.list \
     && apt-get update \
