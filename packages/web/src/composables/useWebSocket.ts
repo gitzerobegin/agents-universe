@@ -188,16 +188,20 @@ export function useWebSocket(conversationId: Ref<string | null>) {
         })
         break
       case 'stream_delta':
-        conv.appendDelta(msg.delta as string, convId)
+        conv.appendDelta(msg.delta as string, msg.task_id as string | undefined, convId)
         break
       case 'stream_end': {
         const messageId = msg.message_id as string | undefined
+        const taskId = msg.task_id as string | undefined
         if (messageId && messageId === entry.terminalMessageId) {
           entry.terminalMessageId = null
           break
         }
-        if (conv.hasStreamingContent(convId)) {
-          conv.finalizeStreaming(messageId ?? `assistant-${Date.now()}`, convId)
+        if (taskId) {
+          // Task stream end: route to per-task finalize
+          conv.finalizeStreaming(messageId ?? `task-${Date.now()}`, taskId, convId)
+        } else if (conv.hasStreamingContent(convId)) {
+          conv.finalizeStreaming(messageId ?? `assistant-${Date.now()}`, undefined, convId)
         } else {
           conv.stopStreaming(convId)
         }

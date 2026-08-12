@@ -97,6 +97,21 @@ class ToolContext:
         self._browser_lock = asyncio.Lock()
         self.mcp_manager = None  # McpConnectionManager, lazily set by attach_mcp_tools
 
+    def copy_for_task(self, task_id: str, turn: int) -> "ToolContext":
+        """Shallow copy for parallel task isolation.
+
+        Shares browser, http_client, db_session, project_context, mcp_manager,
+        _browser_lock, _tool_registry (all asyncio-safe or read-only).
+        Owns independent current_task_id / current_turn so tools emit events
+        with the correct task ownership during concurrent execution.
+        """
+        import copy
+
+        clone = copy.copy(self)  # shallow - shared refs for all resources
+        clone.current_task_id = task_id
+        clone.current_turn = turn
+        return clone
+
     async def ensure_browser(self):
         """Lazily start and return the shared Playwright Chromium browser."""
         if self.browser is not None:

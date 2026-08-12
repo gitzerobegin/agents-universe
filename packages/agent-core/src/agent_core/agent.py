@@ -296,6 +296,47 @@ class Agent:
 
         return normalized
 
+    @staticmethod
+    def _build_dependency_graph(
+        tasks: list[dict],
+    ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        """Build forward and reverse dependency maps from a normalized task list.
+
+        Returns:
+            deps:       {task_id -> set(dep_ids still pending)}
+            dependents: {dep_id -> set(task_ids that depend on it)}
+
+        Unknown dep IDs (not in task list) are silently dropped.
+        Raises ``ValueError`` if a dependency cycle is detected.
+        """
+        task_ids = {str(t["id"]) for t in tasks}
+        deps: dict[str, set[str]] = {}
+        dependents: dict[str, set[str]] = {tid: set() for tid in task_ids}
+
+        for t in tasks:
+            tid = str(t["id"])
+            raw_deps = t.get("depends_on") or []
+            valid = {str(d) for d in raw_deps if str(d) in task_ids}
+            deps[tid] = set(valid)
+            for dep_id in valid:
+                dependents[dep_id].add(tid)
+
+        # Cycle detection via Kahn's algorithm
+        in_degree = {tid: len(d) for tid, d in deps.items()}
+        queue = [tid for tid, deg in in_degree.items() if deg == 0]
+        visited = 0
+        while queue:
+            current = queue.pop()
+            visited += 1
+            for dependent in dependents[current]:
+                in_degree[dependent] -= 1
+                if in_degree[dependent] == 0:
+                    queue.append(dependent)
+        if visited != len(task_ids):
+            raise ValueError("Cycle detected in task dependencies")
+
+        return deps, dependents
+
     async def run(
         self,
         user_message: str,
@@ -826,20 +867,30 @@ class Agent:
             await session.close()
 
     def _compute_task_progress(self, current_task_id: str | None = None) -> dict[str, Any]:
-        """Derive progress info from the live task plan."""
+        """Derive progress info from the live task plan (parallel-aware)."""
         if not self._task_plan:
             return {}
         completed = sum(1 for t in self._task_plan if t["status"] == "completed")
         total = len(self._task_plan)
-        current_title: str | None = None
+
+        running_tasks = [t for t in self._task_plan if t["status"] == "running"]
+        if len(running_tasks) == 1:
+            current_title: str | None = running_tasks[0]["title"]
+        elif len(running_tasks) > 1:
+            current_title = f"{len(running_tasks)} 个任务并行运行中"
+        else:
+            current_title = None
+
+        # Next: first pending task whose deps are all completed
+        completed_ids = {t["id"] for t in self._task_plan if t["status"] == "completed"}
         next_title: str | None = None
-        found_current = False
         for t in self._task_plan:
-            if t["status"] == "running" or (current_task_id and t["id"] == current_task_id):
-                current_title = t["title"]
-                found_current = True
-            elif found_current and t["status"] == "pending" and next_title is None:
-                next_title = t["title"]
+            if t["status"] == "pending":
+                dep_ids = set(t.get("depends_on", []))
+                if dep_ids <= completed_ids:
+                    next_title = t["title"]
+                    break
+
         return {
             "current_step": current_title,
             "next_step": next_title,
@@ -863,8 +914,14 @@ class Agent:
         provider_key: str,
         plan_tool_id: str,
     ) -> str:
-        """Execute a planned task list sequentially. Returns summary string."""
-        import asyncio
+        """Execute a planned task list with DAG-aware parallel scheduling.
+
+        Tasks with no dependencies run concurrently (bounded by a semaphore).
+        When a task completes, its dependents are checked and dispatched if
+        ready. Failed tasks cause their dependents to be skipped.
+
+        Returns summary string.
+        """
         from .knowledge.loader import unload_by_task
 
         tasks = self._normalize_task_plan(plan_args.get("tasks", []))
@@ -872,108 +929,250 @@ class Agent:
 
         # Initialize live task plan for dynamic prompt
         self._task_plan = [
-            {"id": t["id"], "title": t["title"], "status": "pending"}
+            {
+                "id": t["id"],
+                "title": t["title"],
+                "status": "pending",
+                "depends_on": t.get("depends_on", []),
+            }
             for t in tasks
         ]
         self._prompt_dirty = True
 
-        task_summaries = []
-        tasks_failed = 0
+        if not tasks:
+            summary = "No tasks to execute."
+            await session.emit("agentic_loop_completed", tasks_done=0, tasks_failed=0, summary=summary)
+            return summary
 
-        for task in tasks:
-            if session.is_aborted():
-                await session.emit("abort_ack", task_id=task["id"])
+        # Build DAG; fall back to sequential on cycle
+        try:
+            deps, dependents = self._build_dependency_graph(tasks)
+        except ValueError:
+            _log.warning("Task dependency cycle detected, falling back to sequential execution")
+            await session.emit("warning", message="Task dependency cycle detected, falling back to sequential execution")
+            # Sequential fallback: chain all tasks in order
+            deps = {}
+            dependents = {str(t["id"]): set() for t in tasks}
+            task_id_list = [str(t["id"]) for t in tasks]
+            for i in range(len(task_id_list) - 1):
+                deps.setdefault(task_id_list[i + 1], set()).add(task_id_list[i])
+                dependents[task_id_list[i]].add(task_id_list[i + 1])
+
+        task_map = {str(t["id"]): t for t in tasks}
+        completed: set[str] = set()
+        failed: set[str] = set()
+        task_results: dict[str, str] = {}  # task_id -> summary text
+        semaphore = asyncio.Semaphore(3)  # max concurrency
+
+        # Scheduling state
+        dispatched: set[str] = set()  # tasks already started or finished
+        pending_futures: set[asyncio.Task] = set()
+
+        async def _cascade_skip(task_id: str) -> None:
+            """Mark all transitive dependents of *task_id* as skipped."""
+            for dep_tid in dependents.get(task_id, set()):
+                if dep_tid in completed or dep_tid in failed or dep_tid in dispatched:
+                    continue
+                failed.add(dep_tid)
+                dispatched.add(dep_tid)
+                for tp in self._task_plan:
+                    if tp["id"] == dep_tid:
+                        tp["status"] = "skipped"
+                        tp["error"] = "Skipped: dependency failed"
+                        break
+                self._prompt_dirty = True
+                await session.emit("task_failed", task_id=dep_tid, error="Skipped: dependency failed")
+                task_results[dep_tid] = f"[SKIPPED] {task_map[dep_tid]['title']}"
+                await _cascade_skip(dep_tid)
+
+        async def _dispatch_ready() -> None:
+            """Start all tasks whose dependencies are fully completed."""
+            for t in tasks:
+                tid = str(t["id"])
+                if tid in dispatched:
+                    continue
+                if session.is_aborted():
+                    break
+                task_deps = deps.get(tid, set())
+                if not task_deps or task_deps <= completed:
+                    dispatched.add(tid)
+                    fut = asyncio.create_task(_execute_and_finish(tid))
+                    pending_futures.add(fut)
+                    # Remove self-reference when done to avoid retaining large closures
+                    fut.add_done_callback(pending_futures.discard)
+
+        async def _execute_and_finish(task_id: str) -> None:
+            """Execute one task, then dispatch newly-ready dependents."""
+            async with semaphore:
+                if session.is_aborted():
+                    # Mark as skipped if not yet started
+                    failed.add(task_id)
+                    for tp in self._task_plan:
+                        if tp["id"] == task_id:
+                            tp["status"] = "skipped"
+                            tp["error"] = "Aborted"
+                            break
+                    return
+                result = await self._execute_single_task(
+                    task_map[task_id], provider, session, messages,
+                    tool_defs, provider_key, plan_tool_id,
+                )
+
+            status = result["status"]
+            task_results[task_id] = result["summary"]
+
+            if status == "completed":
+                completed.add(task_id)
+            else:
+                failed.add(task_id)
+
+            # Check dependents
+            if status != "completed":
+                # Failed -> cascade skip dependents
+                await _cascade_skip(task_id)
+
+            # Dispatch newly-ready tasks (unless aborted)
+            if not session.is_aborted():
+                await _dispatch_ready()
+
+        # ── Initial dispatch ──────────────────────────────────────
+        await _dispatch_ready()
+
+        # ── Wait for all tasks to finish ──────────────────────────
+        # Tasks are dispatched dynamically (each completion can schedule its
+        # dependents), so we must loop: a single gather() snapshots the set at
+        # call time and would return while newly-dispatched tasks still run.
+        while pending_futures:
+            await asyncio.gather(*pending_futures, return_exceptions=True)
+
+        # Abort: mark any remaining pending tasks as skipped
+        if session.is_aborted():
+            for t in tasks:
+                tid = str(t["id"])
+                if tid not in completed and tid not in failed:
+                    failed.add(tid)
+                    for tp in self._task_plan:
+                        if tp["id"] == tid:
+                            tp["status"] = "skipped"
+                            tp["error"] = "Aborted"
+                            break
+                    await session.emit("abort_ack", task_id=tid)
+                    task_results.setdefault(tid, f"[ABORTED] {t['title']}")
+
+        self._current_task_id = None
+        self._tool_ctx.current_task_id = None
+
+        tasks_done = len(completed)
+        tasks_failed_count = len(failed)
+        summaries = [task_results.get(str(t["id"]), f"[?] {t['title']}") for t in tasks]
+        summary = f"Completed {tasks_done}/{len(tasks)} tasks.\n" + "\n".join(summaries)
+        await session.emit("agentic_loop_completed", tasks_done=tasks_done, tasks_failed=tasks_failed_count, summary=summary[:500])
+        return summary
+
+    async def _execute_single_task(
+        self,
+        task: dict,
+        provider: LLMProvider,
+        session: ConversationSession,
+        messages: list[Message],
+        tool_defs: list[ToolDefinition],
+        provider_key: str,
+        plan_tool_id: str,
+    ) -> dict:
+        """Execute one planned task. Returns {task_id, status, summary}."""
+        task_id = task["id"]
+        self._turn += 1
+        turn = self._turn
+        task_tool_ctx = self._tool_ctx.copy_for_task(task_id, turn)
+        task_provider = self._get_provider(provider_key)
+
+        # Update live plan status
+        for tp in self._task_plan:
+            if tp["id"] == task_id:
+                tp["status"] = "running"
                 break
+        self._prompt_dirty = True
 
-            task_id = task["id"]
-            self._current_task_id = task_id
-            self._tool_ctx.current_task_id = task_id
+        progress = self._compute_task_progress(task_id)
+        await session.emit(
+            "task_started",
+            task_id=task_id,
+            title=task["title"],
+            model_tier=provider_key,
+            **progress,
+        )
 
-            # Increment turn for each task so dynamic records have distinct turns
-            self._turn += 1
-            self._tool_ctx.current_turn = self._turn
+        task_messages = self._build_task_messages(messages, plan_tool_id, task["title"])
+        task_history, pending_task_tool_ids = self._history_tool_call_summary(task_messages)
+        _log.info(
+            "task execution starting: task_id=%s plan_tool_id=%s provider=%s messages=%d history=%s pending_tool_call_ids=%s",
+            task_id,
+            plan_tool_id,
+            task_provider.model_name,
+            len(task_messages),
+            task_history,
+            pending_task_tool_ids,
+        )
 
-            task_provider = self._get_provider(provider_key)
-
-            # Update live plan status
+        try:
+            async with asyncio.timeout(300):
+                full_text = await self._run_task_loop(
+                    task_messages, tool_defs, task_provider, session,
+                    task_id=task_id, turn=turn, task_tool_ctx=task_tool_ctx,
+                )
+        except TimeoutError:
+            error_text = "Task timed out (5 min)"
+            await session.emit("task_failed", task_id=task_id, error=error_text)
             for tp in self._task_plan:
                 if tp["id"] == task_id:
-                    tp["status"] = "running"
+                    tp["status"] = "failed"
+                    tp["error"] = error_text
                     break
             self._prompt_dirty = True
-
-            progress = self._compute_task_progress(task_id)
-            await session.emit(
-                "task_started",
-                task_id=task_id,
-                title=task["title"],
-                model_tier=provider_key,
-                **progress,
-            )
-
-            task_messages = self._build_task_messages(messages, plan_tool_id, task["title"])
-            task_history, pending_task_tool_ids = self._history_tool_call_summary(task_messages)
-            _log.info(
-                "task execution starting: task_id=%s plan_tool_id=%s provider=%s messages=%d history=%s pending_tool_call_ids=%s",
-                task_id,
-                plan_tool_id,
-                task_provider.model_name,
-                len(task_messages),
-                task_history,
-                pending_task_tool_ids,
-            )
-
-            try:
-                async with asyncio.timeout(300):
-                    full_text = await self._run_task_loop(
-                        task_messages, tool_defs, task_provider, session
-                    )
-            except TimeoutError:
-                tasks_failed += 1
-                error_text = "Task timed out (5 min)"
-                await session.emit("task_failed", task_id=task_id, error=error_text)
-                task_summaries.append(f"[TIMEOUT] {task['title']}")
-                for tp in self._task_plan:
-                    if tp["id"] == task_id:
-                        tp["status"] = "failed"
-                        tp["error"] = error_text
-                        break
-            except Exception as e:
-                tasks_failed += 1
-                error_text = str(e)[:500]
-                await session.emit("task_failed", task_id=task_id, error=error_text)
-                task_summaries.append(f"[ERROR] {task['title']}: {e}")
-                for tp in self._task_plan:
-                    if tp["id"] == task_id:
-                        tp["status"] = "failed"
-                        tp["error"] = error_text
-                        break
-            else:
-                await session.emit("task_completed", task_id=task_id, summary=full_text[:500])
-                task_summaries.append(f"[DONE] {task['title']}: {full_text[:200]}")
-                for tp in self._task_plan:
-                    if tp["id"] == task_id:
-                        tp["status"] = "completed"
-                        tp["summary"] = full_text[:500]
-                        break
-            self._prompt_dirty = True
-
-            # Emit updated progress after task status change
             await self._emit_task_progress(session, task_id)
-
-            # Release dynamic knowledge bound to this task
             if self._project_context:
                 unloaded = unload_by_task(self._project_context, task_id)
                 if unloaded:
                     await session.emit("knowledge_dynamic_unload", slugs=unloaded, reason="task_end")
                     self._prompt_dirty = True
+            return {"task_id": task_id, "status": "failed", "summary": f"[TIMEOUT] {task['title']}"}
+        except Exception as e:
+            error_text = str(e)[:500]
+            await session.emit("task_failed", task_id=task_id, error=error_text)
+            for tp in self._task_plan:
+                if tp["id"] == task_id:
+                    tp["status"] = "failed"
+                    tp["error"] = error_text
+                    break
+            self._prompt_dirty = True
+            await self._emit_task_progress(session, task_id)
+            if self._project_context:
+                unloaded = unload_by_task(self._project_context, task_id)
+                if unloaded:
+                    await session.emit("knowledge_dynamic_unload", slugs=unloaded, reason="task_end")
+                    self._prompt_dirty = True
+            return {"task_id": task_id, "status": "failed", "summary": f"[ERROR] {task['title']}: {e}"}
 
-        self._current_task_id = None
-        self._tool_ctx.current_task_id = None
+        # Success
+        await session.emit("task_completed", task_id=task_id, summary=full_text[:500])
+        for tp in self._task_plan:
+            if tp["id"] == task_id:
+                tp["status"] = "completed"
+                tp["summary"] = full_text[:500]
+                break
+        self._prompt_dirty = True
 
-        summary = f"Completed {len(tasks) - tasks_failed}/{len(tasks)} tasks.\n" + "\n".join(task_summaries)
-        await session.emit("agentic_loop_completed", tasks_done=len(tasks) - tasks_failed, tasks_failed=tasks_failed, summary=summary[:500])
-        return summary
+        # Emit updated progress after task status change
+        await self._emit_task_progress(session, task_id)
+
+        # Release dynamic knowledge bound to this task
+        if self._project_context:
+            unloaded = unload_by_task(self._project_context, task_id)
+            if unloaded:
+                await session.emit("knowledge_dynamic_unload", slugs=unloaded, reason="task_end")
+                self._prompt_dirty = True
+
+        return {"task_id": task_id, "status": "completed", "summary": f"[DONE] {task['title']}: {full_text[:200]}"}
 
     async def _run_task_loop(
         self,
@@ -981,14 +1180,21 @@ class Agent:
         tool_defs: list[ToolDefinition],
         provider: LLMProvider,
         session: ConversationSession,
+        *,
+        task_id: str,
+        turn: int,
+        task_tool_ctx: ToolContext,
     ) -> str:
-        """Tool-call loop for a single task with stop_reason handling. Returns final text."""
+        """Tool-call loop for a single task with stop_reason handling. Returns final text.
+
+        Uses *task_tool_ctx* (a per-task shallow copy) so concurrent tasks
+        don't clobber each other's ``current_task_id`` / ``current_turn``.
+        """
         max_iterations = 15
         max_pause_continuations = 3
         pause_count = 0
         message_id = session.new_message()
         full_text = ""
-        task_id = self._current_task_id
 
         for _ in range(max_iterations):
             if session.is_aborted():
@@ -1017,7 +1223,7 @@ class Agent:
                 ):
                     if chunk.delta:
                         full_text += chunk.delta
-                        await session.emit("stream_delta", delta=chunk.delta, message_id=message_id)
+                        await session.emit("stream_delta", delta=chunk.delta, message_id=message_id, task_id=task_id)
                     if chunk.tool_call_delta:
                         idx = chunk.tool_call_delta.get("index", 0)
                         prev_name = tool_calls_buffer.get(idx, {}).get("function", {}).get("name", "")
@@ -1070,16 +1276,19 @@ class Agent:
 
             if stop_reason == StopReason.MAX_TOKENS and not tool_calls:
                 await session.emit("warning", message="Task response truncated (max_tokens)")
+                await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
                 return full_text
 
             if stop_reason == StopReason.PAUSE_TURN:
                 pause_count += 1
                 if pause_count > max_pause_continuations:
+                    await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
                     return full_text
                 if not tool_calls:
                     continue
 
             if not tool_calls:
+                await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
                 return full_text
 
             # ─── Process Tool Calls ───────────────────────────────────
@@ -1117,7 +1326,7 @@ class Agent:
                     result = {"error": f"Unknown tool: {tool_name}"}
                 else:
                     try:
-                        result = await tool.execute(args, self._tool_ctx)
+                        result = await tool.execute(args, task_tool_ctx)
                     except asyncio.CancelledError:
                         result = {"error": "Tool execution interrupted"}
                         await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id, task_id=task_id, status="error")
@@ -1165,4 +1374,6 @@ class Agent:
                     name=tool_name,
                 ))
 
+        # Loop exhausted (max_iterations)
+        await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
         return full_text

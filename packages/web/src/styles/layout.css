@@ -2205,6 +2205,36 @@
   font-size: 12px;
 }
 
+.task-plan-running {
+  font-size: 11px;
+  color: var(--accent-primary, #4a9eff);
+  margin-left: 4px;
+}
+
+.task-plan-waiting {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 2px 0 2px 22px;
+}
+
+.task-plan-streaming {
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 4px 0 4px 22px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+  border-left: 2px solid var(--accent-primary, #4a9eff);
+  margin-left: 18px;
+  padding-left: 8px;
+}
+
+.task-plan-item.task-plan-skipped .task-plan-item-title {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
 /* ── Misc ────────────────────────────────────────────────────────────────── */
 .empty-hint {
   font-size: 12px;

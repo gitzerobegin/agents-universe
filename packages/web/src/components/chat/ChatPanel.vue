@@ -28,7 +28,7 @@
             :default-expanded="true"
           />
         </div>
-        <div v-if="convStore.streamingContent" class="message-content">
+        <div v-if="convStore.streamingContent && runningTaskCount <= 1" class="message-content">
           <div v-html="renderedStreaming" />
         </div>
       </div>
@@ -85,6 +85,10 @@ const projectId = computed(() => projectStore.currentProject?.project_id ?? '')
 
 const untaskedToolCalls = computed(() =>
   convStore.activeToolCalls.filter((tc) => !tc.taskId),
+)
+
+const runningTaskCount = computed(() =>
+  convStore.tasks.filter(t => t.status === 'running').length,
 )
 
 const convIdRef = computed(() => props.conversationId)

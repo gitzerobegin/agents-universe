@@ -30,6 +30,7 @@ export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
       nextStep: raw.next_step ?? undefined,
       progressCompleted: raw.progress_completed ?? undefined,
       progressTotal: raw.progress_total ?? undefined,
+      dependsOn: raw.depends_on ?? undefined,
     }
   })
 }
@@ -38,6 +39,7 @@ export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
 interface ConversationRuntime {
   messages: Message[]
   streamingContent: string
+  streamingByTask: Record<string, string>
   isThinking: boolean
   isStreaming: boolean
   streamingStartTime: number | null
@@ -57,6 +59,7 @@ function createRuntime(): ConversationRuntime {
   return {
     messages: [],
     streamingContent: '',
+    streamingByTask: {},
     isThinking: false,
     isStreaming: false,
     streamingStartTime: null,
@@ -310,10 +313,14 @@ export const useConversationStore = defineStore('conversation', () => {
     rt.messages.push(msg)
   }
 
-  function appendDelta(delta: string, targetId?: string) {
+  function appendDelta(delta: string, taskId?: string, targetId?: string) {
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
-    rt.streamingContent += delta
+    if (taskId) {
+      rt.streamingByTask[taskId] = (rt.streamingByTask[taskId] ?? '') + delta
+    } else {
+      rt.streamingContent += delta
+    }
     rt.isStreaming = true
     if (!rt.streamingStartTime) {
       rt.streamingStartTime = Date.now()
@@ -321,11 +328,17 @@ export const useConversationStore = defineStore('conversation', () => {
     _updateStreamingFlag(id, true)
   }
 
+  function taskStreamingText(taskId: string, targetId?: string): string {
+    const rt = getRuntime(targetId)
+    return rt?.streamingByTask[taskId] ?? ''
+  }
+
   function clearStreamingState(targetId?: string) {
     const id = targetId ?? activeId.value
     if (!id) return
     const rt = ensureRuntime(id)
     rt.streamingContent = ''
+    rt.streamingByTask = {}
     rt.isStreaming = false
     rt.isThinking = false
     rt.streamingStartTime = null
@@ -353,8 +366,21 @@ export const useConversationStore = defineStore('conversation', () => {
     clearStreamingState(id)
   }
 
-  function finalizeStreaming(messageId: string, targetId?: string) {
-    pushStreamingMessage(messageId, undefined, false, targetId)
+  function finalizeStreaming(messageId: string, taskId?: string, targetId?: string) {
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    if (taskId) {
+      // Task stream end: clear the per-task buffer. The text was already
+      // visible inside the TaskPlanCard; we don't push it as a standalone
+      // message (it belongs to the task, not the main conversation thread).
+      delete rt.streamingByTask[taskId]
+      // If nothing else is streaming, stop the streaming indicator
+      if (Object.keys(rt.streamingByTask).length === 0 && !rt.streamingContent) {
+        stopStreaming(id)
+      }
+      return
+    }
+    pushStreamingMessage(messageId, undefined, false, id)
   }
 
   function failStreaming(messageId: string, errorMessage: string, targetId?: string) {
@@ -512,7 +538,7 @@ export const useConversationStore = defineStore('conversation', () => {
 
   function hasStreamingContent(targetId: string): boolean {
     const rt = runtimes.get(targetId)
-    return !!rt && (!!rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0)
+    return !!rt && (!!rt.streamingContent || Object.keys(rt.streamingByTask).length > 0 || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0)
   }
 
   function getActiveToolCalls(targetId: string): ToolCallRecord[] {
@@ -585,6 +611,7 @@ export const useConversationStore = defineStore('conversation', () => {
     addMessage,
     appendDelta,
     finalizeStreaming,
+    taskStreamingText,
     addStreamingImages,
     setTokens,
     setContextUsage,

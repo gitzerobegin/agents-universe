@@ -37,8 +37,8 @@ describe('conversation store - per-conversation runtime', () => {
   it('preserves streaming state when switching away and back', () => {
     const store = useConversationStore()
     store.startConversation('conv-a')
-    store.appendDelta('partial ', 'conv-a')
-    store.appendDelta('response', 'conv-a')
+    store.appendDelta('partial ', undefined, 'conv-a')
+    store.appendDelta('response', undefined, 'conv-a')
 
     // Switch to B
     store.startConversation('conv-b')
@@ -56,7 +56,7 @@ describe('conversation store - per-conversation runtime', () => {
     store.startConversation('conv-b')
 
     // Append to A while B is active
-    store.appendDelta('text for A', 'conv-a')
+    store.appendDelta('text for A', undefined, 'conv-a')
 
     expect(store.streamingContent).toBe('') // B is active, no streaming
     // Switch to A to verify
@@ -64,12 +64,24 @@ describe('conversation store - per-conversation runtime', () => {
     expect(store.streamingContent).toBe('text for A')
   })
 
+  it('appendDelta with taskId routes to streamingByTask', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('task text ', 'task-1', 'conv-a')
+    store.appendDelta('more', 'task-1', 'conv-a')
+
+    // Global streamingContent should be empty (text went to per-task buffer)
+    expect(store.streamingContent).toBe('')
+    expect(store.isStreaming).toBe(true)
+    expect(store.taskStreamingText('task-1')).toBe('task text more')
+  })
+
   it('hasStreamingContent checks specific conversation', () => {
     const store = useConversationStore()
     store.startConversation('conv-a')
     store.startConversation('conv-b')
 
-    store.appendDelta('streaming in A', 'conv-a')
+    store.appendDelta('streaming in A', undefined, 'conv-a')
 
     expect(store.hasStreamingContent('conv-a')).toBe(true)
     expect(store.hasStreamingContent('conv-b')).toBe(false)
@@ -97,13 +109,23 @@ describe('conversation store - per-conversation runtime', () => {
     store.startConversation('conv-a')
     store.startConversation('conv-b')
 
-    store.appendDelta('text', 'conv-a')
+    store.appendDelta('text', undefined, 'conv-a')
     expect(store.streamingIds['conv-a']).toBe(true)
     expect(store.streamingIds['conv-b']).toBeUndefined()
 
     // Finalize streaming in A
-    store.finalizeStreaming('msg-1', 'conv-a')
+    store.finalizeStreaming('msg-1', undefined, 'conv-a')
     expect(store.streamingIds['conv-a']).toBeUndefined()
+  })
+
+  it('finalizeStreaming with taskId clears per-task buffer', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('task text', 'task-1', 'conv-a')
+
+    store.finalizeStreaming('msg-1', 'task-1', 'conv-a')
+
+    expect(store.taskStreamingText('task-1')).toBe('')
   })
 
   it('applySync restores streaming state on reconnect', () => {
@@ -129,7 +151,7 @@ describe('conversation store - per-conversation runtime', () => {
   it('applySync does not overwrite existing live streaming', () => {
     const store = useConversationStore()
     store.startConversation('conv-a')
-    store.appendDelta('live delta', 'conv-a')
+    store.appendDelta('live delta', undefined, 'conv-a')
 
     // Sync arrives but should not overwrite (we already have live content)
     store.applySync('conv-a', {
@@ -181,7 +203,7 @@ describe('conversation store - per-conversation runtime', () => {
     const store = useConversationStore()
     store.startConversation('conv-a')
     store.addMessage({ id: '1', role: 'user', content: 'A', timestamp: 1 })
-    store.appendDelta('stream', 'conv-a')
+    store.appendDelta('stream', undefined, 'conv-a')
 
     store.startConversation('conv-b')
     store.addMessage({ id: '2', role: 'user', content: 'B', timestamp: 2 })
@@ -211,10 +233,10 @@ describe('conversation store - per-conversation runtime', () => {
   it('clearStreamingState targets specific conversation', () => {
     const store = useConversationStore()
     store.startConversation('conv-a')
-    store.appendDelta('streaming A', 'conv-a')
+    store.appendDelta('streaming A', undefined, 'conv-a')
 
     store.startConversation('conv-b')
-    store.appendDelta('streaming B', 'conv-b')
+    store.appendDelta('streaming B', undefined, 'conv-b')
 
     // Clear A while B is active
     store.clearStreamingState('conv-a')

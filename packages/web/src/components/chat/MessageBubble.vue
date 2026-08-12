@@ -145,6 +145,7 @@ const historicTasks = computed<AgentTask[]>(() => {
       modelTier: t.estimated_complexity ? String(t.estimated_complexity) : undefined,
       summary: t.summary ? String(t.summary) : undefined,
       error: t.error ? String(t.error) : undefined,
+      dependsOn: Array.isArray(t.depends_on) ? (t.depends_on as string[]) : undefined,
     }
   })
 })

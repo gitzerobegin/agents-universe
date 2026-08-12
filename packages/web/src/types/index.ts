@@ -141,6 +141,7 @@ export interface AgentTask {
   nextStep?: string
   progressCompleted?: number
   progressTotal?: number
+  dependsOn?: string[]
 }
 
 export interface ContextUsage {
@@ -181,6 +182,7 @@ export interface DbTask {
   next_step?: string | null
   progress_completed?: number | null
   progress_total?: number | null
+  depends_on?: string[]
 }
 
 // ── Knowledge ─────────────────────────────────────────────────────────────────
