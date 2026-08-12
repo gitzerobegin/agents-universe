@@ -1,5 +1,5 @@
 import { apiFetch } from './client'
-import type { ConversationItem, DbMessage, DbTask } from '@/types'
+import type { CompressResult, ConversationItem, DbMessage, DbTask } from '@/types'
 
 export const conversationsApi = {
   list: (projectId: string, agentSlug: string) =>
@@ -13,6 +13,9 @@ export const conversationsApi = {
 
   delete: (conversationId: string) =>
     apiFetch<void>(`/api/conversations/${conversationId}`, { method: 'DELETE' }),
+
+  compress: (conversationId: string) =>
+    apiFetch<CompressResult>(`/api/conversations/${conversationId}/compress`, { method: 'POST' }),
 
   getLatest: (projectId: string, agentSlug: string) =>
     apiFetch<{ conversation_id: string } | null>(

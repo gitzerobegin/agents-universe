@@ -14,9 +14,34 @@ from api.models.agent import Agent
 from api.models.conversation import AgentTask, Conversation, Message as DbMessage
 from api.models.task_event import TaskEvent
 from api.models.project import Project
+from api.services.compression import CompressionError, compress_conversation
 from api.websocket.manager import manager as ws_manager
 
 router = APIRouter(prefix="/api")
+
+
+def serialize_message(m: DbMessage) -> dict:
+    """Serialize a message row in the shape the frontend consumes."""
+    def _parse_refs(m):
+        if not m.knowledge_refs:
+            return None
+        try:
+            refs = json.loads(m.knowledge_refs)
+            return refs if isinstance(refs, dict) else None
+        except (ValueError, TypeError):
+            return None
+
+    refs = _parse_refs(m)
+    return {
+        "message_id": str(m.message_id),
+        "role": m.role,
+        "content": m.content or "",
+        "tool_calls": json.loads(m.tool_calls) if m.tool_calls else [],
+        "images": refs and refs.get("images") or None,
+        "attachments": refs and refs.get("attachments") or None,
+        "sequence_num": m.sequence_num,
+        "created_at": m.created_at.isoformat(),
+    }
 
 
 class ConversationCreate(BaseModel):
@@ -185,28 +210,33 @@ async def list_messages(
         .order_by(DbMessage.sequence_num)
     )
     messages = result.scalars().all()
-    def _parse_refs(m):
-        if not m.knowledge_refs:
-            return None
-        try:
-            refs = json.loads(m.knowledge_refs)
-            return refs if isinstance(refs, dict) else None
-        except (ValueError, TypeError):
-            return None
+    return [serialize_message(m) for m in messages]
 
-    return [
-        {
-            "message_id": str(m.message_id),
-            "role": m.role,
-            "content": m.content or "",
-            "tool_calls": json.loads(m.tool_calls) if m.tool_calls else [],
-            "images": (refs := _parse_refs(m)) and refs.get("images") or None,
-            "attachments": refs and refs.get("attachments") or None,
-            "sequence_num": m.sequence_num,
-            "created_at": m.created_at.isoformat(),
-        }
-        for m in messages
-    ]
+
+@router.post("/conversations/{conversation_id}/compress")
+async def compress_conversation_messages(
+    conversation_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+    conversation: Conversation = Depends(authorize_conversation),
+):
+    """Summarize the early conversation history and replace it with the summary."""
+    if ws_manager.is_session_active(conversation_id):
+        raise HTTPException(status_code=409, detail="Agent 正在运行，请等待完成后再压缩。")
+    try:
+        result = await compress_conversation(db, conversation_id, current_user.user_id)
+    except CompressionError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.message)
+
+    remaining = await db.execute(
+        select(DbMessage)
+        .where(DbMessage.conversation_id == conversation_id)
+        .order_by(DbMessage.sequence_num)
+    )
+    return {
+        **result,
+        "messages": [serialize_message(m) for m in remaining.scalars().all()],
+    }
 
 
 @router.get("/conversations/{conversation_id}/tasks")

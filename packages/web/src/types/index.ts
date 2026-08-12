@@ -171,6 +171,13 @@ export interface DbMessage {
   created_at: string
 }
 
+export interface CompressResult {
+  summary: string
+  deleted_count: number
+  kept_count: number
+  messages: DbMessage[]
+}
+
 export interface DbTask {
   task_id: string
   title: string

@@ -4,6 +4,18 @@
     <div v-if="wsStatus === 'connecting'" class="ws-status reconnecting">正在连接…</div>
     <div v-else-if="wsStatus === 'failed'" class="ws-status failed">连接失败，请刷新页面</div>
 
+    <!-- Compress toolbar -->
+    <div v-if="convStore.messages.length > 0" class="compress-toolbar">
+      <button
+        class="compress-btn"
+        :disabled="isCompressDisabled"
+        @click="handleCompress"
+      >
+        <Shrink :size="14" />
+        <span>{{ compressing ? '压缩中…' : '压缩上下文' }}</span>
+      </button>
+    </div>
+
     <!-- Messages -->
     <div class="messages-list" ref="scrollEl">
       <MessageBubble
@@ -58,6 +70,8 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, nextTick } from 'vue'
+import { Shrink } from 'lucide-vue-next'
+import { conversationsApi } from '@/api/conversations'
 import { useConversationStore } from '@/stores/conversation'
 import { useAgentStore } from '@/stores/agent'
 import { useProjectStore } from '@/stores/project'
@@ -152,6 +166,25 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
 function handleAbort() {
   wsAbort()
   convStore.abortStreaming()
+}
+
+const compressing = ref(false)
+const isCompressDisabled = computed(
+  () => convStore.isStreaming || convStore.isThinking || compressing.value,
+)
+
+async function handleCompress() {
+  if (!props.conversationId || compressing.value) return
+  if (!window.confirm('将把早期对话压缩为摘要并替换，确定吗？')) return
+  compressing.value = true
+  try {
+    const res = await conversationsApi.compress(props.conversationId)
+    convStore.loadHistory(res.messages, props.conversationId)
+  } catch (e) {
+    window.alert(e instanceof Error ? e.message : '压缩失败，请重试。')
+  } finally {
+    compressing.value = false
+  }
 }
 
 function handleResolve(

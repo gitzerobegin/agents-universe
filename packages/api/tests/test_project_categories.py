@@ -4,13 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 
 from api.paths import KNOWLEDGE_TEMPLATE_DIR, PROJECTS_ROOT
+from api.project_categories import get_categories, get_template_slugs
 
-EXPECTED_COUNTS = {
-    "software": 15,
-    "data-analysis": 11,
-    "docs": 5,
-    "other": 2,
-}
+# 期望计数以 knowledge/categories.yaml 注册表为准,模板增删后无需手改测试
+EXPECTED_COUNTS = {cat["slug"]: len(cat["templates"]) for cat in get_categories()}
 
 
 def _knowledge_files(slug: str) -> list[str]:
@@ -40,7 +37,7 @@ async def test_create_software_default_all_templates(client):
 
     files = set(_knowledge_files(body["slug"]))
     assert len(files) == EXPECTED_COUNTS["software"]
-    # software 在 categories.yaml 中显式列出 15 个知识条目,按注册表断言;
+    # software 在 categories.yaml 中显式列出全部知识条目,按注册表断言;
     # 其他分类的专用知识条目(如 data-analysis 的数据条目)不应混入
     expected = {f"{s}.md" for s in (get_template_slugs("software") or set())}
     assert files == expected
@@ -119,7 +116,12 @@ async def test_categories_endpoint(client):
     cats = resp.json()
     assert [c["slug"] for c in cats] == ["software", "data-analysis", "docs", "other"]
     assert [c["label"] for c in cats] == ["软件项目", "数据分析", "文档知识库", "其他"]
-    assert [c["template_count"] for c in cats] == [15, 11, 5, 2]
+    assert [c["template_count"] for c in cats] == [
+        EXPECTED_COUNTS["software"],
+        EXPECTED_COUNTS["data-analysis"],
+        EXPECTED_COUNTS["docs"],
+        EXPECTED_COUNTS["other"],
+    ]
     assert all(c["description"] for c in cats)
 
 

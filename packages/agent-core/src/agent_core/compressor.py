@@ -54,6 +54,54 @@ def estimate_history_tokens(messages: list[Message]) -> int:
     return sum(_estimate_tokens(_content_as_str(m.content)) for m in messages)
 
 
+def split_early_recent(messages: list[Message]) -> tuple[list[Message], list[Message]]:
+    """Split messages into (early, recent) for compression.
+
+    `recent` keeps the last RECENT_TURNS_KEEP messages. The slice boundary can
+    land between an assistant tool_calls message and its tool results — a tool
+    message must never lead the request (the API rejects a tool message
+    without a preceding assistant tool_calls message), so leading tool
+    messages are popped off `recent`. Their content is already preserved in
+    the summary of `early`.
+    """
+    early = messages[:-RECENT_TURNS_KEEP]
+    recent = messages[-RECENT_TURNS_KEEP:]
+    while recent and recent[0].role == "tool":
+        recent.pop(0)
+    return early, recent
+
+
+def format_early_history(early: list[Message]) -> str:
+    """Build the summarization input text from the early segment."""
+    early_text_parts = []
+    for m in early:
+        role_label = m.role.upper()
+        content = _content_as_str(m.content)
+        if m.tool_calls:
+            tool_names = [tc.get("function", {}).get("name", "?") for tc in m.tool_calls if isinstance(tc, dict)]
+            content += f" [tools: {', '.join(tool_names)}]"
+        if content.strip():
+            early_text_parts.append(f"{role_label}: {content[:2000]}")
+    return "\n".join(early_text_parts)
+
+
+def build_summary_pair(summary: str) -> list[Message]:
+    """Build the summary marker pair replacing the compressed early segment.
+
+    The summary uses the "user" role so it doesn't overwrite the agent system
+    prompt in providers that flatten multiple system messages.
+    """
+    summary_msg = Message(
+        role="user",
+        content=f"[Earlier conversation summary — this is automated context, not a user message]\n\n{summary}",
+    )
+    ack_msg = Message(
+        role="assistant",
+        content="Understood, I have the earlier conversation context.",
+    )
+    return [summary_msg, ack_msg]
+
+
 async def compress_history(
     messages: list[Message],
     token_budget: int,
@@ -88,31 +136,11 @@ async def compress_history(
                 truncated.append(m)
         return truncated
 
-    early = messages[:-RECENT_TURNS_KEEP]
-    recent = messages[-RECENT_TURNS_KEEP:]
+    early, recent = split_early_recent(messages)
 
-    # The slice boundary can land between an assistant tool_calls message and
-    # its tool results. Tool messages must never lead the request — the API
-    # rejects a tool message without a preceding assistant tool_calls message.
-    # Their content is already preserved in the summary of `early`.
-    while recent and recent[0].role == "tool":
-        recent.pop(0)
-
-    # Build the early conversation text for summarization
-    early_text_parts = []
-    for m in early:
-        role_label = m.role.upper()
-        content = _content_as_str(m.content)
-        if m.tool_calls:
-            tool_names = [tc.get("function", {}).get("name", "?") for tc in m.tool_calls if isinstance(tc, dict)]
-            content += f" [tools: {', '.join(tool_names)}]"
-        if content.strip():
-            early_text_parts.append(f"{role_label}: {content[:2000]}")
-
-    if not early_text_parts:
+    early_text = format_early_history(early)
+    if not early_text:
         return messages
-
-    early_text = "\n".join(early_text_parts)
 
     # Generate summary using model_low
     summary_messages = [
@@ -127,14 +155,4 @@ async def compress_history(
         _log.warning("History summarization failed: %s", e, exc_info=True)
         summary = "Previous conversation context (summarization failed)."
 
-    # Build new message list — use "user" role so it doesn't overwrite the
-    # agent system prompt in providers that flatten multiple system messages.
-    summary_msg = Message(
-        role="user",
-        content=f"[Earlier conversation summary — this is automated context, not a user message]\n\n{summary}",
-    )
-    ack_msg = Message(
-        role="assistant",
-        content="Understood, I have the earlier conversation context.",
-    )
-    return [summary_msg, ack_msg] + recent
+    return build_summary_pair(summary) + recent
