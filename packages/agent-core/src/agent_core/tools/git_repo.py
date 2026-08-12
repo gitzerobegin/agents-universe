@@ -101,6 +101,14 @@ class GitRepoTool(Tool):
             },
             "branch": {"type": "string"},
             "base": {"type": "string", "description": "Base branch for legacy branch_create."},
+            "target_repository": {
+                "type": "string",
+                "description": (
+                    "For push only: owner/repo of an alternative target (e.g. your fork "
+                    "'<account>/<repo>') to push the branch to, instead of origin. "
+                    "The URL is built from the configured GIT_BASE_URL; never pass a raw URL."
+                ),
+            },
             "message": {"type": "string"},
             "paths": {
                 "type": "array",
@@ -801,8 +809,20 @@ class GitRepoTool(Tool):
         # Existing checkouts use their configured origin. The askpass helper injects
         # the project token without exposing or rewriting the remote URL.
         token = await get_token_optional(context, "git")
+        target_repository = params.get("target_repository")
+        if target_repository:
+            # Fork fallback: push straight to the fork's URL (built from the
+            # configured host) instead of origin. No remote bookkeeping, and the
+            # token still travels only via the askpass helper, never the URL.
+            base = context.cfg("GIT_BASE_URL", "")
+            if not base:
+                return {"error": "GIT_BASE_URL not configured — cannot resolve fork push target"}
+            host = base.rstrip("/").removeprefix("https://").removeprefix("http://")
+            push_target = f"https://{host}/{target_repository}.git"
+        else:
+            push_target = "origin"
         result = await self._run_git(
-            ["push", "origin", f"{branch}:{branch}"], repo, _TIMEOUT_PULL, token
+            ["push", push_target, f"{branch}:{branch}"], repo, _TIMEOUT_PULL, token
         )
         if "error" in result:
             stderr = result.get("stderr", "")
@@ -820,7 +840,10 @@ class GitRepoTool(Tool):
                         "The Git token's account lacks push permission for this repository — "
                         "check that the personal access token has write scope "
                         "(classic PAT: 'repo'; fine-grained: Contents read-and-write) "
-                        "and that the account is a collaborator with write access."
+                        "and that the account is a collaborator with write access. "
+                        "If contributing without write access, fall back to the fork flow: "
+                        "github fork, push with target_repository=<fork>, create_pr with "
+                        "head '<fork-owner>:<branch>' (see the tech-lead-jira-implementation-to-pr workflow)."
                     )
                 }
             return {"error": f"git push failed: {stderr}"}

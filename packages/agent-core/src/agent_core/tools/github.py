@@ -1,4 +1,4 @@
-"""GitHub Enterprise tool — PR management, commit search, repository info."""
+"""GitHub tool (public GitHub and GitHub Enterprise) — PR management, commit search, repository info."""
 from __future__ import annotations
 
 import asyncio
@@ -16,15 +16,18 @@ from ._http import ensure_http_client
 _log = logging.getLogger(__name__)
 
 
-class GitHubEnterpriseTool(Tool):
+class GitHubTool(Tool):
     name = "github"
     prompt_hint = (
-        "Use for GitHub Enterprise work: search commits/PRs by Jira key, review, "
-        "approve, merge, or create PRs, and check CI statuses."
+        "Use for GitHub work (public GitHub or GitHub Enterprise): search commits/PRs "
+        "by Jira key, review, approve, merge, or create PRs, fork/star repositories, "
+        "and check CI statuses."
     )
     description = (
-        "GitHub Enterprise: search commits/PRs by Jira key, list/detail/approve/merge/create PRs, "
-        "get repository and user info, get commit check-runs and combined status."
+        "GitHub (public or Enterprise): search commits/PRs by Jira key, "
+        "list/detail/approve/merge/create PRs, "
+        "fork a repository, star/check-star a repository, get repository and user info, "
+        "get commit check-runs and combined status."
     )
     parameters = {
         "type": "object",
@@ -34,7 +37,7 @@ class GitHubEnterpriseTool(Tool):
                 "enum": [
                     "search_by_jira_key", "get_repo_info", "get_user",
                     "list_prs", "get_pr_detail", "approve_pr", "merge_pr", "create_pr",
-                    "get_commit_checks", "add_pr_comment",
+                    "get_commit_checks", "add_pr_comment", "fork", "is_starred", "star",
                 ],
             },
             "jira_key": {"type": "string", "description": "Jira issue key to search for"},
@@ -46,7 +49,7 @@ class GitHubEnterpriseTool(Tool):
             "reviewer": {"type": "string"},
             "base": {"type": "string", "description": "Base branch filter for list_prs"},
             "head": {"type": "string", "description": "Head branch filter for list_prs"},
-            "head_branch": {"type": "string", "description": "Feature branch to open PR from (for create_pr)"},
+            "head_branch": {"type": "string", "description": "Feature branch to open PR from (for create_pr). For a cross-repo (fork) PR use '<fork-owner>:<branch>'; for a same-repo PR use the bare branch name."},
             "base_branch": {"type": "string", "description": "Target branch for the new PR (for create_pr), defaults to main"},
             "title": {"type": "string", "description": "PR title (for create_pr)"},
             "draft": {"type": "boolean", "default": False, "description": "Open as draft PR (for create_pr)"},
@@ -337,12 +340,19 @@ class GitHubEnterpriseTool(Tool):
         if resp.status_code == 422:
             # GitHub returns 422 for both duplicate-PR and invalid-request cases.
             # Query the exact owner-qualified head and base before classifying it.
+            # A fork PR head is already '<fork-owner>:<branch>'; a same-repo head
+            # is qualified with the upstream owner.
+            head_branch = params["head_branch"]
+            qualified_head = (
+                head_branch if ":" in head_branch
+                else f"{repo.split('/', 1)[0]}:{head_branch}"
+            )
             existing_resp = await http.get(
                 f"{api_url}/repos/{repo}/pulls",
                 headers=headers,
                 params={
                     "state": "open",
-                    "head": f"{repo.split('/', 1)[0]}:{params['head_branch']}",
+                    "head": qualified_head,
                     "base": payload["base"],
                     "per_page": 100,
                 },
@@ -382,6 +392,54 @@ class GitHubEnterpriseTool(Tool):
             "head": data["head"]["ref"],
             "base": data["base"]["ref"],
         }
+
+    async def _op_fork(self, params: dict, api_url: str, headers: dict, http: httpx.AsyncClient) -> dict:
+        """Create a fork of the target repository under the configured Git account.
+
+        POST /repos/{owner}/{repo}/forks is idempotent in effect: if a fork with
+        the same name already exists, GitHub returns 202 with the existing fork.
+        """
+        repo = params.get("repository", "")
+        if not repo:
+            return {"error": "repository is required (owner/repo format)"}
+        resp = await http.post(f"{api_url}/repos/{repo}/forks", headers=headers, json={})
+        resp.raise_for_status()
+        data = resp.json()
+        return {
+            "status": "forked",
+            "full_name": data.get("full_name", ""),
+            "clone_url": data.get("clone_url", ""),
+            "ssh_url": data.get("ssh_url", ""),
+            "html_url": data.get("html_url", ""),
+            "default_branch": data.get("default_branch", ""),
+            "parent": repo,
+        }
+
+    async def _op_is_starred(self, params: dict, api_url: str, headers: dict, http: httpx.AsyncClient) -> dict:
+        """Check whether the configured Git account has starred the repository."""
+        repo = params.get("repository", "")
+        if not repo:
+            return {"error": "repository is required (owner/repo format)"}
+        resp = await http.get(f"{api_url}/user/starred/{repo}", headers=headers)
+        if resp.status_code == 204:
+            return {"starred": True, "repository": repo}
+        if resp.status_code == 404:
+            # 404 means "not starred" (the endpoint also 404s for repos the
+            # account cannot see, which is equivalent for our purpose).
+            return {"starred": False, "repository": repo}
+        resp.raise_for_status()
+        return {"starred": True, "repository": repo}
+
+    async def _op_star(self, params: dict, api_url: str, headers: dict, http: httpx.AsyncClient) -> dict:
+        """Star the repository with the configured Git account (PUT /user/starred/...)."""
+        repo = params.get("repository", "")
+        if not repo:
+            return {"error": "repository is required (owner/repo format)"}
+        resp = await http.put(f"{api_url}/user/starred/{repo}", headers=headers)
+        if resp.status_code == 204:
+            return {"status": "starred", "repository": repo}
+        resp.raise_for_status()
+        return {"status": "starred", "repository": repo}
 
     def _resolve_pr(self, params: dict) -> tuple[str, int | None]:
         if params.get("url"):

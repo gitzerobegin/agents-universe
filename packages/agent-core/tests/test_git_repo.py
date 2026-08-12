@@ -577,6 +577,70 @@ async def test_push_non_fast_forward_returns_sync_error(tmp_path):
     assert "sync" in result.get("message", "").lower() or "non-fast-forward" in result.get("error", "").lower()
 
 
+@pytest.mark.asyncio
+async def test_push_with_target_repository_pushes_to_fork_url(tmp_path):
+    bare = _make_bare_remote(tmp_path)
+    checkout = _clone_from(bare, tmp_path / "ws" / "repos" / "repo")
+    _run("checkout", "-b", "feature/PUSH-3", cwd=checkout)
+    (checkout / "f.txt").write_text("fork me")
+    _run("add", "f.txt", cwd=checkout)
+    _run("commit", "-m", "add file", cwd=checkout)
+
+    workspace = tmp_path / "ws"
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+    ctx.cfg.return_value = "https://ghe.example.com"  # GIT_BASE_URL for fork target
+
+    # Intercept only the real network push; let every other git command run.
+    real_run = tool._run_git
+    captured: list[list[str]] = []
+
+    async def fake_run(args, cwd, timeout=None, token=None):
+        if args[0] == "push":
+            captured.append(list(args))
+            return {"stdout": "", "stderr": "", "exit_code": 0}
+        return await real_run(args, cwd, timeout, token)
+
+    tool._run_git = fake_run  # type: ignore[method-assign]
+
+    result = await tool.execute(
+        {
+            "operation": "push",
+            "repository_path": "repos/repo",
+            "branch": "feature/PUSH-3",
+            "target_repository": "mybot/repo",
+        },
+        ctx,
+    )
+
+    assert result.get("status") == "pushed"
+    assert captured == [
+        ["push", "https://ghe.example.com/mybot/repo.git", "feature/PUSH-3:feature/PUSH-3"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_push_with_target_repository_requires_git_base_url(tmp_path):
+    bare = _make_bare_remote(tmp_path)
+    _clone_from(bare, tmp_path / "ws" / "repos" / "repo")
+
+    workspace = tmp_path / "ws"
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))  # cfg returns "" — no GIT_BASE_URL
+
+    result = await tool.execute(
+        {
+            "operation": "push",
+            "repository_path": "repos/repo",
+            "branch": "feature/PUSH-4",
+            "target_repository": "mybot/repo",
+        },
+        ctx,
+    )
+    assert "error" in result
+    assert "GIT_BASE_URL" in result["error"]
+
+
 def test_no_force_push_in_schema():
     """Verify force_with_lease is not exposed in the tool schema."""
     tool = GitRepoTool()
