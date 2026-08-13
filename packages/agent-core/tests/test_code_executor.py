@@ -10,14 +10,17 @@ from agent_core.tools.base import ToolContext
 from agent_core.tools.code_executor import CodeExecutorTool
 
 
-def make_context(project_fs_path: str) -> ToolContext:
-    return ToolContext(
+def make_context(project_fs_path: str, *, settings: dict[str, str] | None = None) -> ToolContext:
+    ctx = ToolContext(
         project_id="proj",
         project_fs_path=project_fs_path,
         conversation_id="conv",
         user_id="user-1",
         db_session=None,
     )
+    if settings:
+        ctx.integration_settings = settings
+    return ctx
 
 
 # ---------------------------------------------------------------------------
@@ -1073,3 +1076,104 @@ def test_bash_validate_denies_project_escape_redirect(tmp_path):
     proj = tmp_path / "proj-a"
     proj.mkdir()
     assert CodeExecutorTool._validate_bash("echo hi > ../other/x", proj) is not None
+
+
+# ---------------------------------------------------------------------------
+# python-playwright language mode
+# ---------------------------------------------------------------------------
+
+
+async def test_pw_allows_subprocess_import(sibling_projects, guarded_temp):
+    """python-playwright mode allows subprocess in code text (browser launch)."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import subprocess; print('ok')", "language": "python-playwright"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert "ok" in result["stdout"]
+
+
+async def test_pw_blocks_dangerous_imports(sibling_projects, guarded_temp):
+    """python-playwright mode still blocks os.system, pty, ctypes, etc."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import os; os.system('echo hi')", "language": "python-playwright"},
+        make_context(str(proj_a)),
+    )
+    assert "error" in result
+
+
+async def test_pw_os_system_blocked_at_runtime(sibling_projects, guarded_temp):
+    """os.system is blocked by the audit hook even in non-strict mode."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "m = __import__('os'); m.system('echo hi')", "language": "python-playwright"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code", 1) != 0
+    assert "agent-guard" in result.get("stderr", "")
+
+
+async def test_pw_file_guard_still_active(sibling_projects, guarded_temp):
+    """File-access guard still confines reads to the project workspace."""
+    proj_a, proj_b, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": f"open(r'{proj_b / 'secret.txt'}').read()", "language": "python-playwright"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code", 1) != 0
+    assert "agent-guard" in result.get("stderr", "")
+
+
+async def test_pw_nonlocalhost_socket_blocked(sibling_projects, guarded_temp):
+    """With SANDBOX_NETWORK=localhost, non-localhost destinations are still
+    blocked in python-playwright mode."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import socket; s=socket.socket(); s.connect(('8.8.8.8', 80))",
+         "language": "python-playwright"},
+        make_context(str(proj_a), settings={"SANDBOX_NETWORK": "localhost"}),
+    )
+    assert result.get("exit_code", 1) != 0
+    assert "agent-guard" in result.get("stderr", "")
+
+
+async def test_pw_localhost_socket_allowed(sibling_projects, guarded_temp):
+    """SANDBOX_NETWORK=localhost still allows loopback connections in
+    python-playwright mode."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    # Connecting to localhost on a port where nothing listens should fail with
+    # ConnectionRefused, NOT with agent-guard PermissionError.
+    result = await tool.execute(
+        {"code": "import socket; s=socket.socket(); s.connect(('127.0.0.1', 1))",
+         "language": "python-playwright"},
+        make_context(str(proj_a), settings={"SANDBOX_NETWORK": "localhost"}),
+    )
+    # The connect call itself is allowed (no agent-guard), but it fails at the
+    # OS level (connection refused / timeout).
+    stderr = result.get("stderr", "")
+    assert "agent-guard" not in stderr, stderr
+
+
+async def test_pw_network_all_by_default(sibling_projects, guarded_temp):
+    """Unset SANDBOX_NETWORK defaults to allow-all: python-playwright can use
+    the full Playwright stack (downloads, screen recording), so no
+    agent-guard denial appears on any socket call."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import socket; socket.getaddrinfo('127.0.0.1', 80); "
+                 "s=socket.socket(); s.connect(('127.0.0.1', 1))",
+         "language": "python-playwright"},
+        make_context(str(proj_a)),
+    )
+    stderr = result.get("stderr", "")
+    assert "agent-guard" not in stderr, stderr
+

@@ -35,6 +35,7 @@ from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
 _TIMEOUT = 30
+_PW_TIMEOUT = 120
 _MAX_OUTPUT = 20_000
 
 # Bash control-structure keywords whose lines are skipped during validation.
@@ -269,13 +270,18 @@ _SUBST_RE = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 class CodeExecutorTool(Tool):
     name = "code_executor"
     prompt_hint = (
-        "For computation or data processing that needs real code. Sandboxed: no network, "
-        "30s timeout, file access confined to the project workspace — do not use it to "
-        "reach URLs or the host system."
+        "For computation or data processing that needs real code. File access confined "
+        "to the project workspace; network follows the SANDBOX_NETWORK policy "
+        "(default: allowed), 30s timeout. Use language=python-playwright for browser "
+        "automation (Playwright Python): subprocess + network allowed so the agent can "
+        "drive a real browser - downloads, screen recording, screenshots, etc."
     )
     description = (
-        "Execute Python or Bash code in a sandboxed subprocess. "
-        "30 second timeout. No network access. "
+        "Execute Python, Python-Playwright, or Bash code in a sandboxed subprocess. "
+        "Python/Bash: 30s timeout. Network follows the SANDBOX_NETWORK policy "
+        "(default: allowed; 'localhost' or 'none' restrict it). "
+        "python-playwright: 120s timeout, subprocess + network allowed for browser "
+        "automation via the Playwright Python library. "
         "Python code runs under a file-access guard that restricts reads/writes to "
         "the project directory; cross-project access via ../ or absolute paths is blocked. "
         "The working directory is the project root, available as the PROJECT_DIR env var. "
@@ -291,7 +297,7 @@ class CodeExecutorTool(Tool):
             "code": {"type": "string", "description": "Code to execute"},
             "language": {
                 "type": "string",
-                "enum": ["python", "bash"],
+                "enum": ["python", "bash", "python-playwright"],
                 "default": "python",
             },
         },
@@ -303,6 +309,12 @@ class CodeExecutorTool(Tool):
     # rejected, while library imports keep working.
     _BLOCKED_IMPORTS = re.compile(
         r"\b(subprocess|os\.system|os\.popen|os\.execv|os\.execl|os\.fork|pty|ctypes|_ctypes|pexpect|fabric|invoke)\b"
+    )
+    # Playwright mode allows subprocess (browser launch) but still blocks
+    # direct os.system/fork/pty/ctypes etc. The audit hook blocks the
+    # runtime calls regardless; this regex is the text-level first gate.
+    _BLOCKED_IMPORTS_PW = re.compile(
+        r"\b(os\.system|os\.popen|os\.execv|os\.execl|os\.fork|pty|ctypes|_ctypes|pexpect|fabric|invoke)\b"
     )
     _BLOCKED_BASH = re.compile(
         # interpreters bypass the python-only audit hook (perl -e runs
@@ -340,6 +352,8 @@ class CodeExecutorTool(Tool):
 
         if language == "python" and self._BLOCKED_IMPORTS.search(code):
             return {"error": "Code uses a blocked module (subprocess, os.system, etc.). Use the shell tool for commands."}
+        if language == "python-playwright" and self._BLOCKED_IMPORTS_PW.search(code):
+            return {"error": "Code uses a blocked module (os.system, pty, ctypes, etc.). Use the shell tool for commands."}
         if language == "bash":
             # ANSI-C quoting ($'\x2fetc\x2fpasswd') hides '/' and '..'
             # inside a token that bash decodes at runtime — the shlex
@@ -382,7 +396,7 @@ class CodeExecutorTool(Tool):
             output_dir = work_dir / "output"
             output_dir.mkdir(exist_ok=True)
 
-            if language == "python":
+            if language in ("python", "python-playwright"):
                 code_file = work_dir / "script.py"
                 # newline="" out on Windows: text-mode write_text would
                 # translate \n to \r\n, and a bash script read back on Linux
@@ -406,12 +420,28 @@ class CodeExecutorTool(Tool):
             # _BLOCKED_PYTHON regex above as a second layer; subprocess import
             # stays allowed so matplotlib/pandas keep working).
             extra: dict[str, str] = {
-                "HOME": str(work_dir),
                 "OUTPUT_DIR": str(output_dir),
                 "PROJECT_DIR": str(project_cwd),
             }
+            # Network policy follows the SANDBOX_NETWORK config (see
+            # .env.example): unset/empty -> allow all network (Playwright
+            # downloads, screen recording, ...); localhost -> loopback only;
+            # none -> all sockets blocked. Only a restricting mode needs to
+            # be passed down; "all" is the sitecustomize default.
+            network_mode = (context.cfg("SANDBOX_NETWORK") or "").strip().lower()
             if language == "python":
+                extra["HOME"] = str(work_dir)
                 extra.update(python_guard_env(project_cwd, strict=True))
+                if network_mode in ("localhost", "none"):
+                    extra["_AGENT_NETWORK_MODE"] = network_mode
+            elif language == "python-playwright":
+                # Keep the real HOME so Playwright finds browser binaries
+                # (PLAYWRIGHT_BROWSERS_PATH is inherited from the Docker ENV).
+                # Non-strict: allow subprocess.Popen for browser launching.
+                # Network follows SANDBOX_NETWORK (default: allow all).
+                extra.update(python_guard_env(project_cwd, strict=False))
+                if network_mode in ("localhost", "none"):
+                    extra["_AGENT_NETWORK_MODE"] = network_mode
 
             try:
                 proc = await asyncio.create_subprocess_exec(
@@ -427,12 +457,13 @@ class CodeExecutorTool(Tool):
                     # grandchild dies with the tree on timeout/abort.
                     **spawn_in_new_session(),
                 )
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_TIMEOUT)
+                timeout = _PW_TIMEOUT if language == "python-playwright" else _TIMEOUT
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             except asyncio.TimeoutError:
                 terminate_process_tree(proc)
                 await proc.wait()
-                _log.warning("code_executor timed out after %ds (language=%s)", _TIMEOUT, language)
-                return {"error": f"Execution timed out after {_TIMEOUT}s", "exit_code": -1}
+                _log.warning("code_executor timed out after %ds (language=%s)", timeout, language)
+                return {"error": f"Execution timed out after {timeout}s", "exit_code": -1}
             except asyncio.CancelledError:
                 # Task cancelled: kill the child before its finally-rmtree of
                 # work_dir (a live child would hold the script file open).

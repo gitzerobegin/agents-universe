@@ -107,6 +107,14 @@ if _project_root:
             p = _canon(xdg_cache)
             write.add(p)
             read.add(p)
+        # Playwright browser binaries installed via Docker (PLAYWRIGHT_BROWSERS_PATH
+        # is set as a Docker ENV). Playwright reads these to launch Chromium.
+        pw_browsers = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        if pw_browsers:
+            try:
+                read.add(_canon(pw_browsers))
+            except OSError:
+                pass
         # This guard's own directory is prepended to PYTHONPATH; the import
         # machinery stats it on every post-hook import, so it must be readable.
         read.add(_canon(os.path.dirname(os.path.abspath(__file__))))
@@ -144,6 +152,15 @@ if _project_root:
     # import is accepted defense-in-depth risk (same tier as subprocess).
     _BLOCKED_IMPORTS = frozenset({"pty"})
     _STRICT = os.environ.get(_BLOCK_SUBPROCESS_ENV) == "1"
+    # Network policy for sandboxed Python (code_executor's SANDBOX_NETWORK
+    # config, see .env.example). Default "all": no interception — the agent
+    # needs full Playwright functionality (downloads, screen recording, ...).
+    # "localhost": only loopback connections (Playwright talks to its browser
+    # subprocess via WebSocket on a loopback port). "none": all sockets
+    # blocked — the old strict behavior that kept a sandboxed script from
+    # reaching Redis/MSSQL/API on the compose network.
+    _NETWORK_MODE = os.environ.get("_AGENT_NETWORK_MODE", "all")
+    _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "0.0.0.0"})
     # NOTE: strict mode deliberately does NOT block `import subprocess`.
     # matplotlib and pandas import it internally (font probing, IO helpers);
     # blocking the import broke both. The guard instead denies the Popen CALL
@@ -303,18 +320,40 @@ if _project_root:
         if event in (
             "socket.socket", "socket.__new__", "socket.connect", "socket.getaddrinfo",
         ):
-            # No network access, enforced: a sandboxed script that connects to
-            # the deployment's Redis/MSSQL/API could read sessions or other
-            # secrets from inside the compose network. The socket constructor
-            # event is named socket.__new__ on Python 3.12 and was renamed to
-            # socket.socket in 3.13 — both are listed so every supported
-            # interpreter is covered (covers http.client, urllib, requests,
-            # raw ssl); connect/getaddrinfo close the direct-call gaps.
-            # socketpair's own internal socket()/connect calls are exempted
-            # (see _from_socketpair) so asyncio's self-pipe keeps working;
-            # getaddrinfo is never used by socketpair and stays blocked.
+            # Network policy follows _AGENT_NETWORK_MODE ("all" by default):
+            # "all" intercepts nothing; "localhost" allows loopback only
+            # (Playwright's WebSocket to its browser subprocess); "none"
+            # blocks everything, so a sandboxed script cannot read sessions
+            # or secrets from Redis/MSSQL/API on the compose network. The
+            # socket constructor event is named socket.__new__ on Python 3.12
+            # and was renamed to socket.socket in 3.13 - both are listed so
+            # every supported interpreter is covered (covers http.client,
+            # urllib, requests, raw ssl); connect/getaddrinfo close the
+            # direct-call gaps. socketpair's own internal socket()/connect
+            # calls are exempted (see _from_socketpair) so asyncio's self-pipe
+            # keeps working in every mode; getaddrinfo is never used by
+            # socketpair and stays gated by the mode below.
             if event != "socket.getaddrinfo" and _from_socketpair(sys._getframe(2)):
                 return
+            if _NETWORK_MODE == "all":
+                return
+            if _NETWORK_MODE == "localhost":
+                if event in ("socket.socket", "socket.__new__"):
+                    return
+                if event == "socket.connect" and len(args) >= 2:
+                    addr = args[1]
+                    if isinstance(addr, (tuple, list)) and addr:
+                        host = addr[0]
+                        if isinstance(host, str) and host in _LOCALHOST_HOSTS:
+                            return
+                if event == "socket.getaddrinfo" and args:
+                    host = args[0]
+                    if isinstance(host, str) and host in _LOCALHOST_HOSTS:
+                        return
+                raise PermissionError(
+                    "[agent-guard] network access is limited to localhost "
+                    "in this sandbox mode"
+                )
             raise PermissionError(
                 "[agent-guard] network access is blocked in the agent sandbox"
             )

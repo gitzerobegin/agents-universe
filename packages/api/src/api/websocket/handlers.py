@@ -870,6 +870,7 @@ async def _handle_message(
                 "GIT_API_BASE_PATH":    _s.git_api_base_path,
                 "HTTPS_PROXY":          _s.https_proxy,
                 "NO_PROXY":             ",".join(filter(None, [_s.no_proxy, _s.app_no_proxy])),
+                "SANDBOX_NETWORK":      _s.sandbox_network,
             }
 
             # Override system integration settings with per-user base_urls

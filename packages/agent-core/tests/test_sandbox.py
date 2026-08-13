@@ -48,7 +48,11 @@ def guarded_env(project_root: Path, fake_temp: Path, *, strict: bool = False) ->
     env = dict(os.environ)
     env.pop("_AGENT_PROJECT_ROOT", None)
     env.pop("_AGENT_BLOCK_SUBPROCESS", None)
+    env.pop("_AGENT_NETWORK_MODE", None)
     env.update(python_guard_env(project_root, strict=strict))
+    # The guard's network default is now "all" (SANDBOX_NETWORK unset). These
+    # tests assert the blocking behavior, so pin the child to the old default.
+    env["_AGENT_NETWORK_MODE"] = "none"
     # Relocate the child's tempfile.gettempdir() so sandbox_dirs stay outside it.
     for var in ("TEMP", "TMP", "TMPDIR"):
         env[var] = str(fake_temp)
@@ -571,6 +575,42 @@ def test_guard_allows_socketpair_self_pipe(sandbox_dirs):
             cwd=proj_a, env=env,
         )
         assert r.returncode != 0 and "agent-guard" in r.stderr
+
+
+def test_guard_allows_network_by_default(sandbox_dirs):
+    """Without _AGENT_NETWORK_MODE the guard intercepts nothing — the
+    SANDBOX_NETWORK=unset default gives agent code full Playwright
+    functionality (downloads, screen recording, outbound APIs)."""
+    proj_a, _, fake_temp = sandbox_dirs
+    env = guarded_env(proj_a, fake_temp)
+    env.pop("_AGENT_NETWORK_MODE", None)
+    r = run_python(
+        "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM); "
+        "socket.getaddrinfo('127.0.0.1', 80); print('net-ok')",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "net-ok" in r.stdout
+
+
+def test_guard_localhost_mode_blocks_nonloopback(sandbox_dirs):
+    """SANDBOX_NETWORK=localhost keeps the loopback (Playwright's WebSocket
+    to its browser subprocess) but blocks any other destination."""
+    proj_a, _, fake_temp = sandbox_dirs
+    env = guarded_env(proj_a, fake_temp)
+    env["_AGENT_NETWORK_MODE"] = "localhost"
+    r = run_python(
+        "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM); "
+        "socket.getaddrinfo('127.0.0.1', 80); print('loopback-ok')",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "loopback-ok" in r.stdout
+    r = run_python(
+        "import socket; socket.getaddrinfo('example.com', 80)",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode != 0 and "agent-guard" in r.stderr
 
 
 def test_guard_sets_dont_write_bytecode(sandbox_dirs):

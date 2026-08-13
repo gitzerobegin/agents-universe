@@ -83,6 +83,11 @@ class Settings(BaseSettings):
     # TLS / SSL for Playwright browser requests (set False to ignore self-signed certs).
     browser_ssl_verify: bool = True
 
+    # Network policy for Python executed by agents (code_executor):
+    # "" (default) -> allow all network (Playwright downloads, screen recording, ...);
+    # "localhost"  -> loopback only; "none" -> all sockets blocked.
+    sandbox_network: str = ""
+
     # System default model (OpenAI-compatible fallback when user has no configs)
     system_default_model_id: str = ""
     system_default_base_url: str = ""
