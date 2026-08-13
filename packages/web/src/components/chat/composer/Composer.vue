@@ -34,7 +34,7 @@
     <div class="composer-editor" ref="editorWrap" />
 
     <!-- Popups -->
-    <MentionPopup v-if="showMention" @select="insertMention" @close="showMention = false" />
+    <MentionPopup v-if="showMention" @select="insertMention" @close="closeMention" />
     <SlashPopup v-if="showSlash" @select="insertSlash" @close="showSlash = false" />
 
     <!-- Actions -->
@@ -202,9 +202,11 @@ function clearAttachments() {
   attachments.value = []
 }
 
-// Clear pending attachments when switching conversations. Uploaded bytes live
-// in the server's in-memory store and expire via TTL — nothing to clean up.
-watch(() => props.conversationId, clearAttachments)
+// Clear draft (editor text + attachments) when switching conversations.
+// Without this, text typed for conversation A follows the reused component
+// into conversation B and gets sent there. Uploaded bytes live in the
+// server's in-memory store and expire via TTL — nothing to clean up.
+watch(() => props.conversationId, clearDraft)
 
 function onFileInput(e: Event) {
   const input = e.target as HTMLInputElement
@@ -260,6 +262,20 @@ onMounted(() => {
     const lastChar = text[update.state.selection.main.head - 1]
     if (lastChar === '@') { showMention.value = true; showSlash.value = false }
     else if (lastChar === '/' && text.trim() === '/') { showSlash.value = true; showMention.value = false }
+    else {
+      // The slash panel closes when typing past "/" — the mention panel
+      // needs the symmetric guard. Without it, a programmatic doc change
+      // (e.g. clearDraft on conversation switch) leaves showMention open
+      // with an empty document; the next popup click dispatches from:
+      // pos-1 = -1 and crashes CodeMirror with a RangeError.
+      if (showMention.value) showMention.value = false
+      if (showSlash.value) {
+        // The user kept typing past "/" (or deleted it) — the slash panel must
+        // close, or its document-level Enter handler would later replace the
+        // WHOLE editor text with "/<cmd> " .
+        showSlash.value = false
+      }
+    }
   })
 
   // Paste images / files from clipboard, and drag-and-drop files onto the editor
@@ -307,7 +323,11 @@ onMounted(() => {
   })
 })
 
-onBeforeUnmount(() => view?.destroy())
+onBeforeUnmount(() => {
+  view?.destroy()
+  // Revoke any pending attachment object URLs — nothing else does on teardown.
+  clearAttachments()
+})
 
 function selectConfig(configId: string) {
   selectedConfigId.value = configId
@@ -322,16 +342,24 @@ function submit() {
     .map(a => a.record!)
   if (!content && !ready.length) return
 
-  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: '' } })
-  isEmpty.value = true
-  clearAttachments()
-
+  // Do NOT clear the editor here: the parent only clears on a successful
+  // send (it calls clearDraft()), so a failed send (WS down) keeps the
+  // user's draft instead of silently losing it.
   emit('submit', {
     content,
     config_id: selectedConfigId.value ?? undefined,
     attachments: ready.length ? ready : undefined,
   })
 }
+
+function clearDraft() {
+  if (!view) return
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: '' } })
+  isEmpty.value = true
+  clearAttachments()
+}
+
+defineExpose({ clearDraft })
 
 function insertMention(slug: string) {
   if (!view) return
@@ -343,6 +371,13 @@ function insertMention(slug: string) {
   })
   showMention.value = false
   view.focus()
+}
+
+function closeMention() {
+  showMention.value = false
+  // Escape closes the popup, but its autofocused input had taken focus from
+  // the editor — hand focus back or the next keystrokes go nowhere.
+  view?.focus()
 }
 
 function insertSlash(cmd: string) {

@@ -1,6 +1,7 @@
 """Durable, recoverable hard deletion of project data and workspaces."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -21,6 +22,7 @@ from api.models.project_secret import ProjectSecret
 from api.models.script import AutomationScript, ScriptRun
 from api.models.task_event import TaskEvent
 from api.paths import PROJECTS_ROOT
+from api.websocket.manager import manager
 
 _log = logging.getLogger("agents_universe.project_deletion")
 _RUNNING = ("pending", "running")
@@ -106,6 +108,11 @@ async def _check_delete(db: AsyncSession, project: Project) -> None:
     )
     if task.first() or run.first():
         raise DeletionError(409, "PROJECT_HAS_RUNNING_WORK", "Project has pending or running work")
+    # In-flight WebSocket agent sessions are not visible in the DB (no row
+    # exists until the turn ends) but they hold the workspace open — deleting
+    # now would break every subsequent tool call mid-turn.
+    if manager.get_running_for_project(project.project_id):
+        raise DeletionError(409, "PROJECT_HAS_RUNNING_WORK", "Project has an active agent session running")
 
 
 async def _job_error(db: AsyncSession, job_id: str, exc: Exception, *, failed: bool = True) -> None:
@@ -149,7 +156,9 @@ async def delete_project(db: AsyncSession, project_id: str, owner_id: str, confi
             trash.parent.mkdir(parents=True, exist_ok=True)
             if _reparse_point(trash.parent):
                 raise DeletionError(422, "UNSAFE_PATH", "Trash root is a reparse point")
-            source.rename(trash)
+            # rename is synchronous filesystem work — a GB-scale workspace
+            # rename must not stall the event loop (all WS streams / HTTP).
+            await asyncio.to_thread(source.rename, trash)
             quarantined = True
         await db.execute(update(ProjectDeletionJob).where(ProjectDeletionJob.job_id == job_id).values(
             status="quarantined", quarantined_at=_now(), last_attempt_at=_now(),
@@ -208,7 +217,9 @@ async def delete_project(db: AsyncSession, project_id: str, owner_id: str, confi
         raise DeletionError(503, "PROJECT_DELETE_PENDING", "Project deletion is pending cleanup", deletion_id=job_id, retryable=True) from exc
 
     try:
-        _purge(trash)
+        # _purge walks and rmtree's the whole workspace tree — run it off the
+        # event loop or a big project would stall every connection.
+        await asyncio.to_thread(_purge, trash)
     except Exception as exc:
         # DB deletion is already durable. Keep the db_deleted phase and trash;
         # changing it to failed would obscure that the source is gone.
@@ -238,7 +249,7 @@ async def startup_sweep(db: AsyncSession) -> None:
             # A missing project is safe to purge only after DB deletion was (or
             # could have been) reached. Source is never touched in this branch.
             if job.status == "db_deleted":
-                _purge(trash)
+                await asyncio.to_thread(_purge, trash)
                 await db.execute(delete(ProjectDeletionJob).where(ProjectDeletionJob.job_id == job.job_id))
                 await db.commit()
         except Exception as exc:

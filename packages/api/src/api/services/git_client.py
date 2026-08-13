@@ -22,6 +22,10 @@ class GitClient:
         self.api_base_path = api_base_path or settings.git_api_base_path
         self.token = token
         self.timeout = 30.0
+        # internal endpoints (Jira Server, Gitea, Confluence)
+        # frequently use self-signed certs; the verify flag was configured in
+        # settings but never passed to the per-call clients.
+        self.ssl_verify = settings.git_ssl_verify
 
     @property
     def api_url(self) -> str:
@@ -37,7 +41,7 @@ class GitClient:
         }
 
     async def get_user(self) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(f"{self.api_url}/user", headers=self._headers)
             resp.raise_for_status()
             return resp.json()
@@ -59,7 +63,7 @@ class GitClient:
         if head:
             params["head"] = head
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(
                 f"{self.api_url}/repos/{owner}/{repo}/pulls",
                 headers=self._headers,
@@ -79,7 +83,7 @@ class GitClient:
         return prs
 
     async def get_pr(self, owner: str, repo: str, number: int) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(
                 f"{self.api_url}/repos/{owner}/{repo}/pulls/{number}",
                 headers=self._headers,
@@ -88,7 +92,7 @@ class GitClient:
             return resp.json()
 
     async def get_pr_files(self, owner: str, repo: str, number: int) -> list[dict]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(
                 f"{self.api_url}/repos/{owner}/{repo}/pulls/{number}/files",
                 headers=self._headers,
@@ -98,7 +102,7 @@ class GitClient:
             return resp.json()
 
     async def get_pr_commits(self, owner: str, repo: str, number: int) -> list[dict]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(
                 f"{self.api_url}/repos/{owner}/{repo}/pulls/{number}/commits",
                 headers=self._headers,
@@ -108,7 +112,7 @@ class GitClient:
             return resp.json()
 
     async def get_commit_status(self, owner: str, repo: str, sha: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(
                 f"{self.api_url}/repos/{owner}/{repo}/commits/{sha}/status",
                 headers=self._headers,
@@ -117,7 +121,7 @@ class GitClient:
             return resp.json()
 
     async def get_check_runs(self, owner: str, repo: str, sha: str) -> list[dict]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(
                 f"{self.api_url}/repos/{owner}/{repo}/commits/{sha}/check-runs",
                 headers=self._headers,
@@ -127,7 +131,7 @@ class GitClient:
             return resp.json().get("check_runs", [])
 
     async def approve_pr(self, owner: str, repo: str, number: int, body: str = "LGTM") -> dict:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.post(
                 f"{self.api_url}/repos/{owner}/{repo}/pulls/{number}/reviews",
                 headers=self._headers,
@@ -151,7 +155,7 @@ class GitClient:
         if sha:
             payload["sha"] = sha
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.put(
                 f"{self.api_url}/repos/{owner}/{repo}/pulls/{number}/merge",
                 headers=self._headers,
@@ -169,7 +173,7 @@ class GitClient:
 
         query = " ".join(q_parts)
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, verify=self.ssl_verify) as client:
             resp = await client.get(
                 f"{self.api_url}/search/issues",
                 headers=self._headers,

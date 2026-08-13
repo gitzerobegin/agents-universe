@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { agentsApi } from '@/api/agents'
 import { modelConfigsApi } from '@/api/modelConfigs'
+import { useConversationStore } from '@/stores/conversation'
 import type { AgentInfo, ModelConfig } from '@/types'
 
 const STORAGE_KEY = 'agents-universe:currentAgentSlug'
@@ -20,8 +21,18 @@ export const useAgentStore = defineStore('agent', () => {
   const loadedForProject = ref<string | null | undefined>(undefined)
 
   function setCurrentAgent(agent: AgentInfo) {
+    const changed = currentAgent.value?.slug !== agent.slug
     currentAgent.value = agent
     localStorage.setItem(STORAGE_KEY, agent.slug)
+    if (changed) {
+      // Conversations are bound to (project, agent). Switching agents while
+      // away from the chat page (or mid-stream) must not leave the previous
+      // agent's conversation active — otherwise returning to the chat page
+      // shows the old agent's messages with no trigger to reload. ChatPage's
+      // agentSlug watcher then picks up (close connections + load latest)
+      // when mounted; reset() here covers every other path.
+      useConversationStore().reset()
+    }
   }
 
   function setAgents(list: AgentInfo[]) {
@@ -37,24 +48,46 @@ export const useAgentStore = defineStore('agent', () => {
     }
   }
 
+  // Monotonic guard: a slow response for an older scope must not overwrite the
+  // agents of a newer scope (e.g. rapid project A → B switching).
+  let fetchSeq = 0
+
+  /** Scope hygiene for the current agent, run on EVERY fetchAgents call —
+   * including the cache-hit path, which previously skipped it and let a
+   * project-scoped agent from another project leak into this scope (and
+   * never restored the right selection when returning to a cached scope). */
+  function _reconcileCurrentAgent(scope: string | null) {
+    // A project agent from another project must never leak into this scope:
+    // reset the current agent if it is scoped elsewhere.
+    if (currentAgent.value?.project_id && currentAgent.value.project_id !== scope) {
+      currentAgent.value = null
+    }
+    if (agents.value.length > 0 && !currentAgent.value) {
+      const savedSlug = localStorage.getItem(STORAGE_KEY)
+      const saved = savedSlug
+        ? agents.value.find(a => a.slug === savedSlug && !a.project_id) ?? agents.value.find(a => a.slug === savedSlug)
+        : null
+      currentAgent.value = saved ?? agents.value[0]
+    }
+  }
+
   async function fetchAgents(projectId?: string | null) {
     const scope: string | null = projectId ?? null
-    if (loadedForProject.value === scope) return
+    // Bump the monotonic guard even on the cached early-return path: a
+    // fetchAgents(A) while B's response is still in flight must invalidate
+    // it — otherwise B's late response still matches (its seq is the last
+    // bump) and writes B's agents into the UI while project A is active
+    // .
+    const seq = ++fetchSeq
+    if (loadedForProject.value === scope) {
+      _reconcileCurrentAgent(scope)
+      return
+    }
     try {
       const data = await agentsApi.getAgents(scope ?? undefined)
+      if (seq !== fetchSeq) return
       agents.value = data
-      // A project agent from another project must never leak into this scope:
-      // reset the current agent if it is scoped elsewhere.
-      if (currentAgent.value?.project_id && currentAgent.value.project_id !== scope) {
-        currentAgent.value = null
-      }
-      if (data.length > 0 && !currentAgent.value) {
-        const savedSlug = localStorage.getItem(STORAGE_KEY)
-        const saved = savedSlug
-          ? data.find(a => a.slug === savedSlug && !a.project_id) ?? data.find(a => a.slug === savedSlug)
-          : null
-        currentAgent.value = saved ?? data[0]
-      }
+      _reconcileCurrentAgent(scope)
       loadedForProject.value = scope
       loaded.value = true
     } catch (e) {

@@ -2,7 +2,12 @@
   <div class="tool-call-card" :class="'tool-call-' + call.status">
     <div class="tool-call-header" @click="expanded = !expanded">
       <span class="tool-call-status-icon" :class="'status-' + call.status">{{ statusIcon }}</span>
-      <span class="tool-call-name">{{ call.tool }}</span>
+      <template v-if="mcpServer">
+        <span class="mcp-badge">MCP</span>
+        <span class="tool-call-name">{{ mcpToolName }}</span>
+        <span class="mcp-server-tag">{{ mcpServer }}</span>
+      </template>
+      <span v-else class="tool-call-name">{{ call.tool }}</span>
       <ChevronDown v-if="!expanded" :size="12" />
       <ChevronUp v-else :size="12" />
     </div>
@@ -43,5 +48,18 @@ const statusIcon = computed(() => {
     case 'interrupted': return '⚡'
     default: return '○'
   }
+})
+
+/** Parse mcp__<server>__<tool> names; null when not an MCP tool. */
+const mcpServer = computed(() => {
+  const parts = props.call.tool.split('__')
+  if (parts.length >= 3 && parts[0] === 'mcp') return parts[1]
+  return null
+})
+
+const mcpToolName = computed(() => {
+  const parts = props.call.tool.split('__')
+  if (parts.length >= 3 && parts[0] === 'mcp') return parts.slice(2).join('__')
+  return props.call.tool
 })
 </script>

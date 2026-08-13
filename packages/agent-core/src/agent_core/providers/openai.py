@@ -52,6 +52,18 @@ class OpenAIProvider(LLMProvider):
         self._client = AsyncOpenAI(**kwargs)
         self._model = model
 
+    async def close(self) -> None:
+        """Close the SDK's httpx client (connection pool).
+
+        Agent.close() iterates _provider_cache and calls provider.close() on
+        every provider; without this override each message leaks a keep-alive
+        connection pool for the process lifetime.
+        """
+        try:
+            await self._client.close()
+        except Exception:
+            pass
+
     @property
     def model_name(self) -> str:
         return self._model
@@ -90,7 +102,10 @@ class OpenAIProvider(LLMProvider):
                         })
                     else:
                         content.append({"type": "text", "text": part.get("text", "")})
-                out.append({"role": msg.role, "content": content})
+                d: dict = {"role": msg.role, "content": content}
+                if msg.tool_calls:
+                    d["tool_calls"] = msg.tool_calls
+                out.append(d)
             else:
                 d: dict = {"role": msg.role, "content": msg.content}
                 if msg.tool_calls:
@@ -111,6 +126,15 @@ class OpenAIProvider(LLMProvider):
             for t in tools
         ]
 
+    def _is_reasoning_model(self) -> bool:
+        """o-series / gpt-5 reject max_tokens and temperature (HTTP 400).
+
+        Mirrors the AzureOpenAIProvider override; kept on the base class so
+        plain "openai"-type configs of reasoning models work too.
+        """
+        m = self._model.lower()
+        return any(m.startswith(p) for p in ("o1", "o2", "o3", "o4")) or "gpt-5" in m
+
     async def complete(
         self,
         messages: list[Message],
@@ -121,9 +145,12 @@ class OpenAIProvider(LLMProvider):
         kwargs: dict = dict(
             model=self._model,
             messages=self._to_openai_messages(messages),
-            max_tokens=max_tokens,
-            temperature=temperature,
         )
+        if self._is_reasoning_model():
+            kwargs["max_completion_tokens"] = max_tokens
+        else:
+            kwargs["max_tokens"] = max_tokens
+            kwargs["temperature"] = temperature
         if tools:
             kwargs["tools"] = self._to_openai_tools(tools)
 
@@ -142,12 +169,16 @@ class OpenAIProvider(LLMProvider):
             ] or None,
         )
         raw_stop = choice.finish_reason
+        # Some OpenAI-compatible gateways (vLLM/LM Studio/Ollama) omit usage —
+        # guard against AttributeError or compression silently fails forever
+        # on that gateway .
+        usage = response.usage
         return CompletionResult(
             message=msg,
             usage={
-                "prompt_tokens": response.usage.prompt_tokens,
-                "completion_tokens": response.usage.completion_tokens,
-            },
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+            } if usage is not None else {},
             model=response.model,
             finish_reason=raw_stop,
             stop_reason=StopReason.from_openai(raw_stop),
@@ -163,54 +194,63 @@ class OpenAIProvider(LLMProvider):
         kwargs: dict = dict(
             model=self._model,
             messages=self._to_openai_messages(messages),
-            max_tokens=max_tokens,
-            temperature=temperature,
             stream=True,
             stream_options={"include_usage": True},
         )
+        if self._is_reasoning_model():
+            kwargs["max_completion_tokens"] = max_tokens
+        else:
+            kwargs["max_tokens"] = max_tokens
+            kwargs["temperature"] = temperature
         if tools:
             kwargs["tools"] = self._to_openai_tools(tools)
 
-        async for chunk in await self._client.chat.completions.create(**kwargs):
-            choice = chunk.choices[0] if chunk.choices else None
-            if choice:
-                delta = choice.delta
-                text = delta.content or ""
-                finish = choice.finish_reason
-                normalized = StopReason.from_openai(finish) if finish else None
+        stream = await self._client.chat.completions.create(**kwargs)
+        try:
+            async for chunk in stream:
+                choice = chunk.choices[0] if chunk.choices else None
+                if choice:
+                    delta = choice.delta
+                    text = delta.content or ""
+                    finish = choice.finish_reason
+                    normalized = StopReason.from_openai(finish) if finish else None
 
-                if delta.tool_calls:
-                    if text:
-                        yield StreamChunk(delta=text, tool_call_delta=None, finish_reason=None)
-                    for tc in delta.tool_calls:
-                        tc_delta = {
-                            "index": tc.index,
-                            "id": tc.id or "",
-                            "function": {
-                                "name": getattr(tc.function, "name", "") or "",
-                                "arguments": getattr(tc.function, "arguments", "") or "",
-                            },
-                        }
+                    if delta.tool_calls:
+                        if text:
+                            yield StreamChunk(delta=text, tool_call_delta=None, finish_reason=None)
+                        for tc in delta.tool_calls:
+                            tc_delta = {
+                                "index": tc.index,
+                                "id": tc.id or "",
+                                "function": {
+                                    "name": getattr(tc.function, "name", "") or "",
+                                    "arguments": getattr(tc.function, "arguments", "") or "",
+                                },
+                            }
+                            yield StreamChunk(
+                                delta="",
+                                tool_call_delta=tc_delta,
+                                finish_reason=finish,
+                                stop_reason=normalized,
+                            )
+                    else:
                         yield StreamChunk(
-                            delta="",
-                            tool_call_delta=tc_delta,
+                            delta=text,
+                            tool_call_delta=None,
                             finish_reason=finish,
                             stop_reason=normalized,
                         )
-                else:
+                elif chunk.usage:
                     yield StreamChunk(
-                        delta=text,
-                        tool_call_delta=None,
-                        finish_reason=finish,
-                        stop_reason=normalized,
+                        usage={
+                            "prompt_tokens": chunk.usage.prompt_tokens,
+                            "completion_tokens": chunk.usage.completion_tokens,
+                        },
                     )
-            elif chunk.usage:
-                yield StreamChunk(
-                    usage={
-                        "prompt_tokens": chunk.usage.prompt_tokens,
-                        "completion_tokens": chunk.usage.completion_tokens,
-                    },
-                )
+        finally:
+            # Task cancellation mid-stream otherwise leaves the httpx
+            # connection open until Agent.close(); close it here.
+            await stream.close()
 
     async def embed(self, text: str) -> list[float]:
         response = await self._client.embeddings.create(
@@ -263,9 +303,14 @@ class AzureOpenAIProvider(OpenAIProvider):
         kwargs: dict = dict(
             model=self._model,
             messages=self._to_openai_messages(messages),
-            max_completion_tokens=max_tokens,
         )
-        if not self._is_reasoning_model():
+        # Azure rejects max_completion_tokens for non-reasoning
+        # models (gpt-4o and earlier API versions error with 400). Base class
+        # splits by reasoning model — Azure must too.
+        if self._is_reasoning_model():
+            kwargs["max_completion_tokens"] = max_tokens
+        else:
+            kwargs["max_tokens"] = max_tokens
             kwargs["temperature"] = temperature
         if tools:
             kwargs["tools"] = self._to_openai_tools(tools)
@@ -285,12 +330,16 @@ class AzureOpenAIProvider(OpenAIProvider):
             ] or None,
         )
         raw_stop = choice.finish_reason
+        # Some OpenAI-compatible gateways (vLLM/LM Studio/Ollama) omit usage —
+        # guard against AttributeError or compression silently fails forever
+        # on that gateway .
+        usage = response.usage
         return CompletionResult(
             message=msg,
             usage={
-                "prompt_tokens": response.usage.prompt_tokens,
-                "completion_tokens": response.usage.completion_tokens,
-            },
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+            } if usage is not None else {},
             model=response.model,
             finish_reason=raw_stop,
             stop_reason=StopReason.from_openai(raw_stop),
@@ -306,52 +355,60 @@ class AzureOpenAIProvider(OpenAIProvider):
         kwargs: dict = dict(
             model=self._model,
             messages=self._to_openai_messages(messages),
-            max_completion_tokens=max_tokens,
             stream=True,
             stream_options={"include_usage": True},
         )
-        if not self._is_reasoning_model():
+        if self._is_reasoning_model():
+            kwargs["max_completion_tokens"] = max_tokens
+        else:
+            kwargs["max_tokens"] = max_tokens
             kwargs["temperature"] = temperature
         if tools:
             kwargs["tools"] = self._to_openai_tools(tools)
 
-        async for chunk in await self._client.chat.completions.create(**kwargs):
-            choice = chunk.choices[0] if chunk.choices else None
-            if choice:
-                delta = choice.delta
-                text = delta.content or ""
-                finish = choice.finish_reason
-                normalized = StopReason.from_openai(finish) if finish else None
+        stream = await self._client.chat.completions.create(**kwargs)
+        try:
+            async for chunk in stream:
+                choice = chunk.choices[0] if chunk.choices else None
+                if choice:
+                    delta = choice.delta
+                    text = delta.content or ""
+                    finish = choice.finish_reason
+                    normalized = StopReason.from_openai(finish) if finish else None
 
-                if delta.tool_calls:
-                    if text:
-                        yield StreamChunk(delta=text, tool_call_delta=None, finish_reason=None)
-                    for tc in delta.tool_calls:
-                        tc_delta = {
-                            "index": tc.index,
-                            "id": tc.id or "",
-                            "function": {
-                                "name": getattr(tc.function, "name", "") or "",
-                                "arguments": getattr(tc.function, "arguments", "") or "",
-                            },
-                        }
+                    if delta.tool_calls:
+                        if text:
+                            yield StreamChunk(delta=text, tool_call_delta=None, finish_reason=None)
+                        for tc in delta.tool_calls:
+                            tc_delta = {
+                                "index": tc.index,
+                                "id": tc.id or "",
+                                "function": {
+                                    "name": getattr(tc.function, "name", "") or "",
+                                    "arguments": getattr(tc.function, "arguments", "") or "",
+                                },
+                            }
+                            yield StreamChunk(
+                                delta="",
+                                tool_call_delta=tc_delta,
+                                finish_reason=finish,
+                                stop_reason=normalized,
+                            )
+                    else:
                         yield StreamChunk(
-                            delta="",
-                            tool_call_delta=tc_delta,
+                            delta=text,
+                            tool_call_delta=None,
                             finish_reason=finish,
                             stop_reason=normalized,
                         )
-                else:
+                elif chunk.usage:
                     yield StreamChunk(
-                        delta=text,
-                        tool_call_delta=None,
-                        finish_reason=finish,
-                        stop_reason=normalized,
+                        usage={
+                            "prompt_tokens": chunk.usage.prompt_tokens,
+                            "completion_tokens": chunk.usage.completion_tokens,
+                        },
                     )
-            elif chunk.usage:
-                yield StreamChunk(
-                    usage={
-                        "prompt_tokens": chunk.usage.prompt_tokens,
-                        "completion_tokens": chunk.usage.completion_tokens,
-                    },
-                )
+        finally:
+            # Task cancellation mid-stream otherwise leaves the httpx
+            # connection open until Agent.close(); close it here.
+            await stream.close()

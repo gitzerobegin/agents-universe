@@ -145,15 +145,22 @@ async def get_secret(context: ToolContext, service_key: str, *, environment: str
     candidates: list[tuple[str, dict]] = []
     if environment:
         candidates.append(("AND environment = :env", {**base_params, "env": environment}))
-    # Always try environment IS NULL as a fallback (covers tokens saved without an env tag)
-    candidates.append(("AND environment IS NULL", base_params))
+    # Always try env-agnostic as a fallback (covers tokens saved without an
+    # env tag). Save paths normalize a missing environment to "" — SQL Server
+    # unique indexes treat NULL as distinct, so new rows store '' — but
+    # legacy rows hold NULL. Match both.
+    candidates.append(("AND (environment IS NULL OR environment = '')", base_params))
 
     for env_clause, params in candidates:
         result = await context.db_session.execute(
             text(
                 "SELECT encrypted_value FROM project_secrets "
                 f"WHERE project_id = :pid AND service_key = :skey {env_clause} "
-                "AND is_active = 1 AND secret_name = 'default'"
+                "AND is_active = 1 AND secret_name = 'default' "
+                # Legacy duplicates can linger (NULL + "" rows for the same
+                # key) — prefer the "" row: NULL sorts last in DESC on both
+                # SQL Server and SQLite.
+                "ORDER BY environment DESC"
             ),
             params,
         )

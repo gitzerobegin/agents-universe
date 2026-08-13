@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.config import get_settings
 from api.database import get_db
 from api.dependencies.auth import UserInfo, authorize_project, get_current_user
 from api.models.project import Project
@@ -16,11 +19,29 @@ from api.models.script import AutomationScript, ScriptRun
 
 router = APIRouter(prefix="/api")
 
+# every POST /scripts/{id}/run spawns a sandboxed subprocess with
+# no concurrency cap — any authenticated user could exhaust server memory by
+# firing unlimited runs. Cap concurrent executions; requests beyond the cap
+# queue for a slot instead of failing, so multi-user access never errors.
+_SCRIPT_CONCURRENCY_LIMIT = 3
+_script_semaphore: asyncio.Semaphore | None = None
+
+
+def _script_slot_guard() -> asyncio.Semaphore:
+    """Lazily create the slot semaphore for script runs."""
+    global _script_semaphore
+    if _script_semaphore is None:
+        _script_semaphore = asyncio.Semaphore(_SCRIPT_CONCURRENCY_LIMIT)
+    return _script_semaphore
+
 
 class ScriptCreate(BaseModel):
-    name: str
-    description: str | None = None
-    script_type: str = "python"
+    # Caps mirror the Unicode column widths — MSSQL DataError (500) on
+    # overflow while SQLite silently accepts . content is
+    # UnicodeText (unbounded), no cap needed.
+    name: str = Field(max_length=255)
+    description: str | None = Field(default=None, max_length=2000)
+    script_type: Literal["python", "bash"] = "python"
     content: str
 
 
@@ -77,21 +98,47 @@ async def run_script(
     if not script:
         raise HTTPException(status_code=404, detail="Script not found")
     # The route has no project_id; derive it from the script before authorizing.
-    await authorize_project(str(script.project_id), db, current_user)
+    project = await authorize_project(str(script.project_id), db, current_user)
 
-    run = ScriptRun(
-        script_id=script.script_id,
-        triggered_by=current_user.user_id,
-        status="pending",
-        started_at=datetime.now(timezone.utc),
-    )
-    db.add(run)
-    await db.commit()
+    # Concurrency gate: wait for a free slot rather than refuse — a 429 on a
+    # full gate would fail concurrent multi-user runs. sem.acquire() is
+    # atomic by itself; no probe+lock dance needed.
+    sem = _script_slot_guard()
+    await sem.acquire()
+
+    # commit()/resolve_project_fs_path can throw after acquire() but before
+    # the task exists — release() is only wired to the task's done_callback,
+    # so an error here leaks a slot permanently (3 leaks = every later request
+    # blocks forever). Release on the failure path.
+    try:
+        run = ScriptRun(
+            script_id=script.script_id,
+            triggered_by=current_user.user_id,
+            status="pending",
+            started_at=datetime.now(timezone.utc),
+        )
+        db.add(run)
+        await db.commit()
+
+        # this raw PROJECTS_ROOT/slug join broke child projects (whose
+        # workspace lives under PROJECTS_ROOT/{parent.slug}/projects/{child.slug})
+        # — scripts ran against a nonexistent root-level dir. Use the canonical
+        # resolver instead.
+        from api.paths import resolve_project_fs_path
+        project_fs = await resolve_project_fs_path(str(script.project_id), db)
+    except BaseException:
+        sem.release()
+        raise
 
     task = asyncio.create_task(
-        _execute_script(str(run.run_id), script.content, script.script_type, current_user.user_id)
+        _execute_script(
+            str(run.run_id), script.content, script.script_type,
+            current_user.user_id, project_fs,
+        )
     )
     task.add_done_callback(_on_script_task_done)
+    # Release the slot when the run finishes (success, failure, or cancel).
+    task.add_done_callback(lambda t: sem.release())
     return {"run_id": str(run.run_id), "status": "pending"}
 
 
@@ -104,7 +151,24 @@ def _on_script_task_done(task: asyncio.Task) -> None:
         logging.getLogger("agents_universe.scripts").error("Script execution failed: %s", exc, exc_info=exc)
 
 
-async def _execute_script(run_id: str, content: str, script_type: str, triggered_by: str = "") -> None:
+async def _execute_script(
+    run_id: str, content: str, script_type: str, triggered_by: str = "", project_fs: str = "",
+) -> None:
+    """Run a script sandboxed the same way agent-core's code_executor runs code.
+
+    this previously executed user content with `sys.executable`/`bash`
+    and no sandbox — any authenticated user could read the server's .env,
+    decrypt the token vault, or reach internal services. Now:
+    - the subprocess env strips credential-like keys (SECRET_KEY, DB
+      connection strings, provider tokens — the framework's safe_env lists);
+    - python scripts run under the sitecustomize audit-hook guard
+      (python_guard_env, strict=True also blocks subprocess), with the script
+      file and cwd inside the project workspace so the guard covers them;
+    - bash scripts are line-validated for path escapes and rejected if they
+      use the framework's blocked commands (curl/wget/node/python3/ssh/...),
+      which would otherwise reach the API itself, Redis, or the metadata
+      endpoint.
+    """
     from api.database import AsyncSessionLocal
     import sys
 
@@ -117,22 +181,91 @@ async def _execute_script(run_id: str, content: str, script_type: str, triggered
         run.status = "running"
         await db.commit()
 
-        tmp_path = None
+        if script_type not in ("python", "bash"):
+            run.status = "failed"
+            run.stderr_log = f"Unsupported script_type {script_type!r} (allowed: python, bash)"
+            run.exit_code = -1
+            run.completed_at = datetime.now(timezone.utc)
+            await db.commit()
+            return
+
+        if not project_fs:
+            run.status = "failed"
+            run.stderr_log = "Script execution requires a project workspace"
+            run.exit_code = -1
+            run.completed_at = datetime.now(timezone.utc)
+            await db.commit()
+            return
+
+        proc = None
+        script_path = None
         try:
-            import tempfile, os
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".py" if script_type == "python" else ".sh", delete=False) as f:
-                f.write(content)
-                tmp_path = f.name
+            import os
+            import shlex
+
+            from agent_core.sandbox import python_guard_env
+            from agent_core.tools.base import ToolContext
+            from agent_core.tools.code_executor import CodeExecutorTool
+
+            project_root = Path(project_fs)
+            # Script file lives inside the project (.tmp/work/scripts/) so the
+            # Python file-access guard can read it; cwd is the project root.
+            work_dir = project_root / ".tmp" / "work" / "scripts"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            ext = ".py" if script_type == "python" else ".sh"
+            script_path = work_dir / f"{run_id}{ext}"
+            script_path.write_text(content, encoding="utf-8")
+
+            if script_type == "bash":
+                # Same gates as code_executor's bash mode: blocked external
+                # commands (curl/wget/node/python3/ssh/...) then line-level
+                # path-escape validation.
+                unescaped = content
+                try:
+                    lexer = shlex.shlex(content, posix=True)
+                    lexer.whitespace_split = True
+                    unescaped = " ".join(list(lexer))
+                except ValueError:
+                    pass
+                if CodeExecutorTool._BLOCKED_BASH.search(unescaped):
+                    raise RuntimeError(
+                        "Script uses a blocked command (curl/wget/node/python3/ssh/...). "
+                        "Server-side scripts are confined to in-project automation."
+                    )
+                reason = CodeExecutorTool._validate_bash(content, project_root)
+                if reason:
+                    raise RuntimeError(reason)
+
+            # Strip credential-like env keys (same deny lists the framework
+            # uses for LLM-generated code) so a script cannot read SECRET_KEY,
+            # DB passwords, or provider tokens from the environment.
+            env: dict[str, str] = {}
+            for key, value in os.environ.items():
+                upper = key.upper()
+                if upper in ToolContext._ENV_DENY_EXACT:
+                    continue
+                if upper.rsplit("_", 1)[-1] in ToolContext._ENV_DENY_SUFFIXES:
+                    continue
+                if any(upper.startswith(p) for p in ToolContext._ENV_DENY_PREFIXES):
+                    continue
+                env[key] = value
 
             if script_type == "python":
-                cmd = [sys.executable, tmp_path]
+                cmd = [sys.executable, str(script_path)]
+                # Arms the sitecustomize audit hook: file reads/writes confined
+                # to the project root; strict=True also blocks subprocess (a
+                # child python could otherwise read outside the guard).
+                env.update(python_guard_env(project_root, strict=True))
             else:
-                cmd = ["bash", tmp_path]
+                cmd = ["bash", str(script_path)]
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=str(project_root),
+                env=env,
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
 
@@ -141,19 +274,34 @@ async def _execute_script(run_id: str, content: str, script_type: str, triggered
             run.exit_code = proc.returncode
             run.status = "completed" if proc.returncode == 0 else "failed"
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
+            if proc is not None:
+                proc.kill()
+                await proc.wait()
             run.status = "failed"
             run.stderr_log = "Execution timed out (300s)"
             run.exit_code = -1
+        except asyncio.CancelledError:
+            # The run row would stay at "running" forever (CancelledError is a
+            # BaseException, bypassing `except Exception` and the tail commit),
+            # blocking project deletion with a phantom running job. Persist a
+            # terminal state, then keep propagating the cancellation.
+            if proc is not None:
+                proc.kill()
+                await proc.wait()
+            run.status = "failed"
+            run.stderr_log = "Execution cancelled"
+            run.exit_code = -1
+            run.completed_at = datetime.now(timezone.utc)
+            await db.commit()
+            raise
         except Exception as e:
             run.status = "failed"
-            run.stderr_log = str(e)
+            run.stderr_log = str(e)[:4000]
             run.exit_code = -1
         finally:
-            if tmp_path:
+            if script_path is not None:
                 try:
-                    os.unlink(tmp_path)
+                    script_path.unlink()
                 except OSError:
                     pass
 
@@ -218,6 +366,7 @@ async def script_run_ws(run_id: str, ws: WebSocket):
     # Authenticate the run through its complete ownership chain before
     # accepting the socket. A valid Redis session alone must not expose a run
     # from another user's project.
+    user_id = session_data.get("user_id")
     async with AsyncSessionLocal() as db:
         result = await db.execute(
             select(ScriptRun)
@@ -225,6 +374,7 @@ async def script_run_ws(run_id: str, ws: WebSocket):
             .join(Project, Project.project_id == AutomationScript.project_id)
             .where(
                 ScriptRun.run_id == run_id,
+                ScriptRun.triggered_by == user_id,
                 Project.is_active == True,  # noqa: E712
             )
         )
@@ -236,7 +386,11 @@ async def script_run_ws(run_id: str, ws: WebSocket):
 
     try:
         last_log_len = 0
-        for _ in range(60):
+        # Poll must outlast the execution timeout: _execute_script allows up
+        # to 300s of subprocess runtime, so 60 × 2s would silently close the
+        # socket while a long script is still running (client never sees the
+        # final "done" event). Poll for 330s to cover 300s + margin.
+        for _ in range(165):
             not_found = False
             async with AsyncSessionLocal() as db:
                 result = await db.execute(

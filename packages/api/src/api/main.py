@@ -52,11 +52,20 @@ def _apply_proxy_settings() -> None:
     os.environ["NO_PROXY"] = no_proxy
 
 
-def _run_migrations() -> None:
-    """Run Alembic migrations to head on startup."""
+async def _run_migrations() -> None:
+    """Run Alembic migrations to head on startup.
+
+    command.upgrade runs synchronously (pyodbc), so it executes in a worker
+    thread to avoid stalling the event loop on slow DDL. Failures never block
+    startup — they only warn — and a short retry covers the common case of the
+    DB container still starting when the API comes up. This runs per process
+    with no cross-replica lock: several API replicas starting at once may run
+    the same migration concurrently and one of them may fail; that failure is
+    harmless (alembic is transactional per migration), only warns, and the
+    next restart retries it, so the cluster self-heals.
+    """
+    import asyncio
     import logging
-    from alembic import command
-    from alembic.config import Config
     from pathlib import Path
 
     log = logging.getLogger("agents_universe.startup")
@@ -64,13 +73,25 @@ def _run_migrations() -> None:
     if not alembic_ini.exists():
         log.debug("alembic.ini not found at %s, skipping auto-migrate", alembic_ini)
         return
-    try:
-        cfg = Config(str(alembic_ini))
-        cfg.set_main_option("script_location", str(alembic_ini.parent / "alembic"))
-        command.upgrade(cfg, "head")
-        log.info("Database migrations applied successfully")
-    except Exception:
-        log.warning("Auto-migration failed; database may need manual upgrade", exc_info=True)
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(alembic_ini))
+    cfg.set_main_option("script_location", str(alembic_ini.parent / "alembic"))
+    for attempt in range(3):
+        try:
+            await asyncio.to_thread(command.upgrade, cfg, "head")
+            log.info("Database migrations applied successfully")
+            return
+        except Exception:
+            log.warning(
+                "Auto-migration attempt %d/3 failed; retrying in %ds",
+                attempt + 1,
+                2 * (attempt + 1),
+                exc_info=True,
+            )
+            await asyncio.sleep(2 * (attempt + 1))
+    log.warning("Auto-migration failed after retries; database may need manual upgrade")
 
 
 @asynccontextmanager
@@ -83,6 +104,23 @@ async def lifespan(app: FastAPI):
     from .paths import AGENTS_DIR, WORKFLOWS_DIR
 
     _apply_proxy_settings()
+
+    # _run_migrations was dead code — defined with a complete
+    # implementation and docstring but never called from lifespan, so a fresh
+    # deployment that skipped `alembic upgrade head` drifted silently (missing
+    # columns/indexes surfaced as 500s at runtime). Alembic runs migrations
+    # idempotently; failures only warn so a broken DB doesn't block startup.
+    await _run_migrations()
+
+    # Fail closed on the default SECRET_KEY: the placeholder is a public
+    # constant, so a deployment that forgets .env would ship forgeable
+    # sessions (JWT + OAuth) and a decryptable token vault .
+    if settings.secret_key == "change-me-32-char-secret-key-here!":
+        raise RuntimeError(
+            "SECRET_KEY is still the default value. Set a strong secret in .env "
+            "before starting the API — the public default lets anyone forge "
+            "sessions and decrypt the token vault."
+        )
 
     await init_redis()
     await _sync_agents(str(AGENTS_DIR))

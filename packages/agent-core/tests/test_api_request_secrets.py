@@ -1,6 +1,8 @@
 """Tests for api_request secret resolution (user tokens + multi-secret auth)."""
 import base64
-from unittest.mock import AsyncMock, patch
+import json
+
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -12,11 +14,24 @@ class FakeResponse:
     def __init__(self, status_code=200, payload=None, text=""):
         self.status_code = status_code
         self._payload = payload
-        self.text = text
+        # Streaming reads consume self.text — default it from the payload so
+        # fake responses without explicit text still carry a body.
+        self.text = text if text else (json.dumps(payload) if payload is not None else "")
         self.headers = {"content-type": "application/json"}
+        self.encoding = "utf-8"
 
     def json(self):
         return self._payload
+
+    # httpx stream protocol — api_request reads the body streamingly now.
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def aiter_bytes(self):
+        yield self.text.encode(self.encoding or "utf-8")
 
 
 class FakeSession:
@@ -30,6 +45,16 @@ class FakeSession:
         self.calls.append(kwargs)
         return self.result
 
+
+def _mock_stream_response(http, response):
+    """Configure an AsyncMock *http* so `async with http.stream(...) as r`
+    yields *response* and the call is recorded on http.stream."""
+    stream = Mock()
+    stream.return_value = AsyncMock()
+    stream.return_value.__aenter__.return_value = response
+    stream.return_value.__aexit__.return_value = False
+    http.stream = stream
+    return http
 
 def make_context(http=None, session=None) -> ToolContext:
     return ToolContext(
@@ -48,13 +73,12 @@ async def _run(params, http, session=None):
 
 
 def _sent_headers(http) -> dict:
-    return http.request.await_args.kwargs["headers"]
+    return http.stream.call_args.kwargs["headers"]
 
 
 @pytest.mark.asyncio
 async def test_user_scope_bearer_resolves_token():
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {"ok": True})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"ok": True}))
     session = FakeSession()
 
     with patch("agent_core.tools._auth.get_token_optional", new=AsyncMock(return_value="tok-123")):
@@ -79,8 +103,7 @@ async def test_user_scope_bearer_resolves_token():
 
 @pytest.mark.asyncio
 async def test_user_scope_missing_token_prompts_with_user_vault_flag():
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {"ok": True})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"ok": True}))
     session = FakeSession(result="secret_saved")
 
     with patch(
@@ -112,8 +135,7 @@ async def test_user_scope_missing_token_prompts_with_user_vault_flag():
 
 @pytest.mark.asyncio
 async def test_project_scope_missing_token_prompts_to_project_secrets():
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {"ok": True})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"ok": True}))
     session = FakeSession(result="secret_saved")
 
     with patch(
@@ -143,8 +165,7 @@ async def test_project_scope_missing_token_prompts_to_project_secrets():
 
 @pytest.mark.asyncio
 async def test_basic_auth_uses_multi_secret_refs():
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {"ok": True})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"ok": True}))
 
     with patch(
         "agent_core.tools._auth.get_token_optional",
@@ -170,8 +191,7 @@ async def test_basic_auth_uses_multi_secret_refs():
 
 @pytest.mark.asyncio
 async def test_custom_header_with_multi_secret_template():
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {"ok": True})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"ok": True}))
 
     with patch(
         "agent_core.tools._auth.get_token_optional",
@@ -198,8 +218,7 @@ async def test_custom_header_with_multi_secret_template():
 
 @pytest.mark.asyncio
 async def test_body_field_auth_injects_json_body():
-    http = AsyncMock()
-    http.request.return_value = FakeResponse(200, {"ok": True})
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"ok": True}))
 
     with patch("agent_core.tools._auth.get_token_optional", new=AsyncMock(return_value="k-9")):
         result = await _run(
@@ -218,7 +237,7 @@ async def test_body_field_auth_injects_json_body():
         )
 
     assert result["status"] == 200
-    assert http.request.await_args.kwargs["json"] == {"q": 1, "apiKey": "k-9"}
+    assert http.stream.call_args.kwargs["json"] == {"q": 1, "apiKey": "k-9"}
 
 
 @pytest.mark.asyncio

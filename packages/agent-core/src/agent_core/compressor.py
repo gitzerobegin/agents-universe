@@ -41,6 +41,20 @@ def _estimate_tokens(text: str) -> int:
     return cjk_tokens + non_cjk_tokens
 
 
+def _estimate_tokens_safe(text: str) -> int:
+    """Token estimate that never caches large payloads.
+
+    _estimate_tokens' lru_cache keyed on the FULL text retained
+    tool results that can reach MBs (filesystem reads, knowledge pages) for
+    the process lifetime, and the binary-search truncation path cached every
+    prefix substring on top. Short texts keep the cache; long texts are
+    estimated through the uncached original.
+    """
+    if len(text) <= 4096:
+        return _estimate_tokens(text)
+    return _estimate_tokens.__wrapped__(text)
+
+
 def _content_as_str(content: str | list | None) -> str:
     if content is None:
         return ""
@@ -51,7 +65,63 @@ def _content_as_str(content: str | list | None) -> str:
 
 def estimate_history_tokens(messages: list[Message]) -> int:
     """Estimate total tokens in a message list."""
-    return sum(_estimate_tokens(_content_as_str(m.content)) for m in messages)
+    return sum(_estimate_tokens_safe(_content_as_str(m.content)) for m in messages)
+
+
+def split_early_recent(messages: list[Message]) -> tuple[list[Message], list[Message]]:
+    """Split messages into (early, recent) for compression.
+
+    `recent` keeps the last RECENT_TURNS_KEEP messages. The slice boundary can
+    land between an assistant tool_calls message and its tool results — a tool
+    message must never lead the request (the API rejects a tool message
+    without a preceding assistant tool_calls message), so leading tool
+    messages are popped off `recent`. Their content is already preserved in
+    the summary of `early`.
+    """
+    early = messages[:-RECENT_TURNS_KEEP]
+    recent = messages[-RECENT_TURNS_KEEP:]
+    # A tool message must never lead the request (the API rejects a tool
+    # message without a preceding assistant tool_calls) — and an assistant
+    # tool_calls message must never dangle without its tool results (also
+    # rejected). Pop the whole dangling pair back into `early` so the tool
+    # content survives into the summary instead of being silently dropped.
+    while recent and (
+        recent[0].role == "tool"
+        or (recent[0].role == "assistant" and recent[0].tool_calls)
+    ):
+        early.append(recent.pop(0))
+    return early, recent
+
+
+def format_early_history(early: list[Message]) -> str:
+    """Build the summarization input text from the early segment."""
+    early_text_parts = []
+    for m in early:
+        role_label = m.role.upper()
+        content = _content_as_str(m.content)
+        if m.tool_calls:
+            tool_names = [tc.get("function", {}).get("name", "?") for tc in m.tool_calls if isinstance(tc, dict)]
+            content += f" [tools: {', '.join(tool_names)}]"
+        if content.strip():
+            early_text_parts.append(f"{role_label}: {content[:2000]}")
+    return "\n".join(early_text_parts)
+
+
+def build_summary_pair(summary: str) -> list[Message]:
+    """Build the summary marker pair replacing the compressed early segment.
+
+    The summary uses the "user" role so it doesn't overwrite the agent system
+    prompt in providers that flatten multiple system messages.
+    """
+    summary_msg = Message(
+        role="user",
+        content=f"[Earlier conversation summary — this is automated context, not a user message]\n\n{summary}",
+    )
+    ack_msg = Message(
+        role="assistant",
+        content="Understood, I have the earlier conversation context.",
+    )
+    return [summary_msg, ack_msg]
 
 
 async def compress_history(
@@ -76,11 +146,21 @@ async def compress_history(
         truncated = []
         for m in messages:
             content = _content_as_str(m.content)
-            if m.role == "tool" and _estimate_tokens(content) > 2000:
-                max_chars = int(2000 / TOKENS_PER_WORD * 5)
+            if m.role == "tool" and _estimate_tokens_safe(content) > 2000:
+                # Keep the longest prefix within the 2000-token budget.
+                # _estimate_tokens is monotonic in prefix length, so binary
+                # search gives an exact CJK/ASCII-aware cutoff (a fixed
+                # char/word ratio would overrun on CJK-heavy content).
+                lo, hi = 0, len(content)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if _estimate_tokens_safe(content[:mid]) <= 2000:
+                        lo = mid
+                    else:
+                        hi = mid - 1
                 truncated.append(Message(
                     role=m.role,
-                    content=content[:max_chars] + "\n[... truncated ...]",
+                    content=content[:lo] + "\n[... truncated ...]",
                     tool_call_id=m.tool_call_id,
                     name=m.name,
                 ))
@@ -88,31 +168,11 @@ async def compress_history(
                 truncated.append(m)
         return truncated
 
-    early = messages[:-RECENT_TURNS_KEEP]
-    recent = messages[-RECENT_TURNS_KEEP:]
+    early, recent = split_early_recent(messages)
 
-    # The slice boundary can land between an assistant tool_calls message and
-    # its tool results. Tool messages must never lead the request — the API
-    # rejects a tool message without a preceding assistant tool_calls message.
-    # Their content is already preserved in the summary of `early`.
-    while recent and recent[0].role == "tool":
-        recent.pop(0)
-
-    # Build the early conversation text for summarization
-    early_text_parts = []
-    for m in early:
-        role_label = m.role.upper()
-        content = _content_as_str(m.content)
-        if m.tool_calls:
-            tool_names = [tc.get("function", {}).get("name", "?") for tc in m.tool_calls if isinstance(tc, dict)]
-            content += f" [tools: {', '.join(tool_names)}]"
-        if content.strip():
-            early_text_parts.append(f"{role_label}: {content[:2000]}")
-
-    if not early_text_parts:
+    early_text = format_early_history(early)
+    if not early_text:
         return messages
-
-    early_text = "\n".join(early_text_parts)
 
     # Generate summary using model_low
     summary_messages = [
@@ -124,17 +184,11 @@ async def compress_history(
         response = await provider.complete(summary_messages, tools=None)
         summary = response.message.content or "Previous conversation context unavailable."
     except Exception as e:
-        _log.warning("History summarization failed: %s", e, exc_info=True)
-        summary = "Previous conversation context (summarization failed)."
+        # Compression is a soft budget optimization, never a data-loss path: a
+        # transient summarization failure (429/5xx/network) must not replace
+        # the early history with a placeholder. Skip compression this turn;
+        # the next turn retries with the full history intact.
+        _log.warning("History summarization failed, skipping compression: %s", e, exc_info=True)
+        return messages
 
-    # Build new message list — use "user" role so it doesn't overwrite the
-    # agent system prompt in providers that flatten multiple system messages.
-    summary_msg = Message(
-        role="user",
-        content=f"[Earlier conversation summary — this is automated context, not a user message]\n\n{summary}",
-    )
-    ack_msg = Message(
-        role="assistant",
-        content="Understood, I have the earlier conversation context.",
-    )
-    return [summary_msg, ack_msg] + recent
+    return build_summary_pair(summary) + recent

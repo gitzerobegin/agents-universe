@@ -4,6 +4,18 @@
     <div v-if="wsStatus === 'connecting'" class="ws-status reconnecting">正在连接…</div>
     <div v-else-if="wsStatus === 'failed'" class="ws-status failed">连接失败，请刷新页面</div>
 
+    <!-- Compress toolbar -->
+    <div v-if="convStore.messages.length > 0" class="compress-toolbar">
+      <button
+        class="compress-btn"
+        :disabled="isCompressDisabled"
+        @click="handleCompress"
+      >
+        <Shrink :size="14" />
+        <span>{{ compressing ? '压缩中…' : '压缩上下文' }}</span>
+      </button>
+    </div>
+
     <!-- Messages -->
     <div class="messages-list" ref="scrollEl">
       <MessageBubble
@@ -28,7 +40,7 @@
             :default-expanded="true"
           />
         </div>
-        <div v-if="convStore.streamingContent" class="message-content">
+        <div v-if="convStore.streamingContent && runningTaskCount <= 1" class="message-content">
           <div v-html="renderedStreaming" />
         </div>
       </div>
@@ -45,6 +57,7 @@
 
     <!-- Composer -->
     <Composer
+      ref="composerRef"
       :is-streaming="convStore.isStreaming || convStore.isThinking"
       :agent-slug="agentSlug"
       :ws-status="wsStatus"
@@ -58,6 +71,8 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, nextTick } from 'vue'
+import { Shrink } from 'lucide-vue-next'
+import { conversationsApi } from '@/api/conversations'
 import { useConversationStore } from '@/stores/conversation'
 import { useAgentStore } from '@/stores/agent'
 import { useProjectStore } from '@/stores/project'
@@ -87,18 +102,69 @@ const untaskedToolCalls = computed(() =>
   convStore.activeToolCalls.filter((tc) => !tc.taskId),
 )
 
+const runningTaskCount = computed(() =>
+  convStore.tasks.filter(t => t.status === 'running').length,
+)
+
+const composerRef = ref<InstanceType<typeof Composer> | null>(null)
+
 const convIdRef = computed(() => props.conversationId)
 const { send, abort: wsAbort, status: wsStatus } = useWebSocket(convIdRef)
 
-watch(wsStatus, (status) => {
-  if (status === 'connected' && convStore.pendingOnboardingMessage) {
-    const msg = convStore.pendingOnboardingMessage
-    convStore.pendingOnboardingMessage = null
-    nextTick(() => handleSubmit({ content: msg }))
-  }
-})
+// The conversation the pending onboarding kickoff belongs to. The kickoff is
+// queued for whichever conversation was just started (store-global message);
+// the claim keeps it from being replayed into another conversation after a
+// switch.
+let kickoffConversationId: string | null = null
 
-const renderedStreaming = computed(() => renderMarkdown(convStore.streamingContent))
+// Claim the conversation at queue time — startChat sets the new conversation
+// id and the kickoff in the same tick, so props.conversationId is already the
+// kickoff's conversation here. Also drops the claim once the kickoff is
+// consumed (null).
+watch(() => convStore.pendingOnboardingMessage, (kickoff) => {
+  kickoffConversationId = kickoff ? props.conversationId : null
+}, { immediate: true })
+
+// Watch both the connection state AND the active conversation: switching back
+// to a conversation whose background connection already reconnected produces
+// no wsStatus transition, so the kickoff would otherwise never be re-sent.
+watch(
+  [wsStatus, () => props.conversationId],
+  () => {
+    if (wsStatus.value !== 'connected') return
+    const kickoff = convStore.pendingOnboardingMessage
+    if (!kickoff) return
+    if (kickoffConversationId !== null && kickoffConversationId !== props.conversationId) return
+    kickoffConversationId = props.conversationId
+    const claimedFor = props.conversationId
+    // Do NOT clear pendingOnboardingMessage here — handleSubmit clears it
+    // only after the frame actually left the client, so a failed send
+    // (WS down right at connect) keeps the kickoff message for a retry.
+    nextTick(() => {
+      if (kickoffConversationId === claimedFor && claimedFor === props.conversationId) {
+        handleSubmit({ content: kickoff })
+      }
+    })
+  },
+  { immediate: true },
+)
+
+// strip mermaid placeholders from the streaming preview.
+// During streaming the fence may be half-closed/empty — and even a complete
+// ```mermaid block can't initialize mermaid here (v-html has no component
+// lifecycle; the finalized MessageBubble renders the diagram instead). A
+// bare <pre class="mermaid-block"> would show up as an empty box in the live
+// preview. Fall back to a plain code block showing the source.
+const renderedStreaming = computed(() =>
+  renderMarkdown(convStore.streamingContent).replace(
+    /<pre class="mermaid-block" data-code="([^"]*)"><\/pre>/g,
+    (_match, code: string) => {
+      const src = decodeURIComponent(code)
+      const escaped = src.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      return `<pre><code>${escaped}</code></pre>`
+    },
+  ),
+)
 
 watch(
   () => [convStore.messages.length, convStore.streamingContent],
@@ -116,8 +182,9 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
     .map(a => ({ id: a.id, url: a.url, alt: a.name }))
   const fileAttachments = attachments.filter(a => !a.media_type.startsWith('image/'))
 
+  const optimisticId = `user-${Date.now()}`
   convStore.addMessage({
-    id: `user-${Date.now()}`,
+    id: optimisticId,
     role: 'user',
     content: payload.content,
     images: imageRecords.length ? imageRecords : undefined,
@@ -134,6 +201,10 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
     ...(attachments.length ? { attachments } : {}),
   })
   if (!sent) {
+    // Roll back the optimistic user message — a failed send must not leave
+    // it in the list, or the wsStatus retry path pushes a duplicate of the
+    // same content . The composer draft already stays for retry.
+    convStore.removeMessage(optimisticId)
     convStore.stopThinking()
     convStore.addMessage({
       id: `err-${Date.now()}`,
@@ -142,12 +213,57 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
       isError: true,
       timestamp: Date.now(),
     })
+  } else {
+    const isKickoff = convStore.pendingOnboardingMessage === payload.content
+    if (isKickoff) {
+      // The kickoff is consumed only once it actually left the client; a
+      // failed send keeps it pending so the watcher above retries on the
+      // next connection. It never came from the composer — leave any
+      // user-typed draft in place instead of clearing it.
+      convStore.pendingOnboardingMessage = null
+    } else {
+      // Only clear the composer after the frame actually left the client —
+      // on a failed send the draft (text + attachments) stays for retry.
+      composerRef.value?.clearDraft()
+    }
   }
 }
 
 function handleAbort() {
-  wsAbort()
+  const sent = wsAbort()
+  if (!sent && wsStatus.value !== 'connected') {
+    // on a dead connection the abort frame never reaches the
+    // server — it keeps running. Don't fabricate a stopped state locally;
+    // the reconnect flow restores the true state from the server.
+    convStore.addMessage({
+      id: `abort-failed-${Date.now()}`,
+      role: 'assistant',
+      content: '连接已断开，无法停止执行。重新连接后将恢复服务器上的最新状态。',
+      isError: true,
+      timestamp: Date.now(),
+    })
+    return
+  }
   convStore.abortStreaming()
+}
+
+const compressing = ref(false)
+const isCompressDisabled = computed(
+  () => convStore.isStreaming || convStore.isThinking || compressing.value,
+)
+
+async function handleCompress() {
+  if (!props.conversationId || compressing.value) return
+  if (!window.confirm('将把早期对话压缩为摘要并替换，确定吗？')) return
+  compressing.value = true
+  try {
+    const res = await conversationsApi.compress(props.conversationId)
+    convStore.loadHistory(res.messages, props.conversationId)
+  } catch (e) {
+    window.alert(e instanceof Error ? e.message : '压缩失败，请重试。')
+  } finally {
+    compressing.value = false
+  }
 }
 
 function handleResolve(
@@ -155,7 +271,7 @@ function handleResolve(
   value: string,
   meta?: { secret?: boolean; serviceKey?: string; environment?: string; saveToProjectSecrets?: boolean; saveToUserTokens?: boolean },
 ) {
-  send({
+  const sent = send({
     type: 'user_selection_response',
     prompt_id: promptId,
     value,
@@ -165,11 +281,13 @@ function handleResolve(
     ...(meta?.saveToProjectSecrets && { save_to_project_secrets: true }),
     ...(meta?.saveToUserTokens && { save_to_user_tokens: true }),
   })
-  convStore.resolvePrompt(promptId)
+  // Only dismiss the prompt when the response actually left the client —
+  // otherwise the agent is left waiting on an answer that was never sent.
+  if (sent) convStore.resolvePrompt(promptId)
 }
 
 function handleCancel(promptId: string) {
-  send({ type: 'user_selection_response', prompt_id: promptId, value: '__cancelled__' })
-  convStore.resolvePrompt(promptId)
+  const sent = send({ type: 'user_selection_response', prompt_id: promptId, value: '__cancelled__' })
+  if (sent) convStore.resolvePrompt(promptId)
 }
 </script>

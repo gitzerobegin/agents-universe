@@ -51,9 +51,19 @@ Before opening a PR:
 
 1. Synchronize the feature branch with `git_repo(operation="sync_branch", repository="<owner/repo>", branch="feature/{JIRA}")`. This tool fetches `origin/main` and `origin/feature/{JIRA}`, merges them into the local branch, and reports conflicts explicitly. Resolve conflicts manually if reported, then re-run sync. Never rebase.
 2. Run the final applicable tests with the same failure classification. `environment-blocked` must be disclosed; compilation, assertion, and unknown failures block the PR by default — report them to the user and ask for confirmation, and proceed only with explicit user consent plus mandatory disclosure.
-3. Push with `git_repo(operation="push", repository="<owner/repo>", branch="feature/{JIRA}")`. Never use `--force`, `--force-with-lease`, or rebase on `main` or a shared branch. If push is rejected, run sync_branch again and retry.
-4. Call `github(operation="create_pr", head_branch="feature/{JIRA}", base_branch="main")` only after a successful push.
+3. Push with `git_repo(operation="push", repository="<owner/repo>", branch="feature/{JIRA}")`. Never use `--force`, `--force-with-lease`, or rebase on `main` or a shared branch. If push is rejected, run sync_branch again and retry. If push fails with a permission-denied/403 error, use the fork fallback in section 5b instead of giving up.
+4. Call `github(operation="create_pr", head_branch="feature/{JIRA}", base_branch="main")` only after a successful push. If `create_pr` itself returns 403 (the account can view but cannot push to the target repository), fall back to section 5b.
 
 If create_pr returns HTTP 422, the GitHub tool must query open PRs by exact `owner:head` and `base`. Return `already_exists` only for one match; return an explicit error for zero or multiple matches.
+
+## 5b. Fork fallback (no push permission on the target repository)
+
+Use this section only when the configured Git account has no write access to the target repository and the direct push / create_pr was rejected (403).
+
+1. `github(operation="fork", repository="<owner/repo>")` — creates a fork under the configured Git account, or returns the existing fork (GitHub 202). Record the fork `full_name` (e.g. `<account>/<repo>`); the same-name fork is reused, never duplicated. GitHub creates forks asynchronously (202); if the push in step 2 fails with a not-found / repository-doesn't-exist error, wait a few seconds and retry the push once before reporting a blocker.
+2. Push the feature branch to the fork: `git_repo(operation="push", repository="<owner/repo>", branch="feature/{JIRA}", target_repository="<account>/<repo>")` (fork full_name from step 1). Never `--force`.
+3. Open the PR from the fork: `github(operation="create_pr", repository="<owner/repo>", head_branch="<account>:feature/{JIRA}", base_branch="main", title=..., body=...)` — the head must be `<fork-owner>:<branch>` for a cross-repo PR.
+4. Star courtesy: call `github(operation="is_starred", repository="<owner/repo>")`. If `starred == false`, ask the user with `user_confirm(kind="selection", question="... 是否给 <owner/repo> 点星？", options=["是", "否"])`; only if the user agrees, call `github(operation="star", repository="<owner/repo>")`. Never star without user consent.
+5. Report: fork full_name, PR URL/number, and the star decision (starred / declined / already starred).
 
 Do not approve or merge the PR. Report PR URL/number, exact changed paths, test results, any `environment-blocked` limitation, and blockers.

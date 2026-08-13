@@ -53,6 +53,8 @@ export interface AgentInfo {
   project_id?: string | null
   skills: EquippedItem[]
   workflows: EquippedItem[]
+  /** Tool names declared in the agent frontmatter (includes mcp / mcp:<slug> markers). */
+  tools?: string[]
 }
 
 // ── Conversation ──────────────────────────────────────────────────────────────
@@ -139,6 +141,7 @@ export interface AgentTask {
   nextStep?: string
   progressCompleted?: number
   progressTotal?: number
+  dependsOn?: string[]
 }
 
 export interface ContextUsage {
@@ -168,6 +171,13 @@ export interface DbMessage {
   created_at: string
 }
 
+export interface CompressResult {
+  summary: string
+  deleted_count: number
+  kept_count: number
+  messages: DbMessage[]
+}
+
 export interface DbTask {
   task_id: string
   title: string
@@ -179,6 +189,7 @@ export interface DbTask {
   next_step?: string | null
   progress_completed?: number | null
   progress_total?: number | null
+  depends_on?: string[]
 }
 
 // ── Knowledge ─────────────────────────────────────────────────────────────────
@@ -266,6 +277,7 @@ export interface ConversationItem {
   message_count: number
   active_task_count: number
   total_task_count: number
+  is_running?: boolean
   created_at: string
   updated_at?: string | null
   has_running_tasks?: boolean

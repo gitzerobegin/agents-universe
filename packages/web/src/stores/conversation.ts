@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, computed, reactive } from 'vue'
 import type {
   Message,
   ToolCallRecord,
@@ -14,7 +14,7 @@ import type {
 /**
  * Map tasks to the UI shape. Accepts both the DB row shape (`task_id`,
  * snake_case fields) and the live websocket event shape (`id`, camelCase)
- * emitted by `task_plan_created` — the live path previously lost every id,
+ * emitted by `task_plan_created` - the live path previously lost every id,
  * so `updateTask` never matched and statuses never updated.
  */
 export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
@@ -30,66 +30,157 @@ export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
       nextStep: raw.next_step ?? undefined,
       progressCompleted: raw.progress_completed ?? undefined,
       progressTotal: raw.progress_total ?? undefined,
+      dependsOn: raw.depends_on ?? undefined,
     }
   })
 }
 
+/** Per-conversation streaming / runtime state. */
+interface ConversationRuntime {
+  messages: Message[]
+  streamingContent: string
+  streamingByTask: Record<string, string>
+  isThinking: boolean
+  isStreaming: boolean
+  streamingStartTime: number | null
+  tokensUsed: number
+  tokenBudget: number
+  contextUsage: ContextUsage | null
+  tasks: AgentTask[]
+  loadedKnowledge: string[]
+  activeToolCalls: ToolCallRecord[]
+  streamingImages: ImageRecord[]
+  currentModelTier: string | null
+  currentModelName: string | null
+  pendingPrompts: SelectionPrompt[]
+}
+
+function createRuntime(): ConversationRuntime {
+  return {
+    messages: [],
+    streamingContent: '',
+    streamingByTask: {},
+    isThinking: false,
+    isStreaming: false,
+    streamingStartTime: null,
+    tokensUsed: 0,
+    tokenBudget: 128000,
+    contextUsage: null,
+    tasks: [],
+    loadedKnowledge: [],
+    activeToolCalls: [],
+    streamingImages: [],
+    currentModelTier: null,
+    currentModelName: null,
+    pendingPrompts: [],
+  }
+}
+
 export const useConversationStore = defineStore('conversation', () => {
-  const conversationId = ref<string | null>(null)
-  const messages = ref<Message[]>([])
-  const streamingContent = ref('')
-  const isThinking = ref(false)
-  const isStreaming = ref(false)
-  const streamingStartTime = ref<number | null>(null)
-  const tokensUsed = ref(0)
-  const tokenBudget = ref(128000)
-  const contextUsage = ref<ContextUsage | null>(null)
-  const tasks = ref<AgentTask[]>([])
-  const loadedKnowledge = ref<string[]>([])
-  const activeToolCalls = ref<ToolCallRecord[]>([])
-  const streamingImages = ref<ImageRecord[]>([])
-  const currentModelTier = ref<string | null>(null)
-  const currentModelName = ref<string | null>(null)
-  const pendingPrompts = ref<SelectionPrompt[]>([])
+  const activeId = ref<string | null>(null)
+  const runtimes = new Map<string, ConversationRuntime>()
   const pendingOnboardingMessage = ref<string | null>(null)
 
-  function startThinking() {
-    isThinking.value = true
+  /** Track which conversations are streaming (for sidebar indicator).
+   *  Uses a reactive object (not Set) so that property access in templates
+   *  is reliably tracked by Vue's reactivity system through Pinia. */
+  const streamingIds = reactive<Record<string, boolean>>({})
+
+  function ensureRuntime(id: string): ConversationRuntime {
+    let rt = runtimes.get(id)
+    if (!rt) {
+      rt = reactive(createRuntime()) as ConversationRuntime
+      runtimes.set(id, rt)
+    }
+    return rt
   }
 
-  function stopThinking() {
-    isThinking.value = false
+  function getRuntime(id?: string): ConversationRuntime | undefined {
+    const targetId = id ?? activeId.value
+    if (!targetId) return undefined
+    return runtimes.get(targetId)
   }
 
-  function stopStreaming() {
-    isStreaming.value = false
-    isThinking.value = false
-    streamingStartTime.value = null
+  /** Mark a conversation as streaming (or clear the flag). */
+  function _updateStreamingFlag(id: string, isStreaming: boolean) {
+    const rt = runtimes.get(id)
+    const hasActivity = rt && (rt.isStreaming || rt.isThinking || rt.activeToolCalls.some(tc => tc.status === 'running' || tc.status === 'preparing'))
+    if (isStreaming || hasActivity) {
+      streamingIds[id] = true
+    } else {
+      delete streamingIds[id]
+    }
+  }
+
+  // ── Computed: expose active runtime properties reactively ──────────
+
+  const conversationId = computed(() => activeId.value)
+
+  const activeRuntime = computed(() => {
+    if (!activeId.value) return undefined
+    return ensureRuntime(activeId.value)
+  })
+
+  const messages = computed(() => activeRuntime.value?.messages ?? [])
+  const streamingContent = computed(() => activeRuntime.value?.streamingContent ?? '')
+  const isThinking = computed(() => activeRuntime.value?.isThinking ?? false)
+  const isStreaming = computed(() => activeRuntime.value?.isStreaming ?? false)
+  const streamingStartTime = computed(() => activeRuntime.value?.streamingStartTime ?? null)
+  const tokensUsed = computed(() => activeRuntime.value?.tokensUsed ?? 0)
+  const tokenBudget = computed(() => activeRuntime.value?.tokenBudget ?? 128000)
+  const contextUsage = computed(() => activeRuntime.value?.contextUsage ?? null)
+  const tasks = computed(() => activeRuntime.value?.tasks ?? [])
+  const loadedKnowledge = computed(() => activeRuntime.value?.loadedKnowledge ?? [])
+  const activeToolCalls = computed(() => activeRuntime.value?.activeToolCalls ?? [])
+  const streamingImages = computed(() => activeRuntime.value?.streamingImages ?? [])
+  const currentModelTier = computed(() => activeRuntime.value?.currentModelTier ?? null)
+  const currentModelName = computed(() => activeRuntime.value?.currentModelName ?? null)
+  const pendingPrompts = computed(() => activeRuntime.value?.pendingPrompts ?? [])
+
+  // ── Mutation methods (accept optional targetId) ───────────────────
+
+  function startThinking(targetId?: string) {
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    rt.isThinking = true
+    _updateStreamingFlag(id, true)
+  }
+
+  function stopThinking(targetId?: string) {
+    const rt = getRuntime(targetId)
+    if (rt) {
+      rt.isThinking = false
+      _updateStreamingFlag(targetId ?? activeId.value!, false)
+    }
+  }
+
+  function stopStreaming(targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    rt.isStreaming = false
+    rt.isThinking = false
+    rt.streamingStartTime = null
+    // a finished turn must not leak its in-flight state into the
+    // next one — otherwise the TaskPlanCard re-renders last turn's tasks and
+    // the next message snapshots stale tool calls/images. Message bubbles
+    // already carry their own copies (pushStreamingMessage snapshots).
+    rt.activeToolCalls = []
+    rt.streamingImages = []
+    rt.tasks = []
+    _updateStreamingFlag(id, false)
   }
 
   function setConversationId(id: string) {
-    conversationId.value = id
+    activeId.value = id
     _saveConversationId(id)
   }
 
   function startConversation(id: string) {
-    conversationId.value = id
+    activeId.value = id
     _saveConversationId(id)
-    messages.value = []
-    streamingContent.value = ''
-    isThinking.value = false
-    isStreaming.value = false
-    streamingStartTime.value = null
-    tasks.value = []
-    activeToolCalls.value = []
-    streamingImages.value = []
-    pendingPrompts.value = []
-    tokensUsed.value = 0
-    tokenBudget.value = 128000
-    contextUsage.value = null
-    loadedKnowledge.value = []
-    currentModelTier.value = null
-    currentModelName.value = null
+    // Ensure runtime exists but don't reset existing state
+    ensureRuntime(id)
   }
 
   function _saveConversationId(id: string) {
@@ -101,33 +192,32 @@ export const useConversationStore = defineStore('conversation', () => {
     } catch { /* ignore */ }
   }
 
-  function _draftKey(id = conversationId.value) {
-    return id ? `agents-universe:draft:${id}` : null
-  }
-
-  function _saveDraft() {
-    const key = _draftKey()
-    if (!key) return
-    if (!activeToolCalls.value.length && !streamingContent.value && !streamingImages.value.length) return
+  function _saveDraft(targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = runtimes.get(id)
+    if (!rt) return
+    if (!rt.activeToolCalls.length && !rt.streamingContent && !rt.streamingImages.length) return
     try {
-      localStorage.setItem(key, JSON.stringify({
-        activeToolCalls: activeToolCalls.value,
-        streamingContent: streamingContent.value,
-        streamingImages: streamingImages.value,
-        tasks: tasks.value,
+      localStorage.setItem(`agents-universe:draft:${id}`, JSON.stringify({
+        activeToolCalls: rt.activeToolCalls,
+        streamingContent: rt.streamingContent,
+        streamingImages: rt.streamingImages,
+        tasks: rt.tasks,
         savedAt: Date.now(),
       }))
     } catch { /* quota exceeded */ }
   }
 
-  function _clearDraft() {
-    const key = _draftKey()
-    if (!key) return
-    try { localStorage.removeItem(key) } catch { /* ignore */ }
+  function _clearDraft(targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    try { localStorage.removeItem(`agents-universe:draft:${id}`) } catch { /* ignore */ }
   }
 
   function _applyDraft(targetId: string) {
     if (!targetId) return
+    const rt = ensureRuntime(targetId)
     try {
       const raw = localStorage.getItem(`agents-universe:draft:${targetId}`)
       if (!raw) return
@@ -145,7 +235,13 @@ export const useConversationStore = defineStore('conversation', () => {
       }
       if (!draft.activeToolCalls?.length && !draft.streamingContent) return
       const recovered: Message = {
-        id: `recovered-${targetId}`,
+        // Unique per interruption: with a fixed `recovered-{targetId}` id, a
+        // SECOND interruption in the same runtime (draft re-saved, loadHistory
+        // re-run) hits the dedup guard below and silently drops the recovery
+        // message — plus deletes the fresh draft. Keying on savedAt gives each
+        // interruption its own message and lets the guard keep working as the
+        // once-per-draft dedup it is.
+        id: `recovered-${targetId}-${draft.savedAt}`,
         role: 'assistant',
         content: draft.streamingContent || '',
         toolCalls: draft.activeToolCalls?.map((tc) => ({
@@ -159,8 +255,14 @@ export const useConversationStore = defineStore('conversation', () => {
         isError: true,
         timestamp: draft.savedAt,
       }
-      messages.value = [...messages.value, recovered]
-      if (draft.tasks?.length) tasks.value = draft.tasks
+      // Dedup: _applyDraft runs again on reconnect/history refresh — without
+      // this guard the same recovery message is appended once per load.
+      if (rt.messages.some((m) => m.id === recovered.id)) {
+        localStorage.removeItem(`agents-universe:draft:${targetId}`)
+        return
+      }
+      rt.messages = [...rt.messages, recovered]
+      if (draft.tasks?.length) rt.tasks = draft.tasks
     } catch { /* ignore */ }
   }
 
@@ -173,14 +275,17 @@ export const useConversationStore = defineStore('conversation', () => {
   function clearProjectStorage(projectId: string) {
     try {
       const savedId = getSavedConversationId(projectId)
-      const knownIds = new Set([conversationId.value, savedId].filter((id): id is string => Boolean(id)))
+      const knownIds = new Set([activeId.value, savedId].filter((id): id is string => Boolean(id)))
       for (const id of knownIds) localStorage.removeItem(`agents-universe:draft:${id}`)
       localStorage.removeItem(`agents-universe:conv:${projectId}`)
     } catch { /* ignore storage failures */ }
   }
 
-  function loadHistory(msgs: DbMessage[], targetConversationId = conversationId.value) {
-    if (targetConversationId !== conversationId.value) return
+  function loadHistory(msgs: DbMessage[], targetConversationId?: string) {
+    const id = targetConversationId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+
     const history = msgs
       .filter((m) => m.role === 'user' || m.role === 'assistant')
       .map((m) => ({
@@ -212,143 +317,262 @@ export const useConversationStore = defineStore('conversation', () => {
 
     // Do not let a delayed history request erase the optimistic user message or
     // the in-flight assistant response for this same conversation.
-    if (isThinking.value || isStreaming.value) {
+    if (rt.isThinking || rt.isStreaming) {
       const persisted = new Set(history.map((message) => message.id))
-      messages.value = [...history, ...messages.value.filter((message) => !persisted.has(message.id))]
+      // the server may have persisted the optimistic user
+      // message under a server-generated id, so an id-only filter would keep
+      // the local copy next to the persisted one — same role + same content
+      // counts as the same message within this short in-flight window.
+      rt.messages = [...history, ...rt.messages.filter((message) => {
+        if (persisted.has(message.id)) return false
+        if (message.role === 'user'
+            && history.some((h) => h.role === 'user' && h.content === message.content)) {
+          return false
+        }
+        return true
+      })]
       return
     }
-    messages.value = history
+    // `rt.messages = history` would drop locally-recovered
+    // draft messages (they live only in localStorage, never in the DB) — a
+    // reconnect right after an interruption would then re-append them via
+    // _applyDraft with a fresh id. Preserve already-recovered messages
+    // across the history reload so the _applyDraft dedup guard can match
+    // them by id.
+    // Preserve already-recovered messages across the history reload so the
+    // _applyDraft dedup guard can match them by id. They are recovery notes
+    // for an interrupted execution — semantically the LAST message, so they
+    // belong at the tail, not the top (prepending moved them above the whole
+    // history on a second reconnect).
+    const localRecovered = rt.messages.filter((m) => m.id.startsWith('recovered-'))
+    rt.messages = history
+    rt.messages = [...rt.messages, ...localRecovered]
     // Append any in-progress execution that was interrupted before DB persist
-    if (targetConversationId) _applyDraft(targetConversationId)
+    if (id) _applyDraft(id)
   }
 
-  function addMessage(msg: Message) {
-    messages.value.push(msg)
+  function addMessage(msg: Message, targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.messages.push(msg)
   }
 
-  function appendDelta(delta: string) {
-    streamingContent.value += delta
-    isStreaming.value = true
-    if (!streamingStartTime.value) {
-      streamingStartTime.value = Date.now()
+  function removeMessage(messageId: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = getRuntime(id)
+    if (!rt) return
+    rt.messages = rt.messages.filter((m) => m.id !== messageId)
+  }
+
+  function appendDelta(delta: string, taskId?: string, targetId?: string) {
+    // A malformed frame missing `delta` must not render the literal string
+    // "undefined" into the message text .
+    if (!delta) return
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    if (taskId) {
+      rt.streamingByTask[taskId] = (rt.streamingByTask[taskId] ?? '') + delta
+    } else {
+      rt.streamingContent += delta
     }
+    rt.isStreaming = true
+    if (!rt.streamingStartTime) {
+      rt.streamingStartTime = Date.now()
+    }
+    _updateStreamingFlag(id, true)
   }
 
-  function clearStreamingState() {
-    streamingContent.value = ''
-    isStreaming.value = false
-    isThinking.value = false
-    streamingStartTime.value = null
-    activeToolCalls.value = []
-    streamingImages.value = []
-    _clearDraft()
+  function taskStreamingText(taskId: string, targetId?: string): string {
+    const rt = getRuntime(targetId)
+    return rt?.streamingByTask[taskId] ?? ''
   }
 
-  function pushStreamingMessage(messageId: string, content = streamingContent.value, isError = false) {
+  function clearStreamingState(targetId?: string, opts?: { preserveDraft?: boolean }) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    rt.streamingContent = ''
+    rt.streamingByTask = {}
+    rt.isStreaming = false
+    rt.isThinking = false
+    rt.streamingStartTime = null
+    rt.activeToolCalls = []
+    rt.streamingImages = []
+    // completed tasks must not leak into the next turn's
+    // TaskPlanCard. The reconnect path (preserveDraft) is safe: _applyDraft
+    // restores tasks from the draft right after this runs.
+    rt.tasks = []
+    // The WS reconnect path passes preserveDraft: _reloadHistory → _applyDraft
+    // runs right after and needs the draft to rebuild the interrupted-execution
+    // recovery message. Deleting it first would silently destroy the only
+    // record of the interruption .
+    if (!opts?.preserveDraft) _clearDraft(id)
+    _updateStreamingFlag(id, false)
+  }
+
+  function pushStreamingMessage(messageId: string, content?: string, isError = false, targetId?: string) {
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    // A main-stream stream_end must not wipe parallel task streams: capture
+    // the flag BEFORE clearStreamingState clears streamingByTask .
+    const hasParallelTasks = Object.keys(rt.streamingByTask).length > 0
     const msg: Message = {
       id: messageId || `assistant-${Date.now()}`,
       role: 'assistant',
-      content,
-      toolCalls: activeToolCalls.value.length > 0 ? [...activeToolCalls.value] : undefined,
-      images: streamingImages.value.length > 0 ? [...streamingImages.value] : undefined,
-      modelTier: currentModelTier.value ?? undefined,
-      modelName: currentModelName.value ?? undefined,
+      content: content ?? rt.streamingContent,
+      // the snapshot must not carry tools still in
+      // running/preparing — this message is final (stream ended), and a
+      // forever-spinning tool chip would render beside it. Normalize them
+      // to error, mirroring _applyDraft's recovery semantics.
+      toolCalls: rt.activeToolCalls.length > 0
+        ? rt.activeToolCalls.map((tc) => ({
+            ...tc,
+            status: (tc.status === 'running' || tc.status === 'preparing') ? 'error' as const : tc.status,
+            output: (tc.status === 'running' || tc.status === 'preparing')
+              ? { error: '工具调用未正常结束' }
+              : tc.output,
+          }))
+        : undefined,
+      images: rt.streamingImages.length > 0 ? [...rt.streamingImages] : undefined,
+      modelTier: rt.currentModelTier ?? undefined,
+      modelName: rt.currentModelName ?? undefined,
       isError: isError || undefined,
       timestamp: Date.now(),
     }
-    messages.value.push(msg)
-    clearStreamingState()
+    rt.messages.push(msg)
+    if (hasParallelTasks) {
+      // Tasks still streaming: reset only the main-stream state, keep the
+      // per-task buffers and running tool calls alive for their own
+      // stream_end / tool_call_end events.
+      rt.streamingContent = ''
+      rt.isThinking = false
+      rt.streamingStartTime = null
+      _updateStreamingFlag(id, true)
+      _clearDraft(id)
+    } else {
+      clearStreamingState(id)
+    }
   }
 
-  function finalizeStreaming(messageId: string) {
-    pushStreamingMessage(messageId)
+  function finalizeStreaming(messageId: string, taskId?: string, targetId?: string) {
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    if (taskId) {
+      // Task stream end: clear the per-task buffer. The text was already
+      // visible inside the TaskPlanCard; we don't push it as a standalone
+      // message (it belongs to the task, not the main conversation thread).
+      delete rt.streamingByTask[taskId]
+      // If nothing else is streaming, stop the streaming indicator
+      if (Object.keys(rt.streamingByTask).length === 0 && !rt.streamingContent) {
+        stopStreaming(id)
+      }
+      return
+    }
+    pushStreamingMessage(messageId, undefined, false, id)
   }
 
-  function failStreaming(messageId: string, errorMessage: string) {
-    for (const tc of activeToolCalls.value) {
+  function failStreaming(messageId: string, errorMessage: string, targetId?: string) {
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    for (const tc of rt.activeToolCalls) {
       if (tc.status === 'running' || tc.status === 'preparing') {
         tc.output = { error: errorMessage }
         tc.status = 'error'
       }
     }
-    if (streamingContent.value || activeToolCalls.value.length > 0 || streamingImages.value.length > 0) {
-      pushStreamingMessage(messageId, streamingContent.value || errorMessage, true)
+    if (rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0) {
+      pushStreamingMessage(messageId, rt.streamingContent || errorMessage, true, id)
     } else {
-      messages.value.push({
+      rt.messages.push({
         id: messageId || `err-${Date.now()}`,
         role: 'assistant',
         content: errorMessage,
         isError: true,
         timestamp: Date.now(),
       })
-      stopStreaming()
+      stopStreaming(id)
     }
   }
 
-  function abortStreaming(reason = '工具调用已停止') {
-    for (const tc of activeToolCalls.value) {
+  function abortStreaming(reason = '工具调用已停止', targetId?: string) {
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    for (const tc of rt.activeToolCalls) {
       if (tc.status === 'running' || tc.status === 'preparing') {
         tc.output = { error: reason }
         tc.status = 'error'
       }
     }
-    if (streamingContent.value || activeToolCalls.value.length > 0 || streamingImages.value.length > 0) {
-      pushStreamingMessage(`abort-${Date.now()}`, streamingContent.value || reason, true)
+    if (rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0) {
+      pushStreamingMessage(`abort-${Date.now()}`, rt.streamingContent || reason, true, id)
     } else {
-      stopStreaming()
+      stopStreaming(id)
     }
   }
 
-  function addStreamingImages(images: ImageRecord[]) {
-    streamingImages.value.push(...images)
+  function addStreamingImages(images: ImageRecord[], targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.streamingImages.push(...images)
   }
 
-  function setTokens(used: number, budget: number) {
-    tokensUsed.value = used
-    tokenBudget.value = budget
+  function setTokens(used: number, budget: number, targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.tokensUsed = used
+    rt.tokenBudget = budget
   }
 
-  function setContextUsage(usage: ContextUsage) {
-    contextUsage.value = usage
+  function setContextUsage(usage: ContextUsage, targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.contextUsage = usage
   }
 
-  function setTasks(rawTasks: unknown) {
+  function setTasks(rawTasks: unknown, targetId?: string) {
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
     const list = Array.isArray(rawTasks) ? rawTasks : []
-    tasks.value = mapDbTasks(list as DbTask[])
+    rt.tasks = mapDbTasks(list as DbTask[])
   }
 
-  function updateTask(id: string, updates: Partial<AgentTask>) {
-    const idx = tasks.value.findIndex((t) => t.id === id)
+  function updateTask(id: string, updates: Partial<AgentTask>, targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    const idx = rt.tasks.findIndex((t) => t.id === id)
     if (idx >= 0) {
-      tasks.value[idx] = { ...tasks.value[idx], ...updates }
+      rt.tasks[idx] = { ...rt.tasks[idx], ...updates }
     }
   }
 
-  function setLoadedKnowledge(slugs: string[]) {
-    loadedKnowledge.value = slugs
+  function setLoadedKnowledge(slugs: string[], targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.loadedKnowledge = slugs
   }
 
-  function addToolCall(call: ToolCallRecord) {
+  function addToolCall(call: ToolCallRecord, targetId?: string) {
     if (!call.callId) return
-    const existing = activeToolCalls.value.findIndex((c) => c.callId === call.callId)
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    const existing = rt.activeToolCalls.findIndex((c) => c.callId === call.callId)
     if (existing >= 0) {
-      activeToolCalls.value[existing] = { ...activeToolCalls.value[existing], ...call }
+      rt.activeToolCalls[existing] = { ...rt.activeToolCalls[existing], ...call }
     } else {
-      activeToolCalls.value.push(call)
+      rt.activeToolCalls.push(call)
     }
-    isStreaming.value = true
-    _saveDraft()
+    rt.isStreaming = true
+    _saveDraft(id)
+    _updateStreamingFlag(id, true)
   }
 
   function upgradeToolCall(
     callId: string,
     input: Record<string, unknown>,
     extra?: { taskId?: string; currentStep?: string; nextStep?: string },
+    targetId?: string,
   ) {
-    const idx = activeToolCalls.value.findIndex((c) => c.callId === callId)
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    const idx = rt.activeToolCalls.findIndex((c) => c.callId === callId)
     if (idx >= 0) {
-      activeToolCalls.value[idx] = {
-        ...activeToolCalls.value[idx],
+      rt.activeToolCalls[idx] = {
+        ...rt.activeToolCalls[idx],
         input,
         status: 'running',
         ...(extra?.taskId !== undefined && { taskId: extra.taskId }),
@@ -356,7 +580,7 @@ export const useConversationStore = defineStore('conversation', () => {
         ...(extra?.nextStep !== undefined && { nextStep: extra.nextStep }),
       }
     } else {
-      activeToolCalls.value.push({
+      rt.activeToolCalls.push({
         callId,
         tool: '',
         input,
@@ -366,48 +590,86 @@ export const useConversationStore = defineStore('conversation', () => {
         ...(extra?.nextStep !== undefined && { nextStep: extra.nextStep }),
       })
     }
-    _saveDraft()
+    _saveDraft(id)
   }
 
-  function completeToolCall(callId: string, output: Record<string, unknown>, status: ToolCallRecord['status']) {
-    const idx = activeToolCalls.value.findIndex((c) => c.callId === callId)
+  function completeToolCall(callId: string, output: Record<string, unknown>, status: ToolCallRecord['status'], targetId?: string) {
+    const id = targetId ?? activeId.value!
+    const rt = ensureRuntime(id)
+    const idx = rt.activeToolCalls.findIndex((c) => c.callId === callId)
     if (idx >= 0) {
-      activeToolCalls.value[idx] = { ...activeToolCalls.value[idx], output, status }
+      rt.activeToolCalls[idx] = { ...rt.activeToolCalls[idx], output, status }
     }
-    _saveDraft()
+    _saveDraft(id)
+    _updateStreamingFlag(id, false)
   }
 
-  function setModelInfo(tier: string, modelName: string) {
-    currentModelTier.value = tier
-    currentModelName.value = modelName
+  function setModelInfo(tier: string, modelName: string, targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.currentModelTier = tier
+    rt.currentModelName = modelName
   }
 
-  function addPendingPrompt(prompt: SelectionPrompt) {
-    pendingPrompts.value.push(prompt)
+  function addPendingPrompt(prompt: SelectionPrompt, targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.pendingPrompts.push(prompt)
   }
 
-  function resolvePrompt(promptId: string) {
-    pendingPrompts.value = pendingPrompts.value.filter((p) => p.promptId !== promptId)
+  function resolvePrompt(promptId: string, targetId?: string) {
+    const rt = getRuntime(targetId)
+    if (rt) {
+      rt.pendingPrompts = rt.pendingPrompts.filter((p) => p.promptId !== promptId)
+    }
   }
+
+  // ── Query helpers for WS dispatch ──────────────────────────────────
+
+  function hasStreamingContent(targetId: string): boolean {
+    const rt = runtimes.get(targetId)
+    return !!rt && (!!rt.streamingContent || Object.keys(rt.streamingByTask).length > 0 || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0)
+  }
+
+  function getActiveToolCalls(targetId: string): ToolCallRecord[] {
+    return runtimes.get(targetId)?.activeToolCalls ?? []
+  }
+
+  /** Apply a sync event from the server (WS reconnect mid-stream). */
+  function applySync(targetId: string, sync: { streamingContent: string; toolCalls: ToolCallRecord[] }) {
+    const rt = ensureRuntime(targetId)
+    // Only apply if we don't already have live streaming content (avoid
+    // overwriting deltas that arrived between connect and sync).
+    if (!rt.streamingContent && sync.streamingContent) {
+      rt.streamingContent = sync.streamingContent
+      rt.isStreaming = true
+      rt.isThinking = false
+      if (!rt.streamingStartTime) {
+        rt.streamingStartTime = Date.now()
+      }
+    }
+    if (sync.toolCalls?.length && !rt.activeToolCalls.length) {
+      rt.activeToolCalls = sync.toolCalls
+    }
+    // Empty sync (reconnect after the turn already finished server-side)
+    // must NOT re-arm the streaming flag — nothing would ever clear it and
+    // the conversation would show "running" forever in the tree.
+    if (sync.streamingContent || sync.toolCalls?.length) {
+      _updateStreamingFlag(targetId, true)
+    }
+  }
+
+  // ── Lifecycle ─────────────────────────────────────────────────────
 
   function reset() {
-    conversationId.value = null
-    messages.value = []
-    streamingContent.value = ''
-    isThinking.value = false
-    isStreaming.value = false
-    streamingStartTime.value = null
-    tokensUsed.value = 0
-    tokenBudget.value = 128000
-    contextUsage.value = null
-    tasks.value = []
-    loadedKnowledge.value = []
-    activeToolCalls.value = []
-    streamingImages.value = []
-    currentModelTier.value = null
-    currentModelName.value = null
-    pendingPrompts.value = []
+    activeId.value = null
+    runtimes.clear()
+    for (const key of Object.keys(streamingIds)) delete streamingIds[key]
     pendingOnboardingMessage.value = null
+  }
+
+  function removeRuntime(id: string) {
+    runtimes.delete(id)
+    delete streamingIds[id]
+    try { localStorage.removeItem(`agents-universe:draft:${id}`) } catch { /* ignore */ }
   }
 
   return {
@@ -428,6 +690,7 @@ export const useConversationStore = defineStore('conversation', () => {
     currentModelName,
     pendingPrompts,
     pendingOnboardingMessage,
+    streamingIds,
     startThinking,
     stopThinking,
     stopStreaming,
@@ -439,8 +702,10 @@ export const useConversationStore = defineStore('conversation', () => {
     startConversation,
     loadHistory,
     addMessage,
+    removeMessage,
     appendDelta,
     finalizeStreaming,
+    taskStreamingText,
     addStreamingImages,
     setTokens,
     setContextUsage,
@@ -453,7 +718,11 @@ export const useConversationStore = defineStore('conversation', () => {
     setModelInfo,
     addPendingPrompt,
     resolvePrompt,
+    hasStreamingContent,
+    getActiveToolCalls,
+    applySync,
     reset,
+    removeRuntime,
     getSavedConversationId,
     clearProjectStorage,
   }

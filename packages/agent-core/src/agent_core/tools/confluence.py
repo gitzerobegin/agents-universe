@@ -276,6 +276,11 @@ class _ConfluenceClient:
         return f"{self.base_url}/rest/api"
 
     async def get_page(self, page_id: str) -> dict:
+        # expand=body.storage pulls the FULL page HTML with no size
+        # guard — a huge page ballooned the LLM context / event loop. Pre-check
+        # Content-Length and cap the response bytes (mirrors api_request's
+        # streaming cap).
+        _MAX_PAGE_BYTES = 5 * 1024 * 1024
         try:
             resp = await self._http.get(
                 f"{self._rest_base}/content/{page_id}",
@@ -285,8 +290,13 @@ class _ConfluenceClient:
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:
             return {"id": page_id, "error": f"HTTP {e.response.status_code}"}
+        cl = resp.headers.get("content-length", "")
+        if cl.isdigit() and int(cl) > _MAX_PAGE_BYTES:
+            return {"id": page_id, "error": f"Page too large ({cl} bytes > 5MB)"}
         data = resp.json()
         body_html = data.get("body", {}).get("storage", {}).get("value", "")
+        if len(body_html) > _MAX_PAGE_BYTES:
+            return {"id": page_id, "error": "Page body too large (> 5MB)"}
         ancestors = [a.get("title", "") for a in data.get("ancestors", [])]
         return {
             "id": data.get("id"),
@@ -314,7 +324,11 @@ class _ConfluenceClient:
             for p in results:
                 pages.append({"id": p["id"], "title": p["title"], "type": p.get("type", "page")})
             start += len(results)
-            if start >= data.get("totalSize", 0):
+            # totalSize may be absent from the search response — only stop
+            # early when it is actually present (start >= totalSize would
+            # always break on the first page for older Confluence servers).
+            total_size = data.get("totalSize")
+            if total_size is not None and start >= total_size:
                 break
         return pages
 

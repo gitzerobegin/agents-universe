@@ -10,6 +10,7 @@ interface AgentApiResponse {
   project_id?: string | null
   skills: Array<{ slug: string; description: string }>
   workflows: Array<{ slug: string; description: string }>
+  tools?: string[]
 }
 
 export const agentsApi = {
@@ -25,6 +26,7 @@ export const agentsApi = {
       project_id: a.project_id ?? null,
       skills: a.skills ?? [],
       workflows: a.workflows ?? [],
+      tools: a.tools ?? [],
     }))
   },
 

@@ -165,7 +165,7 @@ def _generate_spec(issue_key: str, test_cases: list[dict], include_login: bool, 
             "",
         ])
 
-    lines.append(f"test.describe('{issue_key}', () => {{")
+    lines.append(f"test.describe('{_escape_ts(issue_key)}', () => {{")
 
     if include_login:
         lines.extend([
@@ -215,6 +215,19 @@ def _escape_ts(s: str) -> str:
     return s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ")
 
 
+def _escape_ts_regex(s: str) -> str:
+    """Escape for use inside a TS regex literal.
+
+    A raw '/' inside a /.../ literal would terminate the regex and let
+    agent-supplied text inject syntax; plain string escaping doesn't cover
+    it. The remaining JS regex metacharacters (^ $ \ . * + ? ( ) [ ] { } |)
+    must be escaped too, or agent-supplied text like "(submit)" or "[test]"
+    silently changes the matched pattern — or, with an unclosed '[', breaks
+    the generated .spec.ts at parse time.
+    """
+    return re.sub(r"[\^$\\\.\*\+\?\(\)\[\]\{\}\|/']", r"\\\g<0>", s.replace("\n", " "))
+
+
 def _step_to_action(step: str) -> str:
     """Convert a natural-language step into a best-effort Playwright action."""
     s = step.lower().strip()
@@ -223,7 +236,11 @@ def _step_to_action(step: str) -> str:
         return f"await page.goto('{_escape_ts(url_part)}');"
     if "click" in s:
         target = step.split("click", 1)[-1].strip().strip('"').strip("'")
-        return f"await page.getByRole('button', {{ name: /{_escape_ts(target)}/i }}).click();"
+        if not target:
+            # A bare "click" step must not emit `name: //i` — the empty regex
+            # becomes a line comment and breaks the generated .spec.ts syntax.
+            return "await page.getByRole('button').first().click();"
+        return f"await page.getByRole('button', {{ name: /{_escape_ts_regex(target)}/i }}).click();"
     if "fill" in s or "input" in s or "enter" in s or "type" in s:
         return f"await page.getByRole('textbox').fill('test-value'); // {_escape_ts(step)}"
     if "wait" in s:
@@ -240,12 +257,12 @@ def _expected_to_assertion(expected: str) -> str:
         text = expected.split("visible")[-1].strip().strip(":").strip()
         if not text:
             text = expected
-        return f"await expect(page.getByText(/{_escape_ts(text)}/i)).toBeVisible();"
+        return f"await expect(page.getByText(/{_escape_ts_regex(text)}/i)).toBeVisible();"
     if "url" in e or "redirect" in e or "navigate" in e:
-        return f"await expect(page).toHaveURL(/{_escape_ts(expected)}/i);"
+        return f"await expect(page).toHaveURL(/{_escape_ts_regex(expected)}/i);"
     if "contain" in e or "text" in e:
-        return f"await expect(page.locator('body')).toContainText(/{_escape_ts(expected)}/i);"
-    return f"await expect(page.locator('body')).toContainText(/{_escape_ts(expected)}/i);"
+        return f"await expect(page.locator('body')).toContainText(/{_escape_ts_regex(expected)}/i);"
+    return f"await expect(page.locator('body')).toContainText(/{_escape_ts_regex(expected)}/i);"
 
 
 _SCAFFOLD_PACKAGE_JSON = """\

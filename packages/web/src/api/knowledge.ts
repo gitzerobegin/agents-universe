@@ -1,6 +1,8 @@
 import { apiFetch } from './client'
 import type { KnowledgeItem, KnowledgeChildItem, KnowledgeAncestor, CategoryCompleteness } from '@/types'
 
+const enc = encodeURIComponent
+
 export interface KnowledgeFileDetail {
   slug: string
   title: string
@@ -13,23 +15,23 @@ export interface KnowledgeFileDetail {
 }
 
 export const knowledgeApi = {
-  getItems: (projectId: string, rootOnly = false) =>
-    apiFetch<KnowledgeItem[]>(`/api/projects/${projectId}/knowledge${rootOnly ? '?root_only=true' : ''}`),
+  getItems: (projectId: string, rootOnly = false, signal?: AbortSignal) =>
+    apiFetch<KnowledgeItem[]>(`/api/projects/${enc(projectId)}/knowledge${rootOnly ? '?root_only=true' : ''}`, { signal }),
 
-  getCompleteness: (projectId: string) =>
-    apiFetch<CategoryCompleteness>(`/api/projects/${projectId}/knowledge/completeness`),
+  getCompleteness: (projectId: string, signal?: AbortSignal) =>
+    apiFetch<CategoryCompleteness>(`/api/projects/${enc(projectId)}/knowledge/completeness`, { signal }),
 
   getFile: (projectId: string, slug: string) =>
-    apiFetch<KnowledgeFileDetail>(`/api/projects/${projectId}/knowledge/${slug}`),
+    apiFetch<KnowledgeFileDetail>(`/api/projects/${enc(projectId)}/knowledge/${enc(slug)}`),
 
   getChildren: (projectId: string, slug: string) =>
-    apiFetch<KnowledgeChildItem[]>(`/api/projects/${projectId}/knowledge/${slug}/children`),
+    apiFetch<KnowledgeChildItem[]>(`/api/projects/${enc(projectId)}/knowledge/${enc(slug)}/children`),
 
   getAncestors: (projectId: string, slug: string) =>
-    apiFetch<KnowledgeAncestor[]>(`/api/projects/${projectId}/knowledge/${slug}/ancestors`),
+    apiFetch<KnowledgeAncestor[]>(`/api/projects/${enc(projectId)}/knowledge/${enc(slug)}/ancestors`),
 
   saveFile: (projectId: string, slug: string, content: string) =>
-    apiFetch<void>(`/api/projects/${projectId}/knowledge/${slug}`, {
+    apiFetch<void>(`/api/projects/${enc(projectId)}/knowledge/${enc(slug)}`, {
       method: 'PUT',
       body: JSON.stringify({ content }),
     }),

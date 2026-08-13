@@ -114,10 +114,20 @@ async def load_project_context(
     if knowledge_dir:
         kdir = Path(knowledge_dir)
         if kdir.exists():
-            primary_entries = await _load_primary_from_disk(kdir, knowledge_filter, project_id=project_id)
+            primary_entries, overflow_entries = await _load_primary_from_disk(
+                kdir, knowledge_filter, project_id=project_id
+            )
             for entry, content in primary_entries:
                 result.loaded_entries.append(entry)
                 result.loaded_content[entry.slug] = content
+            # oversized primary files were silently dropped (the
+            # _scan `continue`) — the agent never learned they existed, so it
+            # could not read them on demand. Register them like the DB-backed
+            # compatibility path below does, so the system prompt / status
+            # surface the entries as overflow.
+            for entry in overflow_entries:
+                result.overflow_slugs.append(entry.slug)
+                result.overflow_entries[entry.slug] = entry
 
     # --- Tier 2: Detail files from DB (deferred, on-demand) ---
     cached = await cache.get_or_load(project_id, db_session)
@@ -258,20 +268,47 @@ async def _load_primary_from_disk(
     knowledge_dir: Path,
     knowledge_filter: list[str] | None = None,
     project_id: str | None = None,
-) -> list[tuple[KnowledgeEntry, str]]:
-    """Scan knowledge_dir for primary files (non-detail) and return entries with content."""
-    results: list[tuple[KnowledgeEntry, str]] = []
+) -> tuple[list[tuple[KnowledgeEntry, str]], list[KnowledgeEntry]]:
+    """Scan knowledge_dir for primary files (non-detail) and return entries with content.
 
-    def _scan() -> list[tuple[Path, str, dict, str]]:
+    Returns (loaded, overflow): loaded entries carry full content; overflow
+    entries are oversized files whose metadata is registered for the agent to
+    discover (never loaded into context).
+    """
+    results: list[tuple[KnowledgeEntry, str]] = []
+    overflows: list[KnowledgeEntry] = []
+
+    def _scan() -> tuple[list[tuple[Path, str, dict, str]], list[tuple[Path, str]]]:
         items = []
+        overflow_scans = []
         for md_path in sorted(knowledge_dir.rglob("*.md")):
-            if any(part.startswith(".") for part in md_path.parts):
+            # the dot-check must look at the path RELATIVE to the
+            # knowledge dir — md_path.parts is absolute, so any dot-prefixed
+            # ancestor of the deployment path (e.g. /srv/.data/projects/...)
+            # silently skipped every knowledge file with no log or warning.
+            try:
+                rel_parts = md_path.relative_to(knowledge_dir).parts
+            except ValueError:
                 continue
-            if md_path.stat().st_size > MAX_FILE_SIZE:
+            if any(part.startswith(".") for part in rel_parts):
                 continue
             try:
+                if md_path.stat().st_size > MAX_FILE_SIZE:
+                    # Oversized file: read the head (frontmatter region) so we
+                    # can still register slug/title/category for the overflow
+                    # list — otherwise the entry silently vanishes from the
+                    # agent's knowledge of the project.
+                    try:
+                        with md_path.open("r", encoding="utf-8") as f:
+                            head = f.read(65536)
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    overflow_scans.append((md_path, head))
+                    continue
                 content = md_path.read_text("utf-8")
             except (OSError, UnicodeDecodeError):
+                # File may be removed/renamed between rglob and stat (race),
+                # or replaced mid-read — skip it rather than crashing the load.
                 continue
             try:
                 post = frontmatter.loads(content)
@@ -282,9 +319,33 @@ async def _load_primary_from_disk(
             if meta.get("knowledge_level") == "detail":
                 continue
             items.append((md_path, content, meta, post.content))
-        return items
+        return items, overflow_scans
 
-    items = await asyncio.to_thread(_scan)
+    items, overflow_scans = await asyncio.to_thread(_scan)
+
+    for md_path, head in overflow_scans:
+        try:
+            post = frontmatter.loads(head)
+        except Exception:
+            post = None
+        meta = post.metadata if post is not None else {}
+        body = post.content if post is not None else head
+        slug = str(md_path.relative_to(knowledge_dir).with_suffix("")).replace("\\", "/")
+        category = meta.get("category") or slug.split("/")[0]
+        if knowledge_filter and not _matches_filter(slug, category, knowledge_filter):
+            continue
+        overflows.append(KnowledgeEntry(
+            knowledge_id=f"disk:{slug}",
+            slug=slug,
+            title=meta.get("title") or md_path.stem.replace("-", " ").title(),
+            fs_path=str(md_path),
+            category=category,
+            cross_references=_CROSS_REF_RE.findall(body) if body else [],
+            word_count=0,
+            knowledge_level="auto",
+            summary=meta.get("summary", ""),
+            project_id=project_id,
+        ))
 
     for md_path, content, meta, body in items:
         slug = str(md_path.relative_to(knowledge_dir).with_suffix("")).replace("\\", "/")
@@ -311,7 +372,7 @@ async def _load_primary_from_disk(
         results.append((entry, content))
 
     results.sort(key=lambda x: (_category_sort_key(x[0].category), x[0].slug))
-    return results
+    return results, overflows
 
 
 def _entry_base_dir(

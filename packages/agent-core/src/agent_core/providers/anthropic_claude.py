@@ -21,13 +21,13 @@ def _context_window(model: str) -> int:
     if any(name in model for name in (
         "claude-fable-5",
         "claude-mythos-5",
+        "claude-opus-5",
         "claude-opus-4-",
         "claude-sonnet-5",
         "claude-sonnet-4-6",
     )):
         return 1_000_000
-    if "haiku-4-5" in model:
-        return 200_000
+    # Default for remaining models (haiku-4-5 and any legacy/unknown model)
     return 200_000
 
 
@@ -42,7 +42,14 @@ class AnthropicClaudeProvider(LLMProvider):
     def __init__(self, api_key: str, model: str = "claude-sonnet-4-6", base_url: str | None = None, ssl_verify: bool = False, url_mode: str = "base_url") -> None:
         self._model = model
         self._url_mode = url_mode
-        self._is_gateway = bool(base_url and "api.anthropic.com" not in base_url)
+        # Exact host comparison, not substring: a gateway whose domain merely
+        # CONTAINS "api.anthropic.com" (e.g. api.anthropic.com.corp.internal)
+        # must not be misdetected as the official API and forced down the
+        # AsyncAnthropic SDK path with its different timeout/header behavior
+        # .
+        from urllib.parse import urlparse
+        _host = urlparse(base_url).hostname if base_url else None
+        self._is_gateway = bool(_host and _host.lower() != "api.anthropic.com")
         self._api_key = api_key
         self._base_url = (base_url or "").rstrip("/")
 
@@ -95,24 +102,43 @@ class AnthropicClaudeProvider(LLMProvider):
             if msg.role == "system":
                 system = msg.content if isinstance(msg.content, str) else str(msg.content)
             elif msg.role == "tool":
-                out.append({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": msg.tool_call_id,
-                        "content": msg.content if isinstance(msg.content, str) else json.dumps(msg.content),
-                    }],
-                })
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id,
+                    "content": msg.content if isinstance(msg.content, str) else json.dumps(msg.content),
+                }
+                # parallel tool calls produce consecutive tool
+                # messages. Each must not become its own user turn — the API
+                # rejects consecutive user messages ("roles must alternate").
+                # Merge into the previous user message when it holds only
+                # tool_result parts.
+                if (
+                    out
+                    and out[-1]["role"] == "user"
+                    and isinstance(out[-1]["content"], list)
+                    and all(p.get("type") == "tool_result" for p in out[-1]["content"])
+                ):
+                    out[-1]["content"].append(block)
+                else:
+                    out.append({"role": "user", "content": [block]})
             elif msg.role == "assistant" and msg.tool_calls:
                 content = []
                 if msg.content:
                     content.append({"type": "text", "text": msg.content})
                 for tc in msg.tool_calls:
+                    # truncated tool calls (stream cut off at
+                    # max_tokens) can carry invalid arguments JSON; a throw
+                    # here aborts the whole replay. Mirror agent.py's guard:
+                    # fall back to {} so the API call still goes out.
+                    try:
+                        input_args = json.loads(tc["function"]["arguments"])
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        input_args = {}
                     content.append({
                         "type": "tool_use",
                         "id": tc["id"],
                         "name": tc["function"]["name"],
-                        "input": json.loads(tc["function"]["arguments"]),
+                        "input": input_args,
                     })
                 out.append({"role": "assistant", "content": content})
             elif isinstance(msg.content, list):

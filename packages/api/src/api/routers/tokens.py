@@ -5,17 +5,18 @@ import logging
 import traceback
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path
 
 logger = logging.getLogger(__name__)
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.database import get_db
 from api.dependencies.auth import UserInfo, get_current_user
 from api.models.user import UserToken
-from api.services.token_vault import decrypt, encrypt, key_hint
+from api.services.token_vault import decrypt_or_none, encrypt, key_hint
 
 router = APIRouter()
 
@@ -33,12 +34,15 @@ def _normalize_base_url(value: str | None) -> str | None:
 
 
 class TokenUpsert(BaseModel):
-    display_name: str | None = None
+    display_name: str | None = Field(None, max_length=255)
     # None => keep the existing key and update metadata only.
     # ("__keep__" is still accepted as a deprecated alias for older clients.)
-    value: str | None = None
-    base_url: str | None = None   # custom endpoint override, e.g. internal proxy
-    model_id: str | None = None   # model ID override, e.g. "claude-opus-4-8"
+    # bounded to the encrypted_value column (String(4000)): AES-GCM ciphertext
+    # is plaintext+28 bytes and base64 expands it ~4/3, so 2800 chars store as
+    # ~3772 chars — longer values raise DataError on MSSQL (500).
+    value: str | None = Field(None, max_length=2800)
+    base_url: str | None = Field(None, max_length=500)   # custom endpoint override, e.g. internal proxy
+    model_id: str | None = Field(None, max_length=200)   # model ID override, e.g. "claude-opus-4-8"
 
     @field_validator("base_url")
     @classmethod
@@ -69,8 +73,8 @@ async def list_tokens(
 
 @router.put("/{service_key}")
 async def upsert_token(
-    service_key: str,
-    body: TokenUpsert,
+    service_key: str = Path(max_length=100),
+    body: TokenUpsert = ...,
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
@@ -116,13 +120,18 @@ async def upsert_token(
         )
         db.add(token)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        # Concurrent PUTs for a missing row both pass the None branch above
+        # (with_for_update() locks only existing rows) — the loser violates
+        # uq_user_token_service on commit. Mirrors api_keys/tier_models.
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Token already exists (concurrent creation)")
     return {"service_key": service_key, "key_hint": hint}
-
-
 @router.delete("/{service_key}")
 async def delete_token(
-    service_key: str,
+    service_key: str = Path(max_length=100),
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
@@ -148,7 +157,7 @@ async def delete_token(
 
 @router.post("/{service_key}/test")
 async def test_token(
-    service_key: str,
+    service_key: str = Path(max_length=100),
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
@@ -162,18 +171,53 @@ async def test_token(
     if not token:
         raise HTTPException(status_code=404, detail="Token not configured")
 
-    plain = decrypt(token.encrypted_value, current_user.user_id)
+    plain = decrypt_or_none(token.encrypted_value, current_user.user_id)
+    if plain is None:
+        raise HTTPException(status_code=400, detail="Stored token is corrupted — delete and re-save it")
     # service_key may or may not contain ":" (e.g. "git", "jira", "jira:email", "kong:dev", "kong:uat")
     provider = service_key.split(":", 1)[0]
 
     try:
+        from agent_core.tools._ssrf import SSRFError
+        # SSRF gate for the user-controlled stored base_url: literal-IP/
+        # metadata checks always on, port allowlist is NOT applied (it is
+        # meant for agent-fetched URLs — self-hosted gateways like Kong 8001
+        # or Ollama 11434 are legitimate user-configured targets),
+        # DNS-resolved checks per SSRF_ENABLED (same policy as the
+        # integrations proxy).
+        if token.base_url:
+            from agent_core.tools._ssrf import validate_url as _ssrf_validate_url
+            _ssrf_validate_url(token.base_url, allow_any_port=True)
+            # DNS-level check per SSRF_ENABLED — resolve_and_validate directly
+            # (validate_outbound_url would re-apply the port allowlist and
+            # defeat allow_any_port; self-hosted gateways like Kong:8001 or
+            # Ollama:11434 are legitimate, resolved IPs still get blocked —
+            # same policy as api_request.
+            from agent_core.tools._http import _is_ssrf_enabled
+            if _is_ssrf_enabled():
+                from agent_core.tools._ssrf import resolve_and_validate
+                from urllib.parse import urlparse
+                _p = urlparse(token.base_url)
+                resolve_and_validate(_p.hostname, _p.port or (443 if _p.scheme == "https" else 80))
+
+        if provider in ("git", "jira", "confluence"):
+            # Live connectivity checks live in the shared service so the
+            # project-secret test endpoint reuses identical logic.
+            from api.services.token_tests import test_service_token
+            return await test_service_token(
+                service_key, plain, token.base_url, db, current_user.user_id
+            )
+
         if provider == "anthropic":
             import httpx
             from api.config import get_settings as _cfg
             cfg = _cfg()
             base = (token.base_url or "https://api.anthropic.com").rstrip("/")
             model_id = token.model_id or "claude-haiku-4-5"
-            is_direct = "api.anthropic.com" in base
+            # Exact hostname match, not substring: a base_url like
+            # "https://api.anthropic.com.evil.com" must not be treated as the
+            # official API — it would receive the plaintext key as x-api-key.
+            is_direct = urlsplit(base).hostname == "api.anthropic.com"
             if is_direct:
                 url = f"{base}/v1/messages"
                 req_headers = {"x-api-key": plain, "anthropic-version": "2023-06-01", "content-type": "application/json"}
@@ -199,15 +243,20 @@ async def test_token(
             from api.config import get_settings as _cfg
             cfg = _cfg()
             base = (token.base_url or "https://api.openai.com").rstrip("/")
-            is_direct = "api.openai.com" in base
+            is_direct = urlsplit(base).hostname == "api.openai.com"
             if is_direct:
                 headers_oai = {"Authorization": f"Bearer {plain}", "content-type": "application/json"}
             else:
                 headers_oai = {"Authorization": f"Bearer {plain}", "content-type": "application/json"}
             model_id = token.model_id or ("gpt-4o" if is_direct else "gpt-5")
+            # Gateways that already ship the version prefix (Ollama/LiteLLM
+            # often store base_url as ".../v1") must not get a doubled
+            # /v1/v1/chat/completions — same guard as model_configs._do_test.
+            import re
+            url_base = base if re.search(r"/v\d+$", base) else f"{base}/v1"
             async with httpx.AsyncClient(timeout=30.0, verify=cfg.llm_ssl_verify) as http:
                 resp = await http.post(
-                    f"{base}/v1/chat/completions",
+                    f"{url_base}/chat/completions",
                     headers=headers_oai,
                     json={"model": model_id, "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]},
                 )
@@ -248,77 +297,12 @@ async def test_token(
             error_msg = body.get("error", {}).get("message", "") or resp.content.decode("utf-8", errors="replace")[:200]
             return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}: {error_msg}"}
 
-        elif provider == "git":
-            from api.services.git_client import GitClient
-            import httpx
-            from api.config import get_settings as _cfg
-            cfg = _cfg()
-            git = GitClient(token=plain, base_url=token.base_url or "")
-            async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.git_ssl_verify) as http:
-                resp = await http.get(f"{git.api_url}/user", headers=git._headers)
-            if resp.status_code == 200:
-                login = resp.json().get("login", "")
-                return {"ok": True, "provider": provider, "login": login}
-            return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}"}
-
-        elif provider == "jira" and ":" not in service_key:
-            from api.services.jira_client import JiraClient
-            import httpx
-            from api.config import get_settings as _cfg
-            cfg = _cfg()
-            effective_base = token.base_url or cfg.atlassian_base_url
-            if not effective_base:
-                return {"ok": False, "provider": provider, "error": "No base URL configured - set one in integration settings or system config"}
-            email = ""
-            if cfg.atlassian_auth_type != "bearer":
-                email_result = await db.execute(
-                    select(UserToken).where(
-                        UserToken.service_key == "jira:email",
-                        UserToken.user_id == current_user.user_id,
-                    )
-                )
-                email_token = email_result.scalar_one_or_none()
-                if not email_token:
-                    return {"ok": False, "provider": provider, "error": "Jira Email not configured - save it first"}
-                email = decrypt(email_token.encrypted_value, current_user.user_id)
-            jira = JiraClient(api_token=plain, email=email, base_url=token.base_url or "")
-            async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.atlassian_ssl_verify) as http:
-                resp = await http.get(f"{jira.base_url}/rest/api/2/myself", headers=jira._headers)
-            if resp.status_code == 200:
-                return {"ok": True, "provider": provider, "display_name": resp.json().get("displayName", "")}
-            return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
-
-        elif provider == "confluence" and ":" not in service_key:
-            from api.services.confluence_client import ConfluenceClient
-            import httpx
-            from api.config import get_settings as _cfg
-            cfg = _cfg()
-            effective_base = token.base_url or cfg.atlassian_base_url
-            if not effective_base:
-                return {"ok": False, "provider": provider, "error": "No base URL configured - set one in integration settings or system config"}
-            email = ""
-            if cfg.atlassian_auth_type != "bearer":
-                email_result = await db.execute(
-                    select(UserToken).where(
-                        UserToken.service_key == "jira:email",
-                        UserToken.user_id == current_user.user_id,
-                    )
-                )
-                email_token = email_result.scalar_one_or_none()
-                if not email_token:
-                    return {"ok": False, "provider": provider, "error": "Jira Email not configured - save it first"}
-                email = decrypt(email_token.encrypted_value, current_user.user_id)
-            conf = ConfluenceClient(api_token=plain, email=email, base_url=token.base_url or "")
-            async with httpx.AsyncClient(timeout=10.0, trust_env=True, verify=cfg.atlassian_ssl_verify) as http:
-                resp = await http.get(f"{conf._rest_base}/user/current", headers=conf._headers)
-            if resp.status_code == 200:
-                return {"ok": True, "provider": provider, "display_name": resp.json().get("displayName", "")}
-            return {"ok": False, "provider": provider, "error": f"HTTP {resp.status_code}: {resp.text[:200]}"}
-
         else:
             # jira:email, kong:*, and other plain values - no live test
             return {"ok": True, "provider": provider, "note": "saved"}
 
+    except SSRFError as e:
+        return {"ok": False, "provider": provider, "error": f"Blocked URL: {e}"}
     except Exception as exc:
         logger.error("Token test failed for %s: %s", service_key, traceback.format_exc())
         return {"ok": False, "provider": provider, "error": str(exc) or "Token test failed"}

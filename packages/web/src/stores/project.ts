@@ -32,9 +32,14 @@ export const useProjectStore = defineStore('project', () => {
   }
 
   /** 从 API 重新拉取项目列表,覆盖会话内缓存 */
+  let projectListSeq = 0
   async function refreshProjects() {
+    const seq = ++projectListSeq
     try {
       const list = await projectsApi.getProjects()
+      // a stale in-flight refresh must not clobber newer local
+      // mutations (e.g. a project created while the request was pending).
+      if (seq !== projectListSeq) return
       projects.value = list
       // 同步当前项目对象(如被重命名/更新);id 未变,不会触发其他 store 重置
       if (currentProject.value) {

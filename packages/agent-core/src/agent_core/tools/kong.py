@@ -11,6 +11,7 @@ import httpx
 from .base import Tool, ToolContext
 from ._auth import ToolAuthError, get_secret, get_secret_optional
 from ._http import ensure_http_client
+from .shell import redact_secrets
 
 _log = logging.getLogger(__name__)
 
@@ -128,8 +129,8 @@ class KongTool(Tool):
         token = await get_secret_optional(context, token_key, environment=env)
         if token:
             _log.warning(
-                "kong._resolve_token: found token key=%r env=%r hint=%s project_id=%r",
-                token_key, env, token[:4] + "…" if len(token) > 4 else "***", context.project_id,
+                "kong._resolve_token: found token key=%r env=%r len=%d project_id=%r",
+                token_key, env, len(token), context.project_id,
             )
             return token
         _log.warning(
@@ -177,8 +178,8 @@ class KongTool(Tool):
                 )
             else:
                 _log.warning(
-                    "kong._resolve_token: secret_saved re-read OK key=%r env=%r hint=%s project_id=%r",
-                    token_key, env, token[:4] + "…" if len(token) > 4 else "***", context.project_id,
+                    "kong._resolve_token: secret_saved re-read OK key=%r env=%r len=%d project_id=%r",
+                    token_key, env, len(token), context.project_id,
                 )
             return token
         _log.warning("kong._resolve_token: secret not saved, user_selection result=%r", result)
@@ -208,6 +209,23 @@ class KongTool(Tool):
         if not base:
             key_name = f"KONG_BASE_URL_{env.upper()}"
             return {"error": f"No Kong base URL configured. Set {key_name} in project knowledge (environment/environment) or pass base_url parameter."}
+
+        # The knowledge-configured base and per-call overrides are both
+        # LLM-reachable (agents can write knowledge files via knowledge_rw),
+        # so the full SSRF gate applies to both: always-on literal checks,
+        # DNS-level check per SSRF_ENABLED (same policy as api_request —
+        # validate_outbound_url would re-apply the port allowlist.
+        from ._ssrf import SSRFError, validate_url
+        from urllib.parse import urlparse
+        try:
+            validate_url(base, allow_any_port=True)
+            from ._http import _is_ssrf_enabled
+            if _is_ssrf_enabled():
+                from ._ssrf import resolve_and_validate
+                _p = urlparse(base)
+                resolve_and_validate(_p.hostname, _p.port or (443 if _p.scheme == "https" else 80))
+        except SSRFError as e:
+            return {"error": f"URL blocked by SSRF protection: {e}"}
 
         # Strip any query string embedded in path and merge into query_params.
         # This guards against agents incorrectly putting ?foo=bar inside path.
@@ -241,11 +259,18 @@ class KongTool(Tool):
                 return f"list[{len(b)}]"
             return type(b).__name__
 
+        def _query_hint(q: Any) -> str:
+            """Redact query param values — they may carry secrets."""
+            if isinstance(q, dict):
+                return str({k: "***" for k in q})
+            if isinstance(q, list):
+                return f"list[{len(q)}]"
+            return type(q).__name__
+
         _log.warning(
-            "kong.execute: %s %s | env=%r base=%r path=%r query=%r body=%s token_hint=%s token_len=%d",
-            method, url, env, base, path, merged_params,
+            "kong.execute: %s %s | env=%r base=%r path=%r query=%s body=%s token_len=%d",
+            method, url, env, base, path, _query_hint(merged_params),
             _body_hint(raw_body),
-            token[:4] + "…" if len(token) > 4 else "***",
             len(token),
         )
 
@@ -271,14 +296,33 @@ class KongTool(Tool):
             _log.warning("kong request failed: %s %s | %s", method, url, e)
             return {"error": f"Kong request failed: {e}"}
 
+        # Byte-level response cap: reject by content-length before parsing so
+        # an oversized backend payload never fully enters memory or the LLM
+        # context .
+        _cl = resp.headers.get("content-length", "")
+        if _cl.isdigit() and int(_cl) > _MAX_RESPONSE:
+            _log.warning("kong response too large: %s %s (%s bytes)", method, url, _cl)
+            return {"error": f"Kong response too large ({_cl} bytes > {_MAX_RESPONSE})"}
+
         content_type = resp.headers.get("content-type", "")
-        if "json" in content_type:
+        if "json" in content_type and len(resp.content) <= _MAX_RESPONSE:
             try:
                 body = resp.json()
             except Exception:
                 body = resp.text[:_MAX_RESPONSE]
         else:
             body = resp.text[:_MAX_RESPONSE]
+
+        # gateways echo the x-api-key back in error bodies ("invalid
+        # x-api-key: <token>") — scrub the resolved token before the body
+        # reaches the LLM/history, mirroring api_request's redact_secrets pass.
+        # JSON responses are parsed dicts/list, not str — redact_secrets
+        # calls str.replace, so only apply it to text and recurse for JSON.
+        if isinstance(body, str):
+            body = redact_secrets(body, {token_key: token})
+        elif isinstance(body, (dict, list)):
+            from .api_request import _redact_secret_values
+            body = _redact_secret_values(body, {token_key: token})
 
         result: dict[str, Any] = {
             "status": resp.status_code,

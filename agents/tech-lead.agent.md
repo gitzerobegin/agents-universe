@@ -59,7 +59,12 @@ github(operation="get_pr_detail", url="<PR-URL>")
 github(operation="approve_pr", url="<PR-URL>", body="<comment>")
 github(operation="merge_pr", url="<PR-URL>", merge_method="merge")
 github(operation="add_pr_comment", url="<PR-URL>", body="<comment>")
+github(operation="fork", repository="<owner/repo>")
+github(operation="is_starred", repository="<owner/repo>")
+github(operation="star", repository="<owner/repo>")
 ```
+
+When the configured Git account lacks push permission on the target repository (contribution task), follow the fork fallback in `workflows/tech-lead-jira-implementation-to-pr.workflow.md` section 5b — fork → push with `target_repository` → `create_pr` with `<account>:<branch>` head. Star the upstream repo only after the user confirms via `user_confirm`.
 
 ## Knowledge-First Principle
 

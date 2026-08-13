@@ -173,7 +173,11 @@ _WRAPPER_COMMAND = re.compile(r"^\./(?:mvnw|gradlew)(?:\s|$)")
 
 # Blocklist patterns (additional safety net)
 _BLOCKED_PATTERNS = re.compile(
-    r"(rm\s+-rf|rm\s+-r|sudo|chmod\s+[0-7]*7|curl\s+|wget\s+|pip\s+install|apt-get|yum|-exec\b|xargs\b|-delete\b)"
+    r"(rm\s+-rf|rm\s+-r|sudo|chmod\s+[0-7]*7|curl\s+|wget\s+|pip\s+install|apt-get|yum|"
+    # -exec\b alone missed -execdir (no word boundary after "exec")
+    # — find -execdir bash -c '...' bypassed the blocklist and the sandbox
+    # path checks only cover the find args, not what bash executes.
+    r"-exec\b|-execdir\b|-ok\b|-okdir\b|xargs\b|-delete\b)"
 )
 
 
@@ -392,6 +396,12 @@ class ShellTool(Tool):
             proc.kill()
             await proc.wait()
             return {"error": f"Command timed out after {timeout_value}s"}
+        except asyncio.CancelledError:
+            # Task cancelled (user abort / session close): the child must not
+            # keep running with side effects (git push, npm install, writes).
+            proc.kill()
+            await proc.wait()
+            raise
 
         stdout_text = stdout.decode(errors="replace")
         stderr_text = stderr.decode(errors="replace")
@@ -433,11 +443,18 @@ class ShellTool(Tool):
             return None
 
         cwd_path = Path(cwd)
+        # the upward search must stop at the project root. A
+        # project workspace nested inside a monorepo (package.json in an
+        # ancestor outside the workspace) previously let npm install — and
+        # the node_modules rmtree below — run OUTSIDE the project sandbox.
+        project_root = Path(context.project_fs_path).resolve()
         search = cwd_path
         pkg_dir: Path | None = None
         for _ in range(5):
             if (search / "package.json").is_file():
                 pkg_dir = search
+                break
+            if search == project_root or not search.is_relative_to(project_root):
                 break
             parent = search.parent
             if parent == search:
@@ -498,6 +515,10 @@ class ShellTool(Tool):
             await proc.wait()
             _log.warning("npm dependency install timed out in %s", pkg_dir)
             return f"npm dependency install timed out after {_NPM_INSTALL_TIMEOUT}s"
+        except asyncio.CancelledError:
+            proc.kill()
+            await proc.wait()
+            raise
         stderr_text = stderr.decode(errors="replace")[:_MAX_OUTPUT]
         if proc.returncode != 0:
             # ENOTEMPTY means a previous install left a corrupt node_modules.

@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import MagicMock
 
-from agent_core.agent import Agent
+import pytest
+
+from agent_core.agent import Agent, AgentConfig
 from agent_core.providers.base import Message
 
 
@@ -19,6 +22,19 @@ def _plan_call(call_id: str = "call_plan") -> Message:
                 "arguments": json.dumps({"goal": "Test", "tasks": []}),
             },
         }],
+    )
+
+
+def _make_agent() -> Agent:
+    """Minimal Agent for static-method / emit-path tests."""
+    config = AgentConfig(slug="test", description="test", system_prompt="You are a test agent.")
+    tool_ctx = MagicMock()
+    return Agent(
+        config=config,
+        credentials={},
+        tier_models={"cfg1": {"provider": "openai", "model": "test-model"}},
+        skill_registry=MagicMock(),
+        tool_context=tool_ctx,
     )
 
 
@@ -109,10 +125,110 @@ def test_drop_orphan_tool_messages_removes_unpaired_tool_results():
 
 
 def test_drop_orphan_tool_messages_removes_tool_without_call_id():
+    # A tool message without tool_call_id can't be matched to any call. Once
+    # dropped, the assistant tool_calls message above it dangles (call_a has
+    # no tool result) — providers reject that with a 400, so it must go too.
     messages = [
         _plan_call("call_a"),
         _tool_message(),  # no tool_call_id — invalid for the API
     ]
     cleaned = Agent._drop_orphan_tool_messages(messages)
-    assert len(cleaned) == 1
-    assert cleaned[0].role == "assistant"
+    assert cleaned == []
+
+
+# ---------------------------------------------------------------------------
+# _merge_tool_args — concatenation wins when it already parses as one document
+# ---------------------------------------------------------------------------
+
+
+def test_merge_tool_args_concats_when_combined_parses():
+    # OpenAI-style byte-split fragments: concatenation is the correct merge.
+    assert Agent._merge_tool_args('{"a":', '1}') == '{"a":1}'
+
+
+def test_merge_tool_args_dict_merges_gemini_style_chunks():
+    # Gemini-style per-chunk dicts: concatenation would yield {..}{..}.
+    merged = Agent._merge_tool_args('{"a": 1}', '{"a": 1, "b": 2}')
+    assert json.loads(merged) == {"a": 1, "b": 2}
+
+
+def test_merge_tool_args_prefers_concat_on_json_boundary_split():
+    # If a provider splits exactly on a boundary so both fragments parse as
+    # dicts, concatenation must NOT be replaced by a dict merge (which would
+    # change the argument semantics) — but the combined text is not a single
+    # JSON document either, so the fallback concat keeps the bytes intact.
+    result = Agent._merge_tool_args('{"a":1},', '"b":2}')
+    assert result == '{"a":1},"b":2}'
+
+
+def test_merge_tool_args_empty_delta_keeps_existing():
+    assert Agent._merge_tool_args('{"a":1}', "") == '{"a":1}'
+    assert Agent._merge_tool_args("", '{"a":1}') == '{"a":1}'
+
+
+def test_merge_tool_args_caps_result_length():
+    from agent_core.agent import _MAX_TOOL_ARGS_CHARS
+
+    result = Agent._merge_tool_args("x" * _MAX_TOOL_ARGS_CHARS, "y" * 100)
+    assert len(result) == _MAX_TOOL_ARGS_CHARS
+
+
+# ---------------------------------------------------------------------------
+# _emit_task_stream_end — no stream_end without an opened stream
+# ---------------------------------------------------------------------------
+
+
+class _RecordingSession:
+    def __init__(self):
+        self.tokens_used = 0
+        self.emitted: list[tuple[str, dict]] = []
+
+    async def emit(self, event_type: str, **data):
+        self.emitted.append((event_type, data))
+
+
+@pytest.mark.asyncio
+async def test_emit_task_stream_end_skips_when_no_message_id():
+    """A task that crashed before _run_task_loop opened its stream has no
+    message to close — emitting stream_end with message_id=None would hand
+    the frontend a dangling message id."""
+    agent = _make_agent()
+    session = _RecordingSession()
+    # A plain object truly lacks the attribute (MagicMock would auto-create it).
+    task_ctx = type("TaskCtx", (), {})()
+    await agent._emit_task_stream_end(session, task_ctx, "t1")
+    assert session.emitted == []
+
+
+@pytest.mark.asyncio
+async def test_emit_task_stream_end_emits_with_message_id():
+    agent = _make_agent()
+    session = _RecordingSession()
+    task_ctx = MagicMock()
+    task_ctx.current_message_id = "m1"
+    await agent._emit_task_stream_end(session, task_ctx, "t1")
+    assert [t for t, _ in session.emitted] == ["stream_end"]
+    assert session.emitted[0][1]["message_id"] == "m1"
+    assert session.emitted[0][1]["task_id"] == "t1"
+
+
+# ---------------------------------------------------------------------------
+# Gemini continuation-chunk attribution
+# ---------------------------------------------------------------------------
+
+
+def test_continuation_target_index_matches_by_key_overlap():
+    from agent_core.providers.google_gemini import _continuation_target_index
+
+    # Two parallel calls: call 0 accumulated {"a"}, call 1 accumulated {"x"}.
+    seen = {0: {"a"}, 1: {"x"}}
+    # Continuation extending call 0's args must NOT land on the most recent call.
+    assert _continuation_target_index(seen, {"a": 1, "b": 2}, fallback=1) == 0
+    assert _continuation_target_index(seen, {"x": 1, "y": 2}, fallback=1) == 1
+
+
+def test_continuation_target_index_falls_back_to_last_call_without_overlap():
+    from agent_core.providers.google_gemini import _continuation_target_index
+
+    assert _continuation_target_index({0: {"a"}, 1: {"x"}}, {"z": 1}, fallback=1) == 1
+    assert _continuation_target_index({}, {"z": 1}, fallback=0) == 0

@@ -88,6 +88,11 @@ _DRIVE_RE = re.compile(r"^[a-zA-Z]:")
 _PY_RE = re.compile(r"^python3?(?:\.\d+)?$")
 _SEP_RE = re.compile(r"[\\/]")
 _ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# command-substitution payloads inside DATA-command args are
+# executed for real — extracted for recursive validation. Single-level;
+# nested substitutions keep their outer content validated via the path
+# checks on the containing argument.
+_SUBST_RE = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 
 _GIT_SUBCOMMANDS = frozenset({
     "status", "diff", "log", "show", "add", "commit", "push", "pull", "fetch",
@@ -119,7 +124,7 @@ _FIRST_POS_DATA = frozenset({"grep", "egrep", "fgrep", "jq", "awk", "gawk", "sed
 # (e.g. `git commit -m "mentions ../x"` must not trip the path checks).
 _DATA_VALUE_OPTS: dict[str, frozenset[str]] = {
     "git": frozenset({
-        "-m", "-c", "-b", "-t", "-u", "--message", "--author", "--date",
+        "-m", "-b", "-t", "-u", "--message", "--author", "--date",
         "--format", "--pretty", "--abbrev", "--depth", "-j", "--jobs",
         "--grep", "-i", "-e",
     }),
@@ -157,6 +162,47 @@ _PATH_VALUE_OPTS: dict[str, frozenset[str]] = {
 def _cmd_key(cmd_base: str) -> str:
     """Normalize a command basename for the option tables (python3.12 -> python)."""
     return "python" if _PY_RE.match(cmd_base) else cmd_base
+
+
+# git -c values must be inert literals: no whitespace (core.pager='cat ../x'
+# would execute via shell word-splitting), no '!' (alias.!cmd), and no shell
+# metacharacters (; | & > < ` $). A real config need — user.name, core.autocrlf,
+# commit.gpgsign, init.defaultBranch — is always a plain literal.
+_SAFE_GIT_C_RE = re.compile(r"^[A-Za-z0-9_.-]+=[A-Za-z0-9_.:/@+=-]*$")
+
+# Config keys whose values may legitimately contain spaces (git -c
+# user.name="First Last"). These keys are inert text/booleans — git never
+# executes them — so a space-containing value is safe as long as it carries
+# no shell metacharacters and no escape path. Execute-prone keys (core.pager,
+# alias.*, credential.helper, ...) deliberately stay off this list, so a
+# quoted `git -c core.pager='cat ../x'` still falls through to rejection.
+_GIT_C_SPACE_OK_KEYS = frozenset({
+    "user.name", "user.email", "commit.template",
+    "init.defaultbranch", "core.autocrlf", "core.eol", "core.safecrlf",
+})
+# Shell metacharacters that would survive shlex quote removal and make a
+# space-containing -c value dangerous (word-splitting, substitution, aliases).
+_GIT_C_DANGEROUS_VALUE_RE = re.compile(r"[;|&><`$!\\'\"]")
+
+
+def _is_safe_git_c_value(value: str) -> bool:
+    # The config VALUE (after the first '=') must not smuggle an executable
+    # path: `core.pager=../evil` — git executes the pager relative to the
+    # repo root, so '../evil' escapes the project . _check_simple on
+    # the full "name=value" string misses it (the '..' is embedded in the
+    # name segment); check the value part directly. URL-ish values
+    # (remote.origin.url=https://...) keep working — they start with a
+    # scheme, not '/', '~' or '..'.
+    _name, _eq, val = value.partition("=")
+    if not _eq:
+        return False
+    if _SAFE_GIT_C_RE.match(value):
+        return _check_simple(val) is None
+    # Whitespace values (user.name="First Last"): only for keys git never
+    # executes, and only when the value is free of shell metacharacters.
+    if _name.lower() in _GIT_C_SPACE_OK_KEYS and not _GIT_C_DANGEROUS_VALUE_RE.search(val):
+        return _check_simple(val) is None
+    return False
 
 
 def has_unclosed_quote(text: str) -> bool:
@@ -275,15 +321,35 @@ def _validate_segment(
         return reason
     cmd_base = cmd.replace("\\", "/").rsplit("/", 1)[-1]  # ./mvnw -> mvnw
     key = _cmd_key(cmd_base)
+    is_awk_sed = cmd_base in ("awk", "gawk", "sed")
+    is_pattern_cmd = cmd_base in ("grep", "egrep", "fgrep")
+    is_jq = cmd_base == "jq"
     data_opts = _DATA_VALUE_OPTS.get(key, frozenset())
     path_opts = _PATH_VALUE_OPTS.get(key, frozenset())
     is_python = bool(_PY_RE.match(cmd_base))
     is_node = cmd_base == "node"
     is_git = cmd_base == "git"
+    is_find = cmd_base == "find"
+    pattern_opts: frozenset[str] = frozenset()
+    if is_pattern_cmd:
+        pattern_opts = frozenset({"-e", "--regexp", "-f", "--file"})
+    elif is_jq:
+        pattern_opts = frozenset({"-f", "--from-file"})
     i += 1
 
     skip_next = False        # previous option consumes the next token as data
     first_pos_seen = False   # for _FIRST_POS_DATA commands
+    # For awk/sed: an expression came from -e/--expression/-f/--file, so the
+    # first positional arg is a FILE OPERAND, not the program string. Without
+    # this, `sed -e 's/^/x/' /etc/passwd` would scan "/etc/passwd" as the
+    # (empty-checked) program and never run path validation on it — arbitrary
+    # file reads.
+    program_seen = False
+    # For grep/egrep/fgrep/jq: the pattern/program came from an OPTION
+    # (-e/--regexp/-f/--file/--from-file), so the first positional is a FILE
+    # OPERAND, not data — without this `grep -e foo ../sibling/secret` read
+    # outside the project .
+    pattern_seen = False
     git_subcommand: str | None = None
 
     while i < len(tokens):
@@ -311,9 +377,108 @@ def _validate_segment(
 
         if tok.startswith("-") and tok != "-":
             opt_name = tok.split("=", 1)[0]
+            # find -exec/-execdir/-ok/-okdir execute arbitrary
+            # commands via the shell. The path checks below only cover find's
+            # own arguments — the executed command's args are never seen. This
+            # also gates code_executor's bash mode, which does not pass
+            # shell.py's _BLOCKED_PATTERNS.
+            if is_find and opt_name in ("-exec", "-execdir", "-ok", "-okdir"):
+                return (
+                    f"find {opt_name} is not allowed: it would execute "
+                    "arbitrary commands on the server"
+                )
+            if is_awk_sed and opt_name in _PATH_VALUE_OPTS.get(key, frozenset()):
+                return (
+                    f"{cmd_base} {opt_name} is not allowed: a script-file program "
+                    "would bypass the program-string escape scan"
+                )
+            if is_awk_sed and "=" not in tok:
+                # Attached option forms: shlex merges `-e'1p'` into the single
+                # token `-e1p`, whose option name matches no table — the value
+                # was then silently skipped and the NEXT positional was scanned
+                # as an (escape-checked) program string instead of a path:
+                # `sed -e'1p' /etc/passwd` read any file . Attached
+                # -f/--file programs are rejected like their separated forms;
+                # attached -e/--expression/--source programs are scanned for
+                # escapes and set program_seen like the separated forms.
+                if opt_name.startswith("-f") or opt_name.startswith("--file"):
+                    return (
+                        f"{cmd_base} attached {opt_name!r} is not allowed: a "
+                        "script-file program would bypass the program-string "
+                        "escape scan"
+                    )
+                for expr_opt in _EXPRESSION_VALUE_OPTS.get(key, frozenset()):
+                    if opt_name.startswith(expr_opt) and len(opt_name) > len(expr_opt):
+                        reason = _check_program_string(tok[len(expr_opt):], cmd_base)
+                        if reason:
+                            return reason
+                        program_seen = True
+                        break
+            if is_pattern_cmd or is_jq:
+                # The pattern/program comes from an option: `grep -e foo FILE`,
+                # `jq -f prog.jq FILE` — the first positional is then a FILE
+                # OPERAND that must pass path checks instead of being skipped
+                # as data (`grep -e foo ../sibling/secret` bypassed).
+                # Attached forms (-efoo, -fFILE, --regexp'foo') glue the value
+                # onto the option token; separated forms are consumed by the
+                # data/path option tables below.
+                for pat_opt in pattern_opts:
+                    if opt_name == pat_opt:
+                        pattern_seen = True
+                        break
+                    if "=" not in tok and opt_name.startswith(pat_opt):
+                        attached_val = tok[len(pat_opt):]
+                        if pat_opt in ("-f", "--file", "--from-file"):
+                            reason = _check_path(attached_val, cwd=cwd, root=root,
+                                                 allow_dollar=allow_substitution,
+                                                 assigned_vars=assigned_vars)
+                            if reason:
+                                return reason
+                        pattern_seen = True
+                        break
+            # `-c` may appear as `-c name=value` or the attached `-cname=value`
+            # (accepted by older git builds). The attached form splits as
+            # opt_name="-cname", so a plain `== "-c"` check lets it fall into
+            # the generic "=" branch whose value scan only rejects paths —
+            # `git -calias.x='!cat ../sibling/.env' x` would then pass.
+            # The check only applies BEFORE the subcommand: `git commit -c
+            # HEAD~1`, `git grep -c foo`, `git log -c`, `git branch -c old
+            # new` are the SUBCOMMAND's own options, not configs .
+            if is_git and git_subcommand is None and (opt_name == "-c" or opt_name.startswith("-c")):
+                # `git -c name=value` sets one config for this invocation. Most
+                # values are inert literals, but alias.!/pager/filter/credential
+                # values are executed via the shell — treating them as plain
+                # data would let `git -c alias.x='!cat ../sibling/.env' x`
+                # escape the project. Only accept plain literals.
+                if tok.startswith("-c") and "=" in tok:
+                    # Attached form `-ccore.autocrlf=true`: the whole suffix is
+                    # the config string — splitting on the first '=' would tear
+                    # the value away from its name and reject every attached
+                    # form .
+                    value = tok[2:]
+                elif "=" in tok:
+                    value = tok.split("=", 1)[1]
+                elif i + 1 < len(tokens):
+                    value = tokens[i + 1]
+                    i += 1
+                else:
+                    return "git -c requires a value"
+                if not _is_safe_git_c_value(value):
+                    return (
+                        "git -c value must be a plain literal (name=value with "
+                        "no spaces, quotes or shell metacharacters); use repo "
+                        "config instead"
+                    )
+                i += 1
+                continue
             if "=" in tok:
                 value = tok.split("=", 1)[1]
-                if opt_name in path_opts:
+                if is_awk_sed and opt_name in _EXPRESSION_VALUE_OPTS.get(key, frozenset()):
+                    reason = _check_program_string(value, cmd_base)
+                    if reason:
+                        return reason
+                    program_seen = True
+                elif opt_name in path_opts:
                     reason = _check_path(value, cwd=cwd, root=root,
                                          allow_dollar=allow_substitution,
                                          assigned_vars=assigned_vars)
@@ -340,6 +505,18 @@ def _validate_segment(
                 if reason:
                     return reason
                 i += 1  # consume the path value
+                if is_awk_sed:
+                    # awk/sed -f/--file supplies the program file — the next
+                    # positional arg is a file operand (see program_seen).
+                    program_seen = True
+            elif is_awk_sed and opt_name in _EXPRESSION_VALUE_OPTS.get(key, frozenset()):
+                if i + 1 >= len(tokens):
+                    return f"Option {opt_name!r} without a value"
+                reason = _check_program_string(tokens[i + 1], cmd_base)
+                if reason:
+                    return reason
+                i += 1  # consume the program value
+                program_seen = True
             elif opt_name in data_opts:
                 skip_next = True
             if is_git and opt_name.startswith(_GIT_FORBIDDEN_LONG):
@@ -384,10 +561,49 @@ def _validate_segment(
                 return reason
             return None
         if cmd_base in _DATA_COMMANDS:
+            # Data args are inert text — EXCEPT command substitutions, which
+            # bash executes for real. echo "$(cat /etc/passwd)"
+            # skipped every check (allow_substitution=True) and read host
+            # files unchallenged. Recursively validate the substitution
+            # payloads.
+            for arg in tokens[i:]:
+                if "$(" in arg or "`" in arg:
+                    for inner in _SUBST_RE.findall(arg):
+                        sub_cmd = inner[0] or inner[1]
+                        if not sub_cmd.strip():
+                            continue
+                        reason = validate_command(
+                            sub_cmd,
+                            cwd=cwd, project_root=root,
+                            allow_substitution=True,
+                        )
+                        if reason:
+                            return f"Command substitution {sub_cmd!r}: {reason}"
             i += 1
             continue
         if cmd_base in _FIRST_POS_DATA and not first_pos_seen:
             first_pos_seen = True
+            if is_awk_sed:
+                if program_seen:
+                    # The program came from -e/--expression/-f/--file — this
+                    # positional is a FILE OPERAND and must pass path checks
+                    # (e.g. `sed -e 's/^/x/' /etc/passwd`).
+                    reason = _check_path(tok, cwd=cwd, root=root,
+                                         allow_dollar=allow_substitution,
+                                         assigned_vars=assigned_vars)
+                else:
+                    # The program string is skipped by the path checks — scan it
+                    # for escape primitives instead (awk system()/getline, sed e).
+                    reason = _check_program_string(tok, cmd_base)
+            elif pattern_seen:
+                # The pattern/program came from an option (-e/-f/--regexp/...)
+                # — this positional is a FILE OPERAND and must pass path checks
+                # (`grep -e foo ../sibling/secret`).
+                reason = _check_path(tok, cwd=cwd, root=root,
+                                     allow_dollar=allow_substitution,
+                                     assigned_vars=assigned_vars)
+            if reason:
+                return reason
             i += 1
             continue
         reason = _check_path(tok, cwd=cwd, root=root,
@@ -462,6 +678,98 @@ def _check_simple(value: str) -> str | None:
     return None
 
 
+# awk/gawk/sed commands whose separate-value option is a program string that
+# gets scanned for escapes (sed -e '...', gawk -e/--source '...'). awk's own
+# program is only ever the first positional.
+_EXPRESSION_VALUE_OPTS: dict[str, frozenset[str]] = {
+    "gawk": frozenset({"-e", "--source"}),
+    "sed": frozenset({"-e", "--expression"}),
+}
+
+# Escape primitives inside awk/gawk/sed program strings. The program string is
+# skipped by the token-level path checks (it is data, not a path), so this scan
+# is the only gate between a pattern and awk system()/getline or sed's `e` —
+# each of which executes arbitrary shell commands or reads/writes files outside
+# the project. Deliberately narrow so legitimate programs ({print $1},
+# s/foo/bar/g) pass. Double-quoted segments are masked before scanning so
+# string literals an agent might legitimately print never trip the patterns.
+_AWK_PROGRAM_ESCAPES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsystem\s*\("),   # executes a shell command
+    re.compile(r"\bpopen\s*\("),
+    re.compile(r"\|&"),             # two-way pipe — spawns a process
+    re.compile(r"\bgetline\b"),     # reads arbitrary files via < "path"
+)
+_SED_PROGRAM_ESCAPES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsystem\s*\("),
+    re.compile(r"\bpopen\s*\("),
+    # sed's standalone `e` command — pipes the rest of the line to the shell
+    # (address forms like `1e`, `{e}` and `e;` all match).
+    re.compile(r"(?:^|[$0-9,;{} \t])e(?=[; \t}\n]|$)"),
+    # s///e / y///e flag — GNU sed executes the replacement via the shell;
+    # `e` must be the final flag.
+    re.compile(r"[\\/|][A-Za-z]*e(?=[;\n}]|$)"),
+)
+
+# Attached file targets on sed r/w/R/W commands (`1r/etc/passwd`,
+# `$w out.txt`) — the filename is glued to the command token and a whole
+# token's _check_simple never sees it (verified GNU sed reads the
+# attached target). Extracted and checked like any other path token.
+_SED_ATTACHED_TARGET_RE = re.compile(r"(?:^|[;}\s])(?:\d+|\$)?[rwRW]\s*([^;\s}\n]+)")
+# Numeric-address attached forms (`1,10w/tmp/x`, `2,5r/etc/passwd`) — the
+# address digits/comma precede the command letter, which the pattern above
+# (single digit or $ only) cannot consume.
+_SED_ADDR_TARGET_RE = re.compile(r"(?:^|[;}\s])(?:\d+(?:,\d+)?|\$)[rwRW]\s*([^;\s}\n]+)")
+# s///w / s///gw flags with the filename glued on (`s/x/y/w/tmp/out`) — GNU
+# sed takes everything after the w flag as the filename. Only the / \ |
+# delimiter set is covered, matching _SED_PROGRAM_ESCAPES above.
+_SED_SFLAG_W_TARGET_RE = re.compile(r"s[\\/|][^\\/|\n]*[\\/|][^\\/|\n]*[\\/|](?:[A-Za-z]*w)\s*([^;\s}\n]*)")
+
+
+def _check_program_string(program: str, cmd: str) -> str | None:
+    """Scan an awk/gawk/sed program string for sandbox-escape primitives.
+
+    Token-level path checks skip these quoted strings, so a pattern like
+    ``awk 'system("curl ...")'`` or ``sed '1e'`` would otherwise escape the
+    sandbox. Also checks filenames embedded in the program (awk string
+    literals, sed's bare r/w targets) with the same absolute/tilde/dotdot
+    rules as the token checks.
+    """
+    masked = re.sub(r'"(?:[^"\\]|\\.)*"', '""', program)
+    patterns = _SED_PROGRAM_ESCAPES if cmd == "sed" else _AWK_PROGRAM_ESCAPES
+    for pattern in patterns:
+        if pattern.search(masked):
+            return f"{cmd} program {program!r} contains an escape primitive ({pattern.pattern!r}); not allowed"
+    # Filenames inside the program: awk double-quoted strings, sed's bare r/w
+    # targets — reject absolute/tilde/dotdot paths like the token checks do.
+    if cmd == "sed":
+        try:
+            lexer = shlex.shlex(program, posix=True)
+            lexer.whitespace_split = True
+            candidates = list(lexer)
+        except ValueError:
+            candidates = program.split()
+        for tok in candidates[1:]:
+            reason = _check_simple(tok)
+            if reason:
+                return f"{cmd} program {program!r}: {reason}"
+        # Attached r/w/R/W targets glue onto ANY program token — including the
+        # first (`1r/etc/passwd`), which the [1:] slice above deliberately
+        # skips (a leading address regex like `/^$/d` must not be rejected as
+        # an absolute path).
+        for tok in candidates:
+            for pattern in (_SED_ATTACHED_TARGET_RE, _SED_ADDR_TARGET_RE, _SED_SFLAG_W_TARGET_RE):
+                for target in pattern.findall(tok):
+                    reason = _check_simple(target)
+                    if reason:
+                        return f"{cmd} program {program!r}: {reason}"
+    else:
+        for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', program):
+            reason = _check_simple(m.group(1))
+            if reason:
+                return f"{cmd} program {program!r}: {reason}"
+    return None
+
+
 _DOLLAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 
@@ -491,12 +799,14 @@ def _check_path(
                 "command; assign it first (VAR=value) or use a literal path "
                 "inside the project"
             )
-    # Plain filenames without separators resolve inside cwd (already confined).
-    if "/" in tok or "\\" in tok or _DRIVE_RE.match(tok):
-        try:
-            resolved = (cwd / tok).resolve()
-        except OSError:
-            return f"Path {tok!r} could not be resolved; refusing to run"
-        if not is_within(root, resolved):
-            return f"Path {tok!r} escapes the project directory"
+    # bare filenames are resolved too. A symlink inside the project
+    # (git checkouts materialize committed symlinks; `x -> /etc/passwd` or
+    # `x -> ../../sibling/.env`) makes a bare `cat x` read OUTSIDE the
+    # project — resolve() follows the link, so the is_within check catches it.
+    try:
+        resolved = (cwd / tok).resolve()
+    except OSError:
+        return f"Path {tok!r} could not be resolved; refusing to run"
+    if not is_within(root, resolved):
+        return f"Path {tok!r} escapes the project directory"
     return None

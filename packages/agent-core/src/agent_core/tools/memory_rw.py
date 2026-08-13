@@ -155,6 +155,11 @@ class MemoryRWTool(Tool):
                 return {"error": "content is required for save"}
             tags = params.get("tags", [])
             scope = params.get("scope", "project")
+            # The parameters schema lists recall scopes too — a scope like
+            # "session"/"all" silently stored the memory under the project
+            # scope. Reject instead of guessing.
+            if scope not in ("project", "global"):
+                return {"error": f"save supports scope 'project' or 'global' only, got {scope!r}"}
 
         guard_error = self._check_secret_guard(content)
         if guard_error:
@@ -225,7 +230,13 @@ class MemoryRWTool(Tool):
         scope = params.get("scope", "all")
         query = params.get("query")
         tags_filter = params.get("tags", [])
-        limit = min(params.get("limit", 10), 50)
+        # Clamp hard: a negative limit would slice from the END of the result
+        # list (results[:-3] drops the newest entries), zero would return
+        # nothing, and non-numeric input would TypeError.
+        try:
+            limit = max(1, min(int(params.get("limit") or 10), 50))
+        except (TypeError, ValueError):
+            limit = 10
 
         results: list[dict] = []
 
@@ -276,17 +287,28 @@ class MemoryRWTool(Tool):
         return {"memories": results[:limit]}
 
     async def _op_recall_episodes(self, params: dict, context: ToolContext) -> dict:
-        limit = min(params.get("limit", 5), 20)
+        try:
+            limit = max(1, min(int(params.get("limit") or 5), 20))
+        except (TypeError, ValueError):
+            limit = 5
 
         from sqlalchemy import text
 
+        # Fetch newest first with the limit pushed into SQL: slicing in
+        # Python after fetchall() pulled every episode row into memory.
+        # MSSQL has no LIMIT and SQLite has no OFFSET/FETCH — pick per dialect
+        # (the previous OFFSET/FETCH-only form failed on SQLite dev/test DBs).
+        bind = context.db_session.bind
+        if bind is not None and bind.dialect.name == "mssql":
+            limit_clause = "OFFSET 0 ROWS FETCH NEXT :lim ROWS ONLY"
+        else:
+            limit_clause = "LIMIT :lim"
         rows = await context.db_session.execute(
             text(
                 "SELECT episode_id, conversation_id, summary, key_findings, open_questions, created_at "
                 "FROM episodic_memories "
-                "WHERE user_id = :uid AND project_id = :pid "
-                "ORDER BY created_at DESC "
-                "OFFSET 0 ROWS FETCH NEXT :lim ROWS ONLY"
+                "WHERE user_id = :uid AND (project_id = :pid OR (:pid IS NULL AND project_id IS NULL)) "
+                f"ORDER BY created_at DESC {limit_clause}"
             ),
             {"uid": context.user_id, "pid": context.project_id, "lim": limit},
         )
@@ -300,13 +322,18 @@ class MemoryRWTool(Tool):
                 oq = json.loads(row.open_questions) if row.open_questions else []
             except (json.JSONDecodeError, TypeError):
                 oq = []
+            # SQL Server returns datetime (has isoformat); SQLite returns the
+            # stored string — keep both serializable.
+            created = row.created_at
+            if created is not None and not isinstance(created, str):
+                created = created.isoformat()
             episodes.append({
                 "episode_id": row.episode_id,
                 "conversation_id": row.conversation_id,
                 "summary": row.summary,
                 "key_findings": kf,
                 "open_questions": oq,
-                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "created_at": created,
             })
 
         return {"episodes": episodes}
@@ -329,6 +356,12 @@ class MemoryRWTool(Tool):
         if not result.fetchone():
             return {"error": "Memory not found or access denied"}
 
+        # Same secret guard as save — update must not smuggle secrets into
+        # personal memory via the content field.
+        guard_error = self._check_secret_guard(params.get("content"))
+        if guard_error:
+            return {"error": guard_error}
+
         updates = []
         sql_params: dict[str, Any] = {"mid": memory_id}
         if params.get("content"):
@@ -343,9 +376,17 @@ class MemoryRWTool(Tool):
         updates.append("updated_at = :now")
         sql_params["now"] = datetime.now(timezone.utc).isoformat()
 
+        # UPDATE must repeat the ownership predicate from the SELECT
+        # above — between the check and the write, another session could have
+        # deleted this row (leaving a tombstone for a different user's row if
+        # memory_id collided) and a bare WHERE memory_id would touch it.
         await context.db_session.execute(
-            text(f"UPDATE personal_memories SET {', '.join(updates)} WHERE memory_id = :mid"),
-            sql_params,
+            text(
+                f"UPDATE personal_memories SET {', '.join(updates)} "
+                "WHERE memory_id = :mid AND user_id = :uid "
+                "AND (project_id = :pid OR project_id IS NULL)"
+            ),
+            {**sql_params, "uid": context.user_id, "pid": context.project_id},
         )
         await context.db_session.commit()
 
@@ -372,9 +413,14 @@ class MemoryRWTool(Tool):
         if not result.fetchone():
             return {"error": "Memory not found or access denied"}
 
+        # Same ownership predicate as the SELECT above (see _op_update note).
         await context.db_session.execute(
-            text("UPDATE personal_memories SET is_archived = 1 WHERE memory_id = :mid"),
-            {"mid": memory_id},
+            text(
+                "UPDATE personal_memories SET is_archived = 1 "
+                "WHERE memory_id = :mid AND user_id = :uid "
+                "AND (project_id = :pid OR project_id IS NULL)"
+            ),
+            {"mid": memory_id, "uid": context.user_id, "pid": context.project_id},
         )
         await context.db_session.commit()
 

@@ -37,6 +37,12 @@ class ConversationSession:
         self._current_message_id: str = str(uuid.uuid4())
         self._pending_prompts: dict[str, asyncio.Future[str]] = {}
 
+        # Live streaming snapshot for WS reconnect sync.
+        # Updated by forward_events; read by the WS handler when a new
+        # client connects mid-stream.
+        self.current_streaming_text: str = ""
+        self.current_tool_calls: list[dict] = []
+
     def new_message(self) -> str:
         self._current_message_id = str(uuid.uuid4())
         return self._current_message_id
@@ -81,13 +87,18 @@ class ConversationSession:
                 self._event_queue.put(SessionEvent(type=event_type, data=data)),
                 timeout=10.0,
             )
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except asyncio.TimeoutError:
             import logging
             logging.getLogger("agent_core.session").warning(
                 "Event queue blocked for 10 s on %s — consumer likely dead, aborting agent",
                 event_type,
             )
             self.abort_event.set()
+        except asyncio.CancelledError:
+            # Re-raise so cancellation propagates immediately — swallowing it
+            # (as the old combined except did) breaks structured cancellation:
+            # the task would keep running until the next is_aborted() check.
+            raise
 
     async def events(self) -> AsyncIterator[SessionEvent]:
         """Async generator that yields events until None sentinel is received."""
@@ -104,12 +115,27 @@ class ConversationSession:
         self._closed = True
         # Use put_nowait for the sentinel — if the queue is full at this point
         # the consumer is stuck; force-clear the queue and push the sentinel so
-        # forward_events() can exit cleanly.
+        # forward_events() can exit cleanly. The stream content is kept: the
+        # final stream_end tells the handler to persist the assistant message
+        # and the stream_delta events carry its text — dropping either would
+        # silently lose the whole reply from history. Other event types
+        # (progress/tool updates) are dropped; they are UI-only.
         if self._event_queue.full():
+            kept: list[SessionEvent] = []
             while not self._event_queue.empty():
                 try:
-                    self._event_queue.get_nowait()
+                    ev = self._event_queue.get_nowait()
                 except asyncio.QueueEmpty:
+                    break
+                if ev is not None and ev.type in ("stream_delta", "stream_end"):
+                    kept.append(ev)
+            # Leave one slot for the sentinel below so forward_events() can
+            # still exit; the kept tail preserves the message text (newest
+            # deltas last, stream_end at the very end).
+            for ev in kept[-(self._event_queue.maxsize - 1):]:
+                try:
+                    self._event_queue.put_nowait(ev)
+                except asyncio.QueueFull:
                     break
         try:
             self._event_queue.put_nowait(None)

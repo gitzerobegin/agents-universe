@@ -5,6 +5,7 @@ import logging
 from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, Request
+import redis.exceptions
 from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,14 +41,26 @@ async def get_current_user(
     session_id = request.cookies.get(settings.auth_cookie_name)
     if not session_id:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    data = await get_session(redis, session_id)
+    try:
+        data = await get_session(redis, session_id)
+    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, TimeoutError) as e:
+        # a Redis outage must not 500 every authenticated request.
+        # Session state cannot be verified — fail closed with 503, never
+        # degrade to an anonymous allow.
+        _log.warning("Session service unavailable: %s", e)
+        raise HTTPException(status_code=503, detail="会话服务暂不可用，请稍后重试")
     if not data or "user_id" not in data:
         raise HTTPException(status_code=401, detail="Session expired")
-    await track_active_user(redis, data["user_id"], settings.active_users_window)
-    # Renew session TTL on every authenticated REST request so that API
-    # activity (e.g. loading conversation history) keeps the session alive,
-    # not just WebSocket messages.
-    await renew_session_ttl(redis, session_id, settings.session_ttl)
+    try:
+        await track_active_user(redis, data["user_id"], settings.active_users_window)
+        # Renew session TTL on every authenticated REST request so that API
+        # activity (e.g. loading conversation history) keeps the session alive,
+        # not just WebSocket messages.
+        await renew_session_ttl(redis, session_id, settings.session_ttl)
+    except (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, TimeoutError) as e:
+        # Best-effort tracking/renewal — a failed EXPIRE must not fail the
+        # request (the session key itself is still valid until its TTL).
+        _log.warning("Session tracking/renewal failed: %s", e)
     return UserInfo(user_id=data["user_id"], display_name=data.get("display_name"))
 
 

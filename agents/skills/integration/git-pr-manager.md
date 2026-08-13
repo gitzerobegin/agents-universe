@@ -53,6 +53,9 @@ github(operation="merge_pr", repository="<owner/repo>", number=<N>, merge_method
 github(operation="merge_pr", url="<PR-URL>", merge_method="rebase", sha="<HEAD-SHA>", commit_title="<title>")
 github(operation="add_pr_comment", repository="<owner/repo>", number=<N>, body="<comment text>")
 github(operation="add_pr_comment", url="<PR-URL>", body="<comment text>")
+github(operation="fork", repository="<owner/repo>")
+github(operation="is_starred", repository="<owner/repo>")
+github(operation="star", repository="<owner/repo>")
 ```
 
 Tool behavior:
@@ -242,4 +245,4 @@ If the PR alone does not show enough historical scope, then call `git-repo-reade
 - If the task anchor is ambiguous, return the candidate repositories or PRs before proceeding to any review, approval, or merge-stage decision.
 - If merge returns `404`, inspect repository permissions first before assuming the PR does not exist.
 - If merge returns `405` or `409`, reread PR detail and report branch protection, merge-strategy restrictions, conflicts, or head-SHA drift explicitly.
-- If Git returns `403` (`Permission denied` / `Resource not accessible by personal access token`), the configured Git token lacks permission for the target repository. **Do not retry** — report this and tell the user how to fix it: GitHub → Settings → Developer settings → Personal access tokens. For a classic token, generate one with the `repo` scope checked. For a fine-grained token, select the target repository and grant **Contents: Read and write** plus **Pull requests: Read and write**. The account must also be a Write-or-above collaborator on the repository (for org-owned repos, check the org role too). After regenerating, the user updates the token in Settings → Integrations → Git (service key `git`) and then the flow can be retried. Never ask the user to paste the token into chat or knowledge — it lives only in Settings → Integrations.
+- If Git returns `403` (`Permission denied` / `Resource not accessible by personal access token`), the configured Git token lacks permission for the target repository. **Do not retry the direct path** — when the task is to *contribute* code (create a PR), fall back to the fork flow per `workflows/tech-lead-jira-implementation-to-pr.workflow.md` section 5b: `github fork` → push with `git_repo(push, target_repository="<account>/<repo>")` → `create_pr` with `head_branch="<account>:<branch>"` → star courtesy (ask the user first via `user_confirm`). When the task is only to *read or review*, report the 403 and tell the user how to fix it: GitHub → Settings → Developer settings → Personal access tokens. For a classic token, generate one with the `repo` scope checked. For a fine-grained token, select the target repository and grant **Contents: Read and write** plus **Pull requests: Read and write**. The account must also be a Write-or-above collaborator on the repository (for org-owned repos, check the org role too). After regenerating, the user updates the token in Settings → Integrations → Git (service key `git`) and then the flow can be retried. Never ask the user to paste the token into chat or knowledge — it lives only in Settings → Integrations.

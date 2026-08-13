@@ -1,6 +1,7 @@
 """Google Gemini provider."""
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import AsyncIterator
@@ -16,6 +17,32 @@ from .base import (
     ToolDefinition,
 )
 
+# Serializes genai.configure() + request initiation across providers with
+# different keys — see GoogleGeminiProvider class doc for the race it closes.
+_GEMINI_REQUEST_LOCK = asyncio.Lock()
+
+
+def _continuation_target_index(
+    seen_arg_keys: dict[int, set[str]], chunk_args: dict, fallback: int
+) -> int:
+    """Pick which tool call a nameless continuation chunk continues.
+
+    Gemini splits large arguments across chunks; the continuation parts carry
+    an empty name, so "the previous call" is not necessarily the one being
+    continued when parallel function calls interleave. Match by argument-key
+    overlap with each call's accumulated args; with no overlap anywhere, fall
+    back to the most recent call (previous behavior).
+    """
+    chunk_keys = set(chunk_args)
+    target = fallback
+    best = 0
+    for idx, keys in seen_arg_keys.items():
+        overlap = len(keys & chunk_keys)
+        if overlap > best:
+            best = overlap
+            target = idx
+    return target
+
 def _context_window(model: str) -> int:
     m = model.lower()
     if "ultra" in m:
@@ -29,6 +56,12 @@ class GoogleGeminiProvider(LLMProvider):
 
     Note: genai.configure() sets process-global API key. To support multiple
     keys in one process, we re-configure before each call via _ensure_configured().
+    Because the key is read from the global at REQUEST time, concurrent
+    providers with different keys race: task A configures key A, awaits, task B
+    reconfigures key B, and A's request goes out authenticated as B. The module
+    lock below serializes configure + request initiation so each request leaves
+    with the key its provider set. Streamed responses keep flowing after the
+    lock is released (the connection is already authenticated).
     """
 
     def __init__(self, api_key: str, model: str = "gemini-1.5-flash", base_url: str | None = None, url_mode: str = "base_url") -> None:
@@ -76,15 +109,25 @@ class GoogleGeminiProvider(LLMProvider):
                 system = msg.content if isinstance(msg.content, str) else str(msg.content)
                 continue
             if msg.role == "tool":
-                contents.append({
-                    "role": "user",
-                    "parts": [{
-                        "function_response": {
-                            "name": msg.name or "",
-                            "response": {"result": msg.content if isinstance(msg.content, str) else json.dumps(msg.content)},
-                        }
-                    }],
-                })
+                part = {
+                    "function_response": {
+                        "name": msg.name or "",
+                        "response": {"result": msg.content if isinstance(msg.content, str) else json.dumps(msg.content)},
+                    }
+                }
+                # parallel tool calls produce consecutive tool
+                # messages. Each must not become its own user turn — Gemini
+                # rejects alternating violations from adjacent user contents
+                # carrying function_response parts. Merge into the previous
+                # user content when it holds only function_response parts.
+                if (
+                    contents
+                    and contents[-1]["role"] == "user"
+                    and all("function_response" in p for p in contents[-1]["parts"])
+                ):
+                    contents[-1]["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
                 continue
             if msg.role == "assistant" and msg.tool_calls:
                 parts = []
@@ -150,13 +193,16 @@ class GoogleGeminiProvider(LLMProvider):
         max_tokens: int = 4096,
         temperature: float = 0.0,
     ) -> CompletionResult:
-        system, contents = self._to_gemini_contents(messages)
-        model = self._make_model(system, tools)
-        config = genai.GenerationConfig(
-            max_output_tokens=max_tokens,
-            temperature=temperature,
-        )
-        response = await model.generate_content_async(contents, generation_config=config)
+        # Lock covers configure + the full request: the global key is read at
+        # request time, so the await must happen inside the lock (see class doc).
+        async with _GEMINI_REQUEST_LOCK:
+            system, contents = self._to_gemini_contents(messages)
+            model = self._make_model(system, tools)
+            config = genai.GenerationConfig(
+                max_output_tokens=max_tokens,
+                temperature=temperature,
+            )
+            response = await model.generate_content_async(contents, generation_config=config)
         if not response.candidates:
             return CompletionResult(
                 message=Message(role="assistant", content="", tool_calls=None),
@@ -173,6 +219,12 @@ class GoogleGeminiProvider(LLMProvider):
                 text_parts.append(part.text)
             elif hasattr(part, "function_call") and part.function_call:
                 fc = part.function_call
+                # Gemini occasionally emits a function_call part with
+                # an empty name (mirrors the stream path's continuation
+                # chunks). A nameless call would surface as "Unknown tool:"
+                # in the loop — drop it instead.
+                if not (fc.name or "").strip():
+                    continue
                 tool_calls.append({
                     "id": f"call_{uuid.uuid4().hex[:12]}",
                     "type": "function",
@@ -201,17 +253,26 @@ class GoogleGeminiProvider(LLMProvider):
         temperature: float = 0.0,
     ) -> AsyncIterator[StreamChunk]:
         system, contents = self._to_gemini_contents(messages)
-        model = self._make_model(system, tools)
-        config = genai.GenerationConfig(
-            max_output_tokens=max_tokens,
-            temperature=temperature,
-        )
+        # Lock covers configure + request initiation; the streamed chunks then
+        # flow over the already-authenticated connection outside the lock.
+        async with _GEMINI_REQUEST_LOCK:
+            model = self._make_model(system, tools)
+            config = genai.GenerationConfig(
+                max_output_tokens=max_tokens,
+                temperature=temperature,
+            )
+            chunk_stream = await model.generate_content_async(
+                contents, generation_config=config, stream=True
+            )
         tool_call_index = 0
         has_tool_calls = False
         last_usage = None
-        async for chunk in await model.generate_content_async(
-            contents, generation_config=config, stream=True
-        ):
+        # Argument-key fingerprint per call index: nameless continuation
+        # chunks are matched to the call they continue via key overlap
+        # (see _continuation_target_index) instead of assuming the most
+        # recent call — parallel calls interleave their continuation chunks.
+        seen_arg_keys: dict[int, set[str]] = {}
+        async for chunk in chunk_stream:
             if not chunk.candidates:
                 continue
             candidate = chunk.candidates[0]
@@ -221,18 +282,37 @@ class GoogleGeminiProvider(LLMProvider):
                 elif hasattr(part, "function_call") and part.function_call:
                     fc = part.function_call
                     has_tool_calls = True
-                    yield StreamChunk(
-                        delta="",
-                        tool_call_delta={
-                            "index": tool_call_index,
-                            "id": f"call_{uuid.uuid4().hex[:12]}",
-                            "function": {
-                                "name": fc.name,
-                                "arguments": json.dumps(dict(fc.args)),
+                    name = (fc.name or "").strip()
+                    args_json = json.dumps(dict(fc.args)) if fc.args else ""
+                    if name:
+                        # First (or only) chunk of a function call.
+                        seen_arg_keys[tool_call_index] = set(dict(fc.args)) if fc.args else set()
+                        yield StreamChunk(
+                            delta="",
+                            tool_call_delta={
+                                "index": tool_call_index,
+                                "id": f"call_{uuid.uuid4().hex[:12]}",
+                                "function": {"name": name, "arguments": args_json},
                             },
-                        },
-                    )
-                    tool_call_index += 1
+                        )
+                        tool_call_index += 1
+                    elif tool_call_index > 0:
+                        # Continuation chunk: Gemini splits large arguments
+                        # across chunks with an empty name — emit under the
+                        # matched call's index so the loop merges the fragments.
+                        chunk_args = dict(fc.args) if fc.args else {}
+                        target = _continuation_target_index(
+                            seen_arg_keys, chunk_args, tool_call_index - 1
+                        )
+                        if chunk_args and target in seen_arg_keys:
+                            seen_arg_keys[target] |= set(chunk_args)
+                        yield StreamChunk(
+                            delta="",
+                            tool_call_delta={
+                                "index": target,
+                                "function": {"name": "", "arguments": args_json},
+                            },
+                        )
             if hasattr(chunk, "usage_metadata") and chunk.usage_metadata:
                 last_usage = chunk.usage_metadata
         usage_dict = None

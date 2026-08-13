@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Unicode
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Unicode, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -26,6 +26,10 @@ class PersonalMemory(Base):
 
 class EpisodicMemory(Base):
     __tablename__ = "episodic_memories"
+    # One summary per conversation — the background generation task can fire
+    # more than once (retries, restart races); the constraint is the final
+    # guard against duplicate episodes.
+    __table_args__ = (UniqueConstraint("conversation_id", name="uq_episodic_memories_conversation_id"),)
 
     episode_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
     conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.conversation_id"), nullable=False)

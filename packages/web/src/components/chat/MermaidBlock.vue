@@ -25,7 +25,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 
 const props = defineProps<{ code: string }>()
 
@@ -64,6 +64,7 @@ async function render() {
   }
 
   renderCounter++
+  const run = renderCounter
   const id = `mermaid-${Date.now()}-${renderCounter}`
 
   try {
@@ -71,6 +72,9 @@ async function render() {
     mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' })
 
     const { svg } = await mermaid.render(id, code)
+    // A newer render (code prop changed while this one was in flight) must
+    // not be clobbered by this stale result.
+    if (run !== renderCounter) return
     if (containerEl.value) {
       containerEl.value.innerHTML = svg
       // Trim excess whitespace by fitting viewBox to actual content bounds
@@ -93,16 +97,18 @@ async function render() {
       rendered.value = true
     }
   } catch (e) {
+    if (run !== renderCounter) return
     error.value = true
     errorMsg.value = e instanceof Error ? e.message : String(e)
     if (containerEl.value) {
       containerEl.value.innerHTML = ''
     }
-    // mermaid renders error diagrams into temporary containers appended to <body>.
-    // Clean up any orphaned elements to prevent them from being visible when scrolling.
+    // mermaid renders error diagrams into a temporary container appended to
+    // <body> — remove only THIS render's artifact. A body-wide selector
+    // like body > [id*="mermaid-"] would also match other instances'
+    // in-flight temporary containers and break their concurrent renders.
     const orphan = document.getElementById('d' + id)
     if (orphan) orphan.remove()
-    document.querySelectorAll('body > [id*="mermaid-"], body > svg[aria-roledescription="error"]').forEach(el => el.remove())
   }
 }
 
@@ -175,6 +181,11 @@ function stopDrag() {
   window.removeEventListener('mousemove', onDrag)
   window.removeEventListener('mouseup', stopDrag)
 }
+
+// If the modal closes (or the component unmounts) mid-drag, the window
+// listeners added in startDrag would leak and keep transforming a detached
+// element — remove them on teardown.
+onUnmounted(stopDrag)
 
 function applyTransform() {
   if (fsEl.value) {

@@ -53,6 +53,34 @@ def _days_since(updated_at: datetime | None) -> float:
     return max(0.0, (now - updated_at).total_seconds() / 86400)
 
 
+def _apply_parsed_updates(existing: Any, pf: dict, completeness, file_mtime: datetime) -> None:
+    """Apply parsed-file fields to an existing KnowledgeMetadata row.
+
+    Shared by the update branch and the IntegrityError retry path (a
+    concurrent indexer may win the INSERT race, in which case the winner's
+    row is re-fetched and updated through here).
+    """
+    existing.title = pf["title"]
+    existing.category = pf["category"]
+    existing.fs_path = str(pf["md_path"])
+    existing.completeness_score = completeness.final_score
+    existing.coverage_breadth = completeness.coverage_breadth
+    existing.recency_score = completeness.recency_score
+    existing.cross_ref_density = completeness.cross_ref_density
+    existing.agent_gap_score = completeness.agent_gap_score
+    existing.tags = pf["tags"]
+    existing.cross_references = pf["cross_refs"]
+    existing.content_hash = pf["new_hash"]
+    existing.word_count = pf["word_count"]
+    existing.updated_at = file_mtime
+    existing.version = (existing.version or 0) + 1
+    existing.knowledge_level = pf["knowledge_level"]
+    existing.parent_slug = pf["parent_slug"]
+    existing.children_slugs = pf["children_slugs"]
+    existing.summary = pf["summary"]
+    existing.depth = pf["depth"]
+
+
 async def index_directory(
     directory: Path,
     project_id: str | None,
@@ -65,6 +93,7 @@ async def index_directory(
         return stats
 
     from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
 
     try:
         from api.models.knowledge import KnowledgeMetadata, KnowledgeVersion
@@ -76,7 +105,15 @@ async def index_directory(
     parsed_files: list[dict] = []
 
     for md_path in sorted(directory.rglob("*.md")):
-        if any(part.startswith(".") for part in md_path.parts):
+        # The dot-check must look at the path RELATIVE to the knowledge dir —
+        # md_path.parts is absolute, so any dot-prefixed ancestor of the
+        # deployment path silently skipped every file (loader.py applies the
+        # same rule).
+        try:
+            rel_parts = md_path.relative_to(directory).parts
+        except ValueError:
+            continue
+        if any(part.startswith(".") for part in rel_parts):
             continue
 
         stats["scanned"] += 1
@@ -159,7 +196,13 @@ async def index_directory(
                     stats["skipped"] += 1
                 continue
 
-            file_mtime = datetime.fromtimestamp(pf["md_path"].stat().st_mtime, tz=timezone.utc)
+            try:
+                file_mtime = datetime.fromtimestamp(pf["md_path"].stat().st_mtime, tz=timezone.utc)
+            except OSError:
+                # File removed between parse and stat (concurrent deletion) —
+                # skip it instead of aborting the whole batch index.
+                stats["skipped"] += 1
+                continue
             days_since = _days_since(file_mtime)
             inbound_count = inbound_counts.get(pf["slug"], 0)
 
@@ -194,27 +237,31 @@ async def index_directory(
                     depth=pf["depth"],
                 )
                 db_session.add(km)
-                stats["created"] += 1
+                # flush per-file inside a SAVEPOINT. A concurrent
+                # index_directory/reindex_one can INSERT the same (project_id,
+                # slug) between our SELECT and this flush — with the unique
+                # constraint the loser's flush raises IntegrityError, and
+                # without SAVEPOINT the whole batch would be left unusable.
+                # On a lost race, re-fetch the winner's row and fall through
+                # to the update branch instead of aborting the batch.
+                try:
+                    async with db_session.begin_nested():
+                        await db_session.flush()
+                    stats["created"] += 1
+                except IntegrityError:
+                    winner = (await db_session.execute(
+                        select(KnowledgeMetadata).where(
+                            KnowledgeMetadata.project_id == project_id,
+                            KnowledgeMetadata.slug == pf["slug"],
+                        )
+                    )).scalars().first()
+                    if winner is not None:
+                        _apply_parsed_updates(winner, pf, completeness, file_mtime)
+                        stats["updated"] += 1
+                    else:
+                        stats["skipped"] += 1
             else:
-                existing.title = pf["title"]
-                existing.category = pf["category"]
-                existing.fs_path = str(pf["md_path"])
-                existing.completeness_score = completeness.final_score
-                existing.coverage_breadth = completeness.coverage_breadth
-                existing.recency_score = completeness.recency_score
-                existing.cross_ref_density = completeness.cross_ref_density
-                existing.agent_gap_score = completeness.agent_gap_score
-                existing.tags = pf["tags"]
-                existing.cross_references = pf["cross_refs"]
-                existing.content_hash = pf["new_hash"]
-                existing.word_count = pf["word_count"]
-                existing.updated_at = file_mtime
-                existing.version = (existing.version or 0) + 1
-                existing.knowledge_level = pf["knowledge_level"]
-                existing.parent_slug = pf["parent_slug"]
-                existing.children_slugs = pf["children_slugs"]
-                existing.summary = pf["summary"]
-                existing.depth = pf["depth"]
+                _apply_parsed_updates(existing, pf, completeness, file_mtime)
                 stats["updated"] += 1
 
             batch_count += 1
@@ -389,6 +436,7 @@ async def reindex_one(
         return {"error": "DB models not available"}
 
     from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
 
     content = path.read_text(encoding="utf-8")
     post = frontmatter.loads(content)
@@ -429,7 +477,12 @@ async def reindex_one(
             row = parent_row.scalar_one_or_none()
             current_parent = row if row else None
 
-    file_mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    try:
+        file_mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        # Removed between the exists() precheck above and this stat (TOCTOU)
+        # — same contract as the precheck: report not found, don't crash.
+        return {"error": f"File not found: {fs_path}"}
     days_since = _days_since(file_mtime)
 
     # Compute inbound links for this slug
@@ -458,6 +511,7 @@ async def reindex_one(
     )
     km = result.scalar_one_or_none()
 
+    created = False
     if km is None:
         km = KnowledgeMetadata(
             project_id=project_id,
@@ -482,6 +536,27 @@ async def reindex_one(
             depth=depth_val,
         )
         db_session.add(km)
+        # SAVEPOINT-guarded flush — a concurrent index_directory/
+        # reindex_one may INSERT this slug between our SELECT and flush
+        # (unique constraint on project_id+slug). On a lost race, re-fetch
+        # the winner's row and take the update branch below.
+        try:
+            async with db_session.begin_nested():
+                await db_session.flush()
+            created = True
+        except IntegrityError:
+            refetched = (await db_session.execute(
+                select(KnowledgeMetadata).where(
+                    KnowledgeMetadata.slug == slug,
+                    KnowledgeMetadata.project_id == project_id,
+                )
+            )).scalars().first()
+            if refetched is None:
+                await db_session.rollback()
+                return {"error": f"Concurrent reindex raced: {slug} not found after retry"}
+            km = refetched
+
+    if created:
         action = "created"
     else:
         old_version = KnowledgeVersion(
@@ -495,7 +570,16 @@ async def reindex_one(
 
         km.title = title
         km.category = category
+        # the update branch dropped fs_path and the four component
+        # scores. A moved file kept a stale fs_path → purge_residue later
+        # treated it as residue and hard-deleted the row (+ versions); the
+        # component scores stayed frozen while the final score moved.
+        km.fs_path = fs_path
         km.completeness_score = completeness.final_score
+        km.coverage_breadth = completeness.coverage_breadth
+        km.recency_score = completeness.recency_score
+        km.cross_ref_density = completeness.cross_ref_density
+        km.agent_gap_score = completeness.agent_gap_score
         km.tags = tags
         km.cross_references = cross_refs
         km.content_hash = new_hash
@@ -617,9 +701,12 @@ async def purge_residue(
 
     deleted_slugs: list[str] = []
     for row in result.mappings().all():
+        fs_path = row["fs_path"]
+        # Empty string equals Path(".") (exists() is always True) so it would
+        # never be purged; treat it as missing like a non-existent file.
         try:
-            file_missing = not Path(row["fs_path"]).exists()
-        except OSError:
+            file_missing = (not fs_path) or (not Path(fs_path).exists())
+        except (OSError, TypeError):
             file_missing = True
         if file_missing:
             await _hard_delete_knowledge_id(str(row["knowledge_id"]), db_session)
@@ -637,7 +724,7 @@ async def _cli_main(args: argparse.Namespace) -> None:
     if not args.dry_run:
         try:
             import os, sys
-            sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent / "api" / "src"))
+            sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent / "api" / "src"))
             from api.database import AsyncSessionLocal
             db_session = AsyncSessionLocal()
         except Exception as e:

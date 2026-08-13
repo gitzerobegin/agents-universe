@@ -35,7 +35,7 @@ _OPTIONAL_TOOL_MODULES = {
     "user_confirm":       ("agent_core.tools.user_confirm",       "UserConfirmTool"),
     "jira":               ("agent_core.tools.jira",               "JiraTool"),
     "confluence":         ("agent_core.tools.confluence",          "ConfluenceTool"),
-    "github":             ("agent_core.tools.github_enterprise",  "GitHubEnterpriseTool"),
+    "github":             ("agent_core.tools.github",             "GitHubTool"),
     "kong":               ("agent_core.tools.kong",               "KongTool"),
     "api_request":        ("agent_core.tools.api_request",        "ApiRequestTool"),
     "secret_vault":       ("agent_core.tools.secret_vault",       "SecretVaultTool"),

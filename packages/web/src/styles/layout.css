@@ -543,6 +543,27 @@
   overflow: hidden;
 }
 
+.agent-tooltip__item:has(.mcp-badge) {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcp-badge {
+  display: inline-block;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(139, 92, 246, 0.2);
+  color: #a78bfa;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 @keyframes tooltip-in {
   from { opacity: 0; transform: translateY(-50%) translateX(-6px); }
   to   { opacity: 1; transform: translateY(-50%) translateX(0); }
@@ -1142,6 +1163,35 @@
 .ws-status.failed {
   background: rgba(220,53,69,0.1);
   color: #f87171;
+}
+
+.compress-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.compress-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+.compress-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.compress-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .submit-btn {
@@ -2027,6 +2077,13 @@
 
 .tool-call-header:hover { background: var(--bg-tertiary); }
 .tool-call-name { flex: 1; font-family: 'SF Mono', 'Fira Code', monospace; color: var(--accent); font-size: 11.5px; }
+.tool-call-header .mcp-badge { flex-shrink: 0; }
+.mcp-server-tag {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  font-family: 'SF Mono', 'Fira Code', monospace;
+  flex-shrink: 0;
+}
 .tool-call-toggle { color: var(--text-muted); font-size: 10px; }
 
 .tool-call-body {
@@ -2175,6 +2232,36 @@
 
 .task-plan-tools .tool-call-card {
   font-size: 12px;
+}
+
+.task-plan-running {
+  font-size: 11px;
+  color: var(--accent-primary, #4a9eff);
+  margin-left: 4px;
+}
+
+.task-plan-waiting {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 2px 0 2px 22px;
+}
+
+.task-plan-streaming {
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 4px 0 4px 22px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow-y: auto;
+  border-left: 2px solid var(--accent-primary, #4a9eff);
+  margin-left: 18px;
+  padding-left: 8px;
+}
+
+.task-plan-item.task-plan-skipped .task-plan-item-title {
+  color: var(--text-muted);
+  text-decoration: line-through;
 }
 
 /* ── Misc ────────────────────────────────────────────────────────────────── */

@@ -109,7 +109,21 @@ class Settings(BaseSettings):
     oauth_redirect_uri: str = "http://localhost:8000/auth/callback"
     oauth_acr_values: str = ""
     oauth_scope: str = "openid profile email"
-    oauth_secure_cookie: bool = False
+    # OIDC discovery/token-exchange/revocation calls hardcoded
+    # verify=False. Self-hosted SSO (Keycloak, Casdoor) often uses
+    # self-signed certs, so the default stays False — production can
+    # enforce real TLS verification via this flag.
+    oauth_ssl_verify: bool = False
+    # None → derived from web_base_url (https ⇒ Secure cookie). Explicit
+    # true/false overrides. Defaulting to False leaks the session cookie over
+    # plaintext on HTTPS deployments .
+    oauth_secure_cookie: bool | None = None
+
+    @property
+    def cookie_secure(self) -> bool:
+        if self.oauth_secure_cookie is not None:
+            return self.oauth_secure_cookie
+        return self.web_base_url.startswith("https://")
 
     # Session (Redis-backed)
     session_ttl: int = 86400       # 24 hours

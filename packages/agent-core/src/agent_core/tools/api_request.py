@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import json
 import logging
 import re
 import time
@@ -23,8 +24,14 @@ import httpx
 
 from .base import Tool, ToolContext
 from ._http import ensure_http_client
+from .shell import redact_secrets
 
 _log = logging.getLogger(__name__)
+
+# Hard cap on the response body regardless of max_response_chars: a
+# misbehaving upstream must not be able to make the agent process exhaust
+# memory. JSON responses are parsed in full, so the cap rejects, not truncates.
+_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 
 _SENSITIVE_HEADER_RE = re.compile(
     r"authorization|cookie|x-api-key|api-key|token|secret|password|bearer",
@@ -90,6 +97,17 @@ def _validate_url_safety(url: str, allowed_hosts: list[str] | None) -> str | Non
     try:
         from ._ssrf import validate_url as ssrf_validate_url
         ssrf_validate_url(url, allow_any_port=True)
+        # DNS-level check (SSRF_ENABLED gate): the literal IP/host checks
+        # above never see a hostname that resolves to an internal address.
+        # Run resolve_and_validate directly — validate_outbound_url would
+        # re-apply the port allowlist and defeat the allow_any_port above
+        # (api_request targets are user-configured endpoints like Kong:8001
+        # or Ollama:11434; resolved IPs still get blocked.
+        from ._http import _is_ssrf_enabled
+        if _is_ssrf_enabled():
+            from ._ssrf import resolve_and_validate
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            resolve_and_validate(parsed.hostname, port)
     except Exception as exc:
         return f"SSRF check failed: {exc}"
 
@@ -106,6 +124,25 @@ def _redact_sensitive_fields(obj: Any, depth: int = 0, max_depth: int = 10) -> A
         }
     if isinstance(obj, list):
         return [_redact_sensitive_fields(item, depth + 1, max_depth) for item in obj]
+    return obj
+
+
+def _redact_secret_values(obj: Any, secrets: list[str], depth: int = 0, max_depth: int = 10) -> Any:
+    """Recursively scrub resolved secret VALUES from JSON response data.
+
+    Field-name redaction (`_redact_sensitive_fields`) misses upstreams that
+    echo credentials inside non-sensitive fields — `{"error": "Invalid API
+    key sk-ant-xxx"}` leaks the key value into the LLM context. Every string
+    leaf is passed through redact_secrets.
+    """
+    if depth >= max_depth:
+        return obj
+    if isinstance(obj, dict):
+        return {k: _redact_secret_values(v, secrets, depth + 1, max_depth) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_secret_values(item, secrets, depth + 1, max_depth) for item in obj]
+    if isinstance(obj, str):
+        return redact_secrets(obj, secrets)
     return obj
 
 
@@ -341,7 +378,7 @@ class ApiRequestTool(Tool):
             env_entry = None
 
         # method: catalog is a default only — an explicit agent method wins.
-        effective.setdefault("method", str(endpoint["method"]).upper())
+        effective.setdefault("method", str(endpoint.get("method", "GET")).upper())
         # path: the catalog is authoritative (it is the verified contract).
         effective["path"] = endpoint["path"]
         # base_url: explicit param wins; else the catalog env entry; the
@@ -398,8 +435,8 @@ class ApiRequestTool(Tool):
         secret_ref: str | None = params.get("secret_ref")
         response_mode: str = params.get("response_mode", "json")
         response_json_path: str | None = params.get("response_json_path")
-        max_response_chars: int = min(params.get("max_response_chars", 20000), 100000)
-        timeout_seconds: int = min(params.get("timeout_seconds", 30), 120)
+        max_response_chars: int = min(max(params.get("max_response_chars", 20000), 1000), 100000)
+        timeout_seconds: int = min(max(params.get("timeout_seconds", 30), 1), 120)
         require_confirmation: bool = params.get("require_confirmation", False)
         allowed_hosts: list[str] | None = params.get("allowed_hosts")
         path_params: dict[str, str] = params.get("path_params") or {}
@@ -568,21 +605,34 @@ class ApiRequestTool(Tool):
 
         def _first_secret() -> str | None:
             """Return the single secret value for single-secret auth types."""
-            return _secret or next(iter(secrets.values()), None)
+            if _secret:
+                return _secret
+            # No resolved "_default" — with exactly one stored value that's
+            # it (backward compat); with multiple named secrets, picking "the
+            # first" would send the wrong credential (e.g. a username as a
+            # bearer token), so treat it as unresolved instead.
+            values = list(secrets.values())
+            return values[0] if len(values) == 1 else None
 
         if auth_type != "none" and secrets:
+            first_secret = _first_secret()
+            if first_secret is None and auth_type in ("bearer", "api_key_header", "cookie"):
+                return {
+                    "error": "No usable secret for single-secret auth — check secret_ref "
+                    "(multiple named secrets resolved but no '_default')",
+                }
             if auth_type == "bearer":
-                request_headers["Authorization"] = f"Bearer {_first_secret()}"
+                request_headers["Authorization"] = f"Bearer {first_secret}"
             elif auth_type == "api_key_header":
                 header = auth_header_name or "X-API-Key"
-                request_headers[header] = _first_secret()
+                request_headers[header] = first_secret
             elif auth_type == "basic":
                 user = secrets.get("username", "")
                 pwd = secrets.get("password", _secret or "")
                 encoded = base64.b64encode(f"{user}:{pwd}".encode()).decode()
                 request_headers["Authorization"] = f"Basic {encoded}"
             elif auth_type == "cookie":
-                request_headers["Cookie"] = _first_secret()
+                request_headers["Cookie"] = first_secret
             elif auth_type == "custom_header":
                 if not auth_header_name:
                     return {
@@ -597,6 +647,16 @@ class ApiRequestTool(Tool):
                             "error": f"auth_prefix placeholder {exc} not found in secret_refs",
                         }
                 else:
+                    if len(secrets) > 1:
+                        # auth_prefix without a {} template silently dropped
+                        # every secret but the first — fail loudly instead.
+                        return {
+                            "error": (
+                                "auth_prefix has no {} placeholder but multiple "
+                                "secrets are configured; use a template like "
+                                "'{username}:{password}' to map all of them"
+                            ),
+                        }
                     request_headers[auth_header_name] = f"{auth_prefix or ''}{_first_secret()}"
             elif auth_type == "body_field":
                 field_name = params.get("auth_field_name")
@@ -606,6 +666,13 @@ class ApiRequestTool(Tool):
                     }
                 if json_body is None:
                     json_body = {}
+                if len(secrets) > 1:
+                    return {
+                        "error": (
+                            "auth_type 'body_field' supports a single secret; "
+                            "configure one secret_ref for this field"
+                        ),
+                    }
                 json_body[field_name] = _first_secret()
 
         # 10. Send request
@@ -626,10 +693,30 @@ class ApiRequestTool(Tool):
             }
             if query_params:
                 request_kwargs["params"] = query_params
-            if json_body is not None and method not in ("GET", "HEAD", "DELETE"):
+            if json_body is not None and method not in ("GET", "HEAD"):
                 request_kwargs["json"] = json_body
 
-            response = await http.request(method, full_url, **request_kwargs)
+            # Stream the body with a hard byte cap — a misbehaving upstream
+            # must not be able to exhaust agent memory with an unbounded
+            # response (max_response_chars only bounds what reaches the LLM).
+            async with http.stream(method, full_url, **request_kwargs) as response:
+                response_status = response.status_code
+                response_headers = dict(response.headers)
+                content_type = response_headers.get("content-type", "")
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_RESPONSE_BYTES:
+                        return {
+                            "error": f"Response exceeds the {_MAX_RESPONSE_BYTES // (1024 * 1024)}MB limit",
+                            "integration_key": integration_key,
+                            "url": full_url,
+                        }
+                    chunks.append(chunk)
+                response_text = b"".join(chunks).decode(
+                    response.encoding or "utf-8", errors="replace"
+                )
         except httpx.TimeoutException:
             _log.warning(
                 "api_request timeout: %s %s | integration=%r env=%r endpoint=%r",
@@ -644,20 +731,18 @@ class ApiRequestTool(Tool):
             return {"error": f"Network error: {exc}", "integration_key": integration_key}
 
         duration_ms = int((time.monotonic() - t0) * 1000)
-        response_text = response.text
         response_size = len(response_text)
 
         _log.warning(
             "api_request: %s %s | integration=%r env=%r endpoint=%r status=%d duration_ms=%d response_bytes=%d",
             method, f"{parsed_host}{resolved_path}",
             integration_key, environment, endpoint_key,
-            response.status_code, duration_ms, response_size,
+            response_status, duration_ms, response_size,
         )
 
         # 11. Process response
-        content_type = response.headers.get("content-type", "")
         result: dict[str, Any] = {
-            "status": response.status_code,
+            "status": response_status,
             "content_type": content_type,
             "truncated": False,
         }
@@ -667,20 +752,23 @@ class ApiRequestTool(Tool):
             result["secret_ref"] = secret_ref
 
         if response_mode == "status":
-            result["ok"] = 200 <= response.status_code < 300
+            result["ok"] = 200 <= response_status < 300
             return result
 
         if response_mode == "headers_only":
             result["headers"] = {
                 k: v
-                for k, v in response.headers.items()
+                for k, v in response_headers.items()
                 if k.lower() not in _SAFE_RESPONSE_HEADER_BLOCKLIST
             }
             return result
 
         if response_mode == "text":
             truncated = len(response_text) > max_response_chars
-            result["body"] = response_text[:max_response_chars]
+            # Upstreams echo credentials back in error bodies ("Invalid API
+            # key: sk-...", "401 bearer <token>") — scrub resolved secret
+            # values before the body reaches the LLM / history.
+            result["body"] = redact_secrets(response_text, secrets)[:max_response_chars]
             result["truncated"] = truncated
             return result
 
@@ -688,10 +776,10 @@ class ApiRequestTool(Tool):
         parsed_body: Any
         if "json" in content_type:
             try:
-                parsed_body = response.json()
+                parsed_body = json.loads(response_text)
             except Exception:
                 truncated = len(response_text) > max_response_chars
-                result["body"] = response_text[:max_response_chars]
+                result["body"] = redact_secrets(response_text, secrets)[:max_response_chars]
                 result["truncated"] = truncated
                 return result
         else:
@@ -703,10 +791,13 @@ class ApiRequestTool(Tool):
                 parsed_body = extracted
 
         parsed_body = _redact_sensitive_fields(parsed_body)
+        # Field-name redaction can't see secrets echoed in non-sensitive
+        # fields — scrub values too before the body reaches the LLM.
+        parsed_body = _redact_secret_values(parsed_body, secrets)
 
         if isinstance(parsed_body, str):
             truncated = len(parsed_body) > max_response_chars
-            result["body"] = parsed_body[:max_response_chars]
+            result["body"] = redact_secrets(parsed_body, secrets)[:max_response_chars]
             result["truncated"] = truncated
         else:
             import json as _json

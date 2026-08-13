@@ -127,7 +127,9 @@ function renderContent(content: string) {
 }
 
 function getMermaidBlocks(content: string): string[] {
-  const matches = [...content.matchAll(/```mermaid\n([\s\S]*?)```/g)]
+  // \r? — CRLF (Windows-edited) knowledge files would otherwise never match.
+  // (?:```|$) — an unclosed fence at EOF (no trailing ```) must still render.
+  const matches = [...content.matchAll(/```\s*mermaid\s*\r?\n([\s\S]*?)(?:```|$)/g)]
   return matches.map((m) => m[1].trim())
 }
 
@@ -170,9 +172,25 @@ async function loadEntry(slug: string): Promise<NavEntry> {
   return entry
 }
 
+// Monotonic guard: rapid A→B clicks spawn two loadEntry calls; the slower
+// response must not push a stale entry on top of the newer selection
+// .
+let navSeq = 0
+
 async function navigateTo(slug: string) {
+  const seq = ++navSeq
   const entry = await loadEntry(slug)
-  navStack.value.push(entry)
+  if (seq !== navSeq) return
+  // The knowledge graph may contain cycles (the browser page's getDepth
+  // guards against them), so A→B→A would push a duplicate slug and the
+  // :key="entry.slug" v-for gets duplicate keys. Truncate to the existing
+  // entry, mirroring navigateToAncestor's findIndex dedup.
+  const existingIdx = navStack.value.findIndex((e) => e.slug === slug)
+  if (existingIdx >= 0) {
+    navStack.value = navStack.value.slice(0, existingIdx + 1)
+  } else {
+    navStack.value.push(entry)
+  }
 }
 
 function navigateBack() {

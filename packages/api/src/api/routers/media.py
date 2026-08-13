@@ -16,7 +16,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,6 +47,15 @@ _MIME_BY_SUFFIX = {
 # linger. Nothing user-uploaded is ever written to disk.
 
 _UPLOAD_TTL_SECONDS = 60 * 60  # upload → send window
+# Hard cap on total in-memory upload bytes across all conversations. Each
+# file is individually capped (max_upload_size_mb), but without a total
+# ceiling a client could fill memory with many capped uploads.
+_MAX_TOTAL_UPLOAD_BYTES = 256 * 1024 * 1024
+# Per-conversation cap : the global pool is shared by every user,
+# so one user uploading repeatedly could exhaust it and 413 everyone else.
+# One conversation is one active turn's worth of attachments — 64MB is far
+# beyond any legitimate single-turn upload.
+_MAX_CONVERSATION_UPLOAD_BYTES = 64 * 1024 * 1024
 
 
 @dataclass
@@ -68,6 +77,20 @@ def _sweep_expired() -> None:
 def store_upload(conversation_id: str, filename: str, data: bytes) -> None:
     """Keep upload bytes in memory until the turn consumes them."""
     _sweep_expired()
+    total = sum(len(e.data) for e in _uploads.values())
+    if total + len(data) > _MAX_TOTAL_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Upload store is full — send the current message or wait for it to expire, then retry",
+        )
+    conv_total = sum(
+        len(e.data) for (cid, _fname), e in _uploads.items() if cid == conversation_id
+    )
+    if conv_total + len(data) > _MAX_CONVERSATION_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Too many uploads for this conversation — send the message or wait for them to expire, then retry",
+        )
     _uploads[(conversation_id, filename)] = _UploadEntry(data, time.time() + _UPLOAD_TTL_SECONDS)
 
 
@@ -110,6 +133,7 @@ def _image_size_bytes(data: bytes) -> tuple[int, int] | None:
 async def upload_media(
     project_id: str,
     conversation_id: str,
+    request: Request,
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
@@ -129,6 +153,18 @@ async def upload_media(
 
     settings = get_settings()
     max_bytes = settings.max_upload_size_mb * 1024 * 1024
+
+    # Starlette has already spooled the entire multipart part
+    # (>1MB to temp disk) by the time the read-cap below runs — concurrent
+    # oversized uploads could fill the server's temp disk before ever being
+    # rejected. Reject early on the request Content-Length (the file part can
+    # never exceed the full body; 64KB slack covers multipart framing).
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > max_bytes + 64 * 1024:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds the {settings.max_upload_size_mb}MB limit",
+        )
 
     # Sanitize suffix: alphanumeric only, short (e.g. ".png", ".xlsx") — anything
     # weird is dropped so the stored filename stays server-controlled.

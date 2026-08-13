@@ -141,6 +141,9 @@ ALLOWED = [
     # git workflow subcommands and repo-local config:
     "git config user.email a@b.c",
     "git -c user.email=a@b.c commit -m x",
+    "git -c user.name=\"First Last\" commit -m x",
+    "git -c core.autocrlf=true status",
+    "git -c remote.origin.url=https://x/y.git status",
     "git -C sub status",
     "git remote add origin url",
     "git reset --hard HEAD~1",
@@ -162,6 +165,11 @@ ALLOWED = [
     "tr '/' '-' names.txt",
     "jq --arg name value data.json",
     "git commit -F message.txt",
+    # Legitimate sed programs must not trip the attached-target scans:
+    "sed 's/x/w/g' f.txt",
+    "sed 's/foo/r/g' f.txt",
+    "sed '1,10p' f.txt",
+    "sed 's/x/y/w out.txt' f.txt",
     # "Compute first, then use" — variables assigned earlier in the command
     # string may appear in paths (their values were validated):
     "f=notes.md; cat $f",
@@ -192,6 +200,19 @@ DENIED = [
     "git config --global user.name x",   # would write ~/.gitconfig
     "git config --system core.x y",
     "git clone https://example.com/repo.git",
+    # git -c values git EXECUTES (pager/alias) must stay blocked even when
+    # quoted — the space-allowed keys are inert text only:
+    "git -c alias.x='!cat ../proj-b/secret.txt' x",
+    "git -c core.pager='cat ../proj-b/secret.txt' status",
+    "git -c user.name=../evil status",
+    "git -c user.name='x; rm -rf /' status",
+    # sed attached write targets (s///w flag, address forms) must not smuggle
+    # a filename outside the project:
+    "sed 's/x/y/w/tmp/out' f.txt",
+    "sed '1,10w/tmp/x' f.txt",
+    "sed '2,5r/etc/passwd' f.txt",
+    "sed 's/x/y/gw/tmp/out' f.txt",
+    "sed '1w/tmp/out' f.txt",
     "node -e \"console.log(1)\"",
     "node --eval=console.log(1)",
     "node -p \"1+1\"",
@@ -361,6 +382,69 @@ def test_guard_strict_blocks_subprocess_popen(sandbox_dirs):
     assert r.returncode == 0, r.stderr
 
 
+def test_guard_blocks_network_access(sandbox_dirs):
+    """Sandboxed python must not reach the network (Redis/MSSQL/API on the
+    compose network): socket creation, connect, and DNS resolution are all
+    denied by the audit hook."""
+    proj_a, _, fake_temp = sandbox_dirs
+    env = guarded_env(proj_a, fake_temp)
+    # Constructor and resolution are denied independently of any real peer.
+    r = run_python(
+        "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    r = run_python(
+        "import socket; socket.getaddrinfo('127.0.0.1', 80)",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    # create_connection routes through getaddrinfo first — same denial.
+    r = run_python(
+        "import socket; socket.create_connection(('127.0.0.1', 1))",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    # The import itself stays allowed; only the network calls are blocked.
+    r = run_python("import socket; print('ok')", cwd=proj_a, env=env)
+    assert r.returncode == 0 and "ok" in r.stdout
+
+
+def test_guard_allows_socketpair_self_pipe(sandbox_dirs):
+    """socket.socketpair() must work under the guard — asyncio's event loop
+    builds its self-pipe from it, so blocking its internal socket()/connect
+    calls would break every sandboxed `asyncio.run()`. The pair's endpoints
+    connect only to each other, so no network escape opens; a DIRECT unix or
+    inet socket stays blocked (see test_guard_blocks_network_access)."""
+    proj_a, _, fake_temp = sandbox_dirs
+    env = guarded_env(proj_a, fake_temp)
+    r = run_python(
+        "import socket; a, b = socket.socketpair(); "
+        "a.sendall(b'ping'); assert b.recv(4) == b'ping'; "
+        "a.close(); b.close(); print('pair-ok')",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "pair-ok" in r.stdout
+    # asyncio needs the self-pipe at event-loop startup.
+    r = run_python(
+        "import asyncio; asyncio.run(asyncio.sleep(0)); print('asyncio-ok')",
+        cwd=proj_a, env=env,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "asyncio-ok" in r.stdout
+    # A direct AF_UNIX socket is NOT a socketpair endpoint — still denied
+    # (where the platform exposes AF_UNIX at all).
+    import socket as _socket
+
+    if hasattr(_socket, "AF_UNIX"):
+        r = run_python(
+            "import socket; socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+            cwd=proj_a, env=env,
+        )
+        assert r.returncode != 0 and "agent-guard" in r.stderr
+
+
 def test_guard_sets_dont_write_bytecode(sandbox_dirs):
     proj_a, _, fake_temp = sandbox_dirs
     r = run_python("import sys; print(sys.dont_write_bytecode)", cwd=proj_a, env=guarded_env(proj_a, fake_temp))
@@ -481,3 +565,37 @@ def test_guard_stays_armed_when_command_overrides_pythonpath(sandbox_dirs, tmp_p
     )
     assert r.returncode == 0, r.stderr
     assert "secret-data" in r.stdout
+
+
+# ---------------------------------------------------------------------------
+# browser tool SSRF gate — port policy follows the SSRF_ENABLED env flag
+# ---------------------------------------------------------------------------
+
+
+def _check_browser_url(url: str) -> None:
+    from agent_core.tools.browser_playwright import _check_browser_url as fn
+
+    return fn(url)
+
+
+def test_browser_url_gate_allows_any_port_when_ssrf_disabled(tmp_path, monkeypatch):
+    """With SSRF_ENABLED off (the default), the port allowlist must not apply
+    — dev frontends/backends live on arbitrary ports (5173, 8081, ...)."""
+    monkeypatch.delenv("SSRF_ENABLED", raising=False)
+    _check_browser_url("http://localhost:8081/page")
+    _check_browser_url("http://localhost:5173/")
+    # Literal scheme/metadata checks still apply without the env gate.
+    with pytest.raises(Exception):
+        _check_browser_url("ftp://localhost/x")
+    with pytest.raises(Exception):
+        _check_browser_url("http://169.254.169.254/latest")
+
+
+def test_browser_url_gate_enforces_port_allowlist_when_ssrf_enabled(tmp_path, monkeypatch):
+    """With SSRF_ENABLED=1 the port allowlist applies to every navigation."""
+    monkeypatch.setenv("SSRF_ENABLED", "true")
+    with pytest.raises(Exception):
+        _check_browser_url("http://localhost:8081/page")
+    # Allowlisted port on a public IP passes (localhost would be DNS-blocked
+    # under SSRF_ENABLED regardless of port; 8.8.8.8 resolves numerically).
+    _check_browser_url("http://8.8.8.8:5173/")

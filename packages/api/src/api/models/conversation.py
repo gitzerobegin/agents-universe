@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, Unicode, UnicodeText
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, Unicode, UnicodeText
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
@@ -31,6 +31,13 @@ class Conversation(Base):
 
 class Message(Base):
     __tablename__ = "messages"
+
+    # every turn queries history/Max(sequence_num) scoped to one
+    # conversation — without this index those are full table scans on the
+    # largest table in the DB (SQL Server doesn't index FKs automatically).
+    __table_args__ = (
+        Index("ix_messages_conversation_sequence", "conversation_id", "sequence_num"),
+    )
 
     message_id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
     conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.conversation_id"), nullable=False)

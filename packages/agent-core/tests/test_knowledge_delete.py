@@ -425,3 +425,36 @@ async def test_knowledge_rw_purge_no_residue_no_emit(tmp_path):
     assert result["count"] == 0
     assert cache.invalidated == []
     assert emitter.events == []
+
+
+# ---------------------------------------------------------------------------
+# knowledge_rw(operation="write") — UTF-8 byte cap keeps files loadable
+# ---------------------------------------------------------------------------
+
+
+async def test_write_caps_content_by_utf8_bytes(tmp_path):
+    """The write cap must count UTF-8 BYTES (like loader.MAX_FILE_SIZE), not
+    characters — a CJK-heavy body 3x over in bytes would silently fall out of
+    context as an overflow file."""
+    from agent_core.tools.knowledge_rw import _MAX_WRITE_BYTES
+
+    tool = KnowledgeRWTool()
+    ctx = _context(tmp_path, db=None)
+
+    # Over the byte cap while far under it in characters.
+    big = "中" * (_MAX_WRITE_BYTES // 3 + 10)
+    result = await tool.execute(
+        {"operation": "write", "slug": "technical/big", "content": big}, ctx
+    )
+    assert "error" in result
+    assert "bytes" in result["error"]
+    assert not (tmp_path / "knowledge" / "technical" / "big.md").exists()
+
+    # Under the byte cap with multi-byte content: must be written.
+    small = "中" * 100
+    result = await tool.execute(
+        {"operation": "write", "slug": "technical/small", "content": small}, ctx
+    )
+    assert "error" not in result
+    assert result.get("changed") is True
+    assert (tmp_path / "knowledge" / "technical" / "small.md").exists()

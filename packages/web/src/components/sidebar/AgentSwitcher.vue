@@ -55,6 +55,23 @@
             </div>
           </div>
         </div>
+        <div v-if="staticTools.length" class="agent-tooltip__section">
+          <span class="agent-tooltip__heading">工具</span>
+          <div class="agent-tooltip__list">
+            <div v-for="t in staticTools" :key="t" class="agent-tooltip__item">
+              <span class="agent-tooltip__slug">{{ t }}</span>
+            </div>
+          </div>
+        </div>
+        <div v-if="mcpServers.length" class="agent-tooltip__section">
+          <span class="agent-tooltip__heading">MCP 集成</span>
+          <div class="agent-tooltip__list">
+            <div v-for="s in mcpServers" :key="s" class="agent-tooltip__item">
+              <span class="mcp-badge">MCP</span>
+              <span class="agent-tooltip__slug">{{ s }}</span>
+            </div>
+          </div>
+        </div>
       </div>
     </Teleport>
 
@@ -100,6 +117,25 @@ watch(
 onBeforeUnmount(() => cancelHide())
 
 const tooltipStyle = computed(() => ({ top: '50%', right: '16px', transform: 'translateY(-50%)' }))
+
+/** Static (non-MCP) tool names from the agent's frontmatter tools list. */
+const staticTools = computed(() =>
+  (tooltipAgent.value?.tools ?? []).filter(t => !t.startsWith('mcp')),
+)
+
+/** MCP server slugs parsed from mcp / mcp:<slug> markers. */
+const mcpServers = computed(() => {
+  const tools = tooltipAgent.value?.tools ?? []
+  const servers: string[] = []
+  for (const t of tools) {
+    if (t === 'mcp') {
+      servers.push('(all)')
+    } else if (t.startsWith('mcp:')) {
+      servers.push(t.slice(4))
+    }
+  }
+  return servers
+})
 
 function initials(label: string): string {
   const words = label.trim().split(/\s+/)

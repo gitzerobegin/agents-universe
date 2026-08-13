@@ -46,7 +46,14 @@ async def save_session(redis: Redis, session_id: str, data: dict[str, Any], ttl:
 
 async def get_session(redis: Redis, session_id: str) -> dict[str, Any] | None:
     raw = await redis.get(f"session:{session_id}")
-    return json.loads(raw) if raw else None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        # Corrupted/half-written session value (external tooling, Redis admin)
+        # must read as "no session" (401), not crash the request with a 500.
+        return None
 
 
 async def renew_session_ttl(redis: Redis, session_id: str, ttl: int) -> None:

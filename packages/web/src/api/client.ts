@@ -13,6 +13,21 @@ export class ApiError extends Error {
   }
 }
 
+// the router guard checks /api/me only once per load, so a session
+// expiring mid-use (24h TTL, server-side logout) left every apiFetch failing
+// with the user stranded on a dead session. Route 401s to the SSO login —
+// but never for /api/me itself, which reports the auth state and must not
+// bounce (login page calls it to decide whether to show the login form).
+// Exact match only: startsWith('/api/me') also exempted /api/media/* from
+// the login redirect.
+let redirectingToLogin = false
+
+function redirectToLogin(): void {
+  if (redirectingToLogin) return
+  redirectingToLogin = true
+  window.location.href = withApi('/auth/login')
+}
+
 export async function apiFetch<T>(url: string, options?: RequestInit, expectedStatus?: number): Promise<T> {
   const headers: Record<string, string> = { ...options?.headers as Record<string, string> }
   if (options?.body && !(options.body instanceof FormData)
@@ -37,6 +52,9 @@ export async function apiFetch<T>(url: string, options?: RequestInit, expectedSt
       : typeof source?.message === 'string'
         ? source.message
         : `${res.status} ${res.statusText}`
+    if (res.status === 401 && url !== '/api/me') {
+      redirectToLogin()
+    }
     throw new ApiError(
       res.status,
       message,

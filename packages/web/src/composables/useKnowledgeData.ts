@@ -10,11 +10,16 @@ export function useKnowledgeData(projectId: Ref<string | undefined>) {
   async function load(id: string) {
     controller?.abort()
     controller = new AbortController()
+    const signal = controller.signal
     try {
       const [items, completeness] = await Promise.all([
-        knowledgeApi.getItems(id),
-        knowledgeApi.getCompleteness(id),
+        knowledgeApi.getItems(id, false, signal),
+        knowledgeApi.getCompleteness(id, signal),
       ])
+      // The abort can arrive between the fetch resolving and this write —
+      // a stale response for a previous project must not overwrite the
+      // current project's data.
+      if (signal.aborted) return
       store.setItems(items)
       store.setCompleteness(completeness)
     } catch (e) {

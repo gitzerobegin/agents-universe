@@ -29,8 +29,8 @@ const runningTools = computed(() =>
   convStore.activeToolCalls.filter((tc) => tc.status === 'running'),
 )
 
-const runningTask = computed(() =>
-  convStore.tasks.find((t) => t.status === 'running'),
+const runningTasks = computed(() =>
+  convStore.tasks.filter((t) => t.status === 'running'),
 )
 
 const hasPendingPrompt = computed(() => convStore.pendingPrompts.length > 0)
@@ -50,17 +50,20 @@ const statusText = computed(() => {
 })
 
 const stepInfo = computed(() => {
+  if (runningTasks.value.length > 1) {
+    return `${runningTasks.value.length} 个任务并行运行中`
+  }
   const tool = runningTools.value[0]
   if (tool?.currentStep) {
-    const next = tool.nextStep ? ` → ${tool.nextStep}` : ''
+    const next = tool.nextStep ? ` -> ${tool.nextStep}` : ''
     return `${tool.currentStep}${next}`
   }
-  const task = runningTask.value
+  const task = runningTasks.value[0]
   if (task?.currentStep) {
     const progress = task.progressTotal
       ? ` (${task.progressCompleted ?? 0}/${task.progressTotal})`
       : ''
-    const next = task.nextStep ? ` → 下一步: ${task.nextStep}` : ''
+    const next = task.nextStep ? ` -> 下一步: ${task.nextStep}` : ''
     return `${task.currentStep}${progress}${next}`
   }
   return null

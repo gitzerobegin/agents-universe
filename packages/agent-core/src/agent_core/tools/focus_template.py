@@ -52,13 +52,25 @@ class FocusTemplateTool(Tool):
 
     async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         image_path = params["image_path"]
-        count = min(max(params.get("count", 2), 1), 4)
+        # LLMs routinely pass integer params as strings — a bare
+        # min(max("3", 1), 4) raised TypeError. Clamp like api_request/shell.
+        try:
+            count = int(params.get("count", 2))
+        except (TypeError, ValueError):
+            count = 2
+        count = min(max(count, 1), 4)
         units = params.get("units", "pixel")
         title = params.get("title", "")
         subtitle = params.get("subtitle", "")
 
-        if not Path(image_path).is_absolute():
-            image_path = str(Path(context.project_fs_path) / image_path)
+        base = Path(context.project_fs_path).resolve()
+        candidate = Path(image_path)
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        candidate = candidate.resolve()
+        if not candidate.is_relative_to(base):
+            return {"error": f"Access denied: path {image_path!r} is outside project scope"}
+        image_path = str(candidate)
 
         if not Path(image_path).exists():
             return {"error": f"Image not found: {image_path}"}

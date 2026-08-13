@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,14 +25,36 @@ router = APIRouter(prefix="/api/projects/{project_id}")
 
 
 class PersonalMemoryCreate(BaseModel):
-    content: str
-    tags: list[str] | None = None
-    scope: str = "project"  # "project" | "global"
+    # Caps mirror the Unicode(4000) content column — MSSQL raises DataError
+    # (500) on overflow while SQLite silently accepts .
+    content: str = Field(max_length=4000)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    # free-form str accepted arbitrary values ("Project", "GLOBAL",
+    # typo'd scopes) which all silently fell through to project-scoped
+    # storage via the `== "global"` check — bound to the two real scopes.
+    scope: Literal["project", "global"] = "project"
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags_serialized_length(cls, v: list[str] | None) -> list[str] | None:
+        # max_length only bounds the list COUNT — a single huge tag
+        # still overflows the Unicode(500) JSON column on MSSQL. Bound the
+        # serialized form the DB actually stores.
+        if v and len(json.dumps(v, ensure_ascii=False)) > 500:
+            raise ValueError("tags too large when serialized (max 500 chars total)")
+        return v
 
 
 class PersonalMemoryUpdate(BaseModel):
-    content: str | None = None
-    tags: list[str] | None = None
+    content: str | None = Field(default=None, max_length=4000)
+    tags: list[str] | None = Field(default=None, max_length=20)
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags_serialized_length(cls, v: list[str] | None) -> list[str] | None:
+        if v and len(json.dumps(v, ensure_ascii=False)) > 500:
+            raise ValueError("tags too large when serialized (max 500 chars total)")
+        return v
 
 
 # ---------------------------------------------------------------------------
@@ -49,7 +72,8 @@ async def list_personal_memories(
     current_user: UserInfo = Depends(get_current_user),
     project: Project = Depends(authorize_project),
 ):
-    limit = min(limit, 100)
+    limit = max(1, min(limit, 100))
+    offset = max(0, offset)
     query = (
         select(PersonalMemory)
         .where(
@@ -60,7 +84,11 @@ async def list_personal_memories(
         .order_by(PersonalMemory.created_at.desc())
     )
     if tag:
-        query = query.where(PersonalMemory.tags.contains(f'"{tag}"'))
+        # The tags column stores a JSON array string; contains() compiles to
+        # LIKE '%"tag"%'. Escape LIKE wildcards so a tag like "100%" or
+        # "a_b" matches literally instead of as a pattern.
+        escaped = tag.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+        query = query.where(PersonalMemory.tags.contains(f'"{escaped}"', escape="\\"))
     query = query.offset(offset).limit(limit)
 
     result = await db.execute(query)
@@ -178,7 +206,8 @@ async def list_episodic_memories(
     current_user: UserInfo = Depends(get_current_user),
     project: Project = Depends(authorize_project),
 ):
-    limit = min(limit, 50)
+    limit = max(1, min(limit, 50))
+    offset = max(0, offset)
     query = (
         select(EpisodicMemory)
         .where(

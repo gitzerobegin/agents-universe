@@ -12,7 +12,7 @@ export const mediaApi = {
     const form = new FormData()
     form.append('file', file)
     return apiFetch<AttachmentRecord>(
-      `/api/media/${projectId}/${conversationId}`,
+      `/api/media/${encodeURIComponent(projectId)}/${encodeURIComponent(conversationId)}`,
       { method: 'POST', body: form, signal },
     )
   },

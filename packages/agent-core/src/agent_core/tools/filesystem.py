@@ -11,6 +11,11 @@ from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
 
+# Byte caps : reading feeds the LLM context directly (2MB is
+# already huge there); writing is capped to bound disk usage.
+_MAX_READ_BYTES = 2_000_000
+_MAX_WRITE_BYTES = 5_000_000
+
 
 def _normalize_rel_path(rel_path: str, project_fs_path: str) -> str:
     """Strip erroneous absolute or project-prefixed paths to workspace-relative form.
@@ -55,6 +60,10 @@ def _normalize_rel_path(rel_path: str, project_fs_path: str) -> str:
 
 def _read_file(target: Path, rel_path: str) -> dict[str, Any]:
     try:
+        # Byte cap before reading: a huge file would OOM and blow up the LLM
+        # context (mirrors api_request's 5MB cap.
+        if target.stat().st_size > _MAX_READ_BYTES:
+            return {"error": f"Cannot read {rel_path}: file too large ({target.stat().st_size} bytes > {_MAX_READ_BYTES})"}
         content = target.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         _log.warning("filesystem read_file: not UTF-8: %s", rel_path)
@@ -208,6 +217,8 @@ class FilesystemTool(Tool):
             media_parts = _media_parts(rel_path)
             store_data = _upload_store_lookup(media_parts, context) if media_parts else None
             if store_data is not None:
+                if len(store_data) > _MAX_READ_BYTES:
+                    return {"error": f"Cannot read {rel_path}: file too large ({len(store_data)} bytes > {_MAX_READ_BYTES})"}
                 try:
                     content = store_data.decode("utf-8")
                 except UnicodeDecodeError:
@@ -226,6 +237,8 @@ class FilesystemTool(Tool):
 
         elif operation == "write_file":
             content = params.get("content", "")
+            if len(content.encode("utf-8")) > _MAX_WRITE_BYTES:
+                return {"error": f"Cannot write {rel_path}: content too large ({len(content)} chars > {_MAX_WRITE_BYTES} bytes)"}
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
                 target.write_text(content, encoding="utf-8")
@@ -268,7 +281,12 @@ class FilesystemTool(Tool):
         elif operation == "delete_file":
             if not target.exists():
                 return {"error": f"File not found: {rel_path}"}
-            target.unlink()
+            if target.is_dir():
+                return {"error": f"Not a file: {rel_path}"}
+            try:
+                target.unlink()
+            except OSError as e:
+                return {"error": f"Failed to delete {rel_path}: {e.strerror or e}"}
             return {"success": True, "deleted": rel_path}
 
         elif operation == "create_dir":

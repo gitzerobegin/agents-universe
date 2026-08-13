@@ -142,6 +142,7 @@
 
         <!-- Integrations -->
         <div v-else-if="activeTab === 'integrations'" class="token-section">
+          <p class="token-section-hint">「用户密钥」跨项目；「项目密钥」由智能体保存，仅当前项目生效</p>
           <!-- User-configured integration rows -->
           <div
             v-for="svc in configuredIntegrations"
@@ -154,11 +155,14 @@
                 <span class="token-service-label">{{ svc.label }}</span>
                 <span class="token-service-sub">{{ svc.description }}</span>
               </div>
-              <span v-if="savedKeys[svc.key]" class="token-hint-badge">{{ savedKeys[svc.key] }}</span>
+              <span v-if="savedKeys[svc.key] || projectSecretByKey[svc.key]?.key_hint" class="token-hint-badge">{{ savedKeys[svc.key] || projectSecretByKey[svc.key]?.key_hint }}</span>
+              <span v-if="integrationScopes[svc.key] === 'user' || integrationScopes[svc.key] === 'both'" class="scope-badge user-scope">用户密钥</span>
+              <span v-if="integrationScopes[svc.key] === 'project' || integrationScopes[svc.key] === 'both'" class="scope-badge project-scope">项目密钥</span>
             </div>
 
             <div class="token-edit-block">
               <input
+                v-if="integrationScopes[svc.key] !== 'project'"
                 v-model="formValues[svc.key + ':base_url']"
                 class="input"
                 type="text"
@@ -168,14 +172,14 @@
                 v-model="formValues[svc.key]"
                 class="input"
                 :type="svc.sensitive === false ? 'text' : 'password'"
-                :placeholder="savedKeys[svc.key] ? '已配置，留空保持不变' : svc.placeholder"
+                :placeholder="savedKeys[svc.key] || projectSecretByKey[svc.key] ? '已配置，留空保持不变' : svc.placeholder"
               />
               <div v-if="svc.extraFields" v-for="field in svc.extraFields" :key="field.key" class="token-url-row">
                 <input
                   v-model="formValues[field.key]"
                   class="input token-url-input"
                   :type="field.sensitive === false ? 'text' : 'password'"
-                  :placeholder="savedKeys[field.key] ? '已配置' : field.placeholder"
+                  :placeholder="savedKeys[field.key] || projectSecretByKey[field.key] ? '已配置' : field.placeholder"
                 />
                 <span class="token-url-hint">{{ field.label }}</span>
               </div>
@@ -254,6 +258,40 @@
               + 添加集成
             </button>
           </div>
+
+          <!-- MCP servers -->
+          <div class="token-section mcp-section">
+            <div class="token-section-title">
+              <Zap :size="14" class="token-section-icon" />
+              <span>MCP 服务器</span>
+            </div>
+            <p class="token-section-hint">
+              由项目知识库 <code>integrations/mcp-servers.md</code> 定义，可配置多个；智能体声明
+              <code>mcp</code> 或 <code>mcp:&lt;slug&gt;</code> 后自动接入
+            </p>
+            <div v-if="mcpLoading" class="token-empty-state">加载中...</div>
+            <div v-else-if="!mcpServers.length" class="token-empty-state">未配置 MCP 服务器</div>
+            <ul v-else class="mcp-list">
+              <li v-for="s in mcpServers" :key="s.slug" class="mcp-item">
+                <div class="mcp-item-main">
+                  <span class="mcp-name">{{ s.name }}</span>
+                  <span class="mcp-slug">{{ s.slug }}</span>
+                </div>
+                <div class="mcp-item-meta">
+                  <span v-if="s.url" class="mcp-url" :title="s.url">{{ s.url }}</span>
+                  <span class="mcp-status" :class="s.enabled ? 'on' : 'off'">{{ s.enabled ? '已启用' : '已停用' }}</span>
+                  <span
+                    v-if="s.auth_type && s.auth_type !== 'none'"
+                    class="mcp-auth"
+                    :class="s.has_secret ? 'ok' : 'warn'"
+                    :title="s.secret_ref ? `密钥键: ${s.secret_ref}` : ''"
+                  >
+                    {{ s.has_secret ? '密钥已配置' : '密钥未配置' }}
+                  </span>
+                </div>
+              </li>
+            </ul>
+          </div>
         </div>
       </div>
     </div>
@@ -265,10 +303,14 @@ import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { KeyRound, X, Cpu, Zap, Cloud, GitBranch, BookOpen, Globe, Sparkles } from 'lucide-vue-next'
 import { apiFetch } from '@/api/client'
 import { modelConfigsApi } from '@/api/modelConfigs'
+import { createProjectSecret, deleteProjectSecret, listProjectSecrets, updateProjectSecret } from '@/api/projectSecrets'
 import { useAgentStore } from '@/stores/agent'
+import { useProjectStore } from '@/stores/project'
+import type { ProjectSecret } from '@/types'
 
 const emit = defineEmits<{ close: [] }>()
 const agentStore = useAgentStore()
+const projectStore = useProjectStore()
 
 const activeTab = ref<'llm' | 'integrations'>('llm')
 const tabs = [
@@ -449,7 +491,31 @@ const integrationDefaults = reactive<Record<string, string>>({})
 const savedKeys = reactive<Record<string, string>>({})
 const savedBaseUrls = reactive<Record<string, string | null>>({})
 
-/** Services the user has configured (has a saved token) */
+/**
+ * Project-scoped secrets (agent-configured) by exact service_key, e.g.
+ * { secret_id, key_hint } for "git". The integrations tab shows these too.
+ */
+const projectSecretByKey = reactive<Record<string, { secret_id: string; key_hint: string | null }>>({})
+
+/** Where each integration currently lives: 'user' | 'project' | 'both'. */
+const integrationScopes = reactive<Record<string, 'user' | 'project' | 'both'>>({})
+
+interface McpServerInfo {
+  slug: string
+  name: string
+  url: string | null
+  transport: string
+  enabled: boolean
+  auth_type: string
+  secret_ref: string | null
+  has_secret: boolean
+  tool_allowlist: string[]
+  tool_denylist: string[]
+}
+const mcpServers = ref<McpServerInfo[]>([])
+const mcpLoading = ref(false)
+
+/** Services the user has configured (user_tokens and/or project_secrets) */
 const configuredIntegrationKeys = ref<Set<string>>(new Set())
 
 const configuredIntegrations = computed(() =>
@@ -472,8 +538,31 @@ async function loadIntegrationDefaults() {
 async function loadIntegrationTokens() {
   try {
     const data = await apiFetch<Array<{ service_key: string; key_hint: string; base_url: string | null }>>('/api/tokens')
+    // Project-scoped secrets (agent-configured integrations) — shown alongside user tokens.
+    let projectSecrets: ProjectSecret[] = []
+    const projectId = projectStore.currentProject?.project_id
+    if (projectId) {
+      try { projectSecrets = await listProjectSecrets(projectId) } catch { /* ignore */ }
+    }
+    const projectByKey = new Map<string, ProjectSecret>()
+    for (const s of projectSecrets) {
+      if (s.environment) continue  // env-scoped keys (kong:dev) are not integrations
+      projectByKey.set(s.service_key, s)
+    }
+
     const llmProviders = ['anthropic', 'openai', 'azure_openai', 'google_gemini']
     const configured = new Set<string>()
+    for (const k of Object.keys(projectSecretByKey)) delete projectSecretByKey[k]
+    for (const k of Object.keys(integrationScopes)) delete integrationScopes[k]
+    // Drop stale hints from earlier sessions (e.g. token deleted elsewhere)
+    // so scope detection reflects the current DB state.
+    const freshKeys = new Set(data.map(t => t.service_key))
+    for (const k of Object.keys(savedKeys)) {
+      if (!freshKeys.has(k)) delete savedKeys[k]
+    }
+    for (const k of Object.keys(savedBaseUrls)) {
+      if (!freshKeys.has(k)) delete savedBaseUrls[k]
+    }
     for (const t of data) {
       if (llmProviders.includes(t.service_key.split(':')[0])) continue
       savedKeys[t.service_key] = t.key_hint
@@ -483,6 +572,23 @@ async function loadIntegrationTokens() {
       if (integrationServices.some(s => s.key === parentKey)) {
         configured.add(parentKey)
       }
+    }
+    // Project-scoped integrations: main key + extra fields map back to the service.
+    for (const svc of integrationServices) {
+      const main = projectByKey.get(svc.key)
+      if (main) {
+        configured.add(svc.key)
+        projectSecretByKey[svc.key] = { secret_id: main.secret_id, key_hint: main.key_hint }
+      }
+      for (const field of svc.extraFields ?? []) {
+        const pf = projectByKey.get(field.key)
+        if (pf) projectSecretByKey[field.key] = { secret_id: pf.secret_id, key_hint: pf.key_hint }
+      }
+    }
+    for (const key of configured) {
+      const hasUser = savedKeys[key] !== undefined
+      const hasProject = !!projectSecretByKey[key]
+      integrationScopes[key] = hasUser && hasProject ? 'both' : hasUser ? 'user' : 'project'
     }
     configuredIntegrationKeys.value = configured
     // Pre-fill base_url form values from saved data
@@ -494,38 +600,86 @@ async function loadIntegrationTokens() {
   } catch { /* ignore */ }
 }
 
+async function loadMcpServers() {
+  const projectId = projectStore.currentProject?.project_id
+  if (!projectId) {
+    mcpServers.value = []
+    return
+  }
+  mcpLoading.value = true
+  try {
+    mcpServers.value = await apiFetch<McpServerInfo[]>(`/api/projects/${projectId}/mcp-servers`)
+  } catch {
+    mcpServers.value = []
+  } finally {
+    mcpLoading.value = false
+  }
+}
+
 async function saveIntegration(svc: IntegrationService) {
   saving.value = svc.key
   delete messages[svc.key]
   try {
+    const projectId = projectStore.currentProject?.project_id
+    const scope = integrationScopes[svc.key]
+    // user scope (user | both) writes user_tokens; project scope (project | both) writes project_secrets
+    const toUser = scope !== 'project'
+    const toProject = scope !== 'user' && !!projectId && !!projectSecretByKey[svc.key]
     const baseUrlVal = formValues[svc.key + ':base_url'] ?? ''
-    // Save token value (or keep existing if empty)
-    if (formValues[svc.key]) {
-      const res = await apiFetch<{ key_hint: string }>(`/api/tokens/${svc.key}`, {
-        method: 'PUT',
-        body: JSON.stringify({ value: formValues[svc.key], base_url: baseUrlVal || null }),
-      })
-      savedKeys[svc.key] = res.key_hint
-      formValues[svc.key] = ''
-    } else {
-      // Update base_url only, keep existing token
-      await apiFetch(`/api/tokens/${svc.key}`, {
-        method: 'PUT',
-        body: JSON.stringify({ base_url: baseUrlVal || null }),
-      })
+    // Snapshot the value first: the user branch clears the input below, and
+    // the project branch must still see what was typed .
+    const tokenVal = formValues[svc.key] ?? ''
+    if (toUser) {
+      // Save token value (or keep existing if empty)
+      if (tokenVal) {
+        const res = await apiFetch<{ key_hint: string }>(`/api/tokens/${svc.key}`, {
+          method: 'PUT',
+          body: JSON.stringify({ value: tokenVal, base_url: baseUrlVal || null }),
+        })
+        savedKeys[svc.key] = res.key_hint
+        formValues[svc.key] = ''
+      } else {
+        // Update base_url only, keep existing token
+        await apiFetch(`/api/tokens/${svc.key}`, {
+          method: 'PUT',
+          body: JSON.stringify({ base_url: baseUrlVal || null }),
+        })
+      }
+      savedBaseUrls[svc.key] = baseUrlVal || null
     }
-    savedBaseUrls[svc.key] = baseUrlVal || null
-    // Save extra fields (e.g. jira:email)
+    // Project-scoped copy of the value, when the integration also lives there.
+    // this used formValues[svc.key], which the user branch above
+    // just cleared — on 'both' scope the project secret was overwritten with
+    // an empty string. Use the snapshot taken before the user branch ran.
+    if (toProject && tokenVal) {
+      const res = await updateProjectSecret(projectId!, projectSecretByKey[svc.key].secret_id, {
+        value: tokenVal,
+      })
+      projectSecretByKey[svc.key].key_hint = res.key_hint
+      formValues[svc.key] = ''
+    }
+    // Save extra fields (e.g. jira:email) into the same scopes as the parent
     if (svc.extraFields) {
       for (const field of svc.extraFields) {
-        if (formValues[field.key]) {
+        if (!formValues[field.key]) continue
+        if (toUser) {
           const res = await apiFetch<{ key_hint: string }>(`/api/tokens/${field.key}`, {
             method: 'PUT',
             body: JSON.stringify({ value: formValues[field.key] }),
           })
           savedKeys[field.key] = res.key_hint
-          formValues[field.key] = ''
         }
+        if (toProject) {
+          const existing = projectSecretByKey[field.key]
+          if (existing) {
+            const res = await updateProjectSecret(projectId!, existing.secret_id, { value: formValues[field.key] })
+            existing.key_hint = res.key_hint
+          } else {
+            const res = await createProjectSecret(projectId!, { service_key: field.key, value: formValues[field.key] })
+            projectSecretByKey[field.key] = { secret_id: res.secret_id, key_hint: res.key_hint }
+          }
+        }
+        formValues[field.key] = ''
       }
     }
     messages[svc.key] = { ok: true, text: '已保存' }
@@ -541,14 +695,25 @@ async function testService(key: string) {
   delete messages[key]
   try {
     const svc = integrationServices.find(s => s.key === key)
+    const scope = integrationScopes[key]
     if (svc && formValues[svc.key]) {
       await saveIntegration(svc)
       if (messages[svc.key] && !messages[svc.key].ok) return
-    } else if (!savedKeys[key]) {
+    } else if (scope !== 'project' && !savedKeys[key]) {
       messages[key] = { ok: false, text: '请先填写并保存 Token' }
       return
     }
-    const res = await apiFetch<{ ok: boolean; error?: string }>(`/api/tokens/${key}/test`, { method: 'POST' })
+    const projectId = projectStore.currentProject?.project_id
+    const projectSecret = projectSecretByKey[key]
+    let res: { ok: boolean; error?: string }
+    if (scope === 'project' && projectSecret && projectId) {
+      res = await apiFetch<{ ok: boolean; error?: string }>(
+        `/api/projects/${projectId}/secrets/${projectSecret.secret_id}/test`,
+        { method: 'POST' }
+      )
+    } else {
+      res = await apiFetch<{ ok: boolean; error?: string }>(`/api/tokens/${key}/test`, { method: 'POST' })
+    }
     messages[key] = res.ok
       ? { ok: true, text: '连接成功' }
       : { ok: false, text: res.error || '连接失败' }
@@ -563,13 +728,30 @@ async function deleteIntegration(key: string) {
   saving.value = key
   delete messages[key]
   try {
-    // Delete the main token and any extra field tokens
-    await apiFetch(`/api/tokens/${key}`, { method: 'DELETE' })
+    const projectId = projectStore.currentProject?.project_id
+    const scope = integrationScopes[key]
     const svc = integrationServices.find(s => s.key === key)
-    if (svc?.extraFields) {
-      for (const field of svc.extraFields) {
-        if (savedKeys[field.key]) {
-          await apiFetch(`/api/tokens/${field.key}`, { method: 'DELETE' }).catch(() => {})
+    // Delete the user token(s) when the integration lives there
+    if (scope !== 'project') {
+      await apiFetch(`/api/tokens/${key}`, { method: 'DELETE' })
+      if (svc?.extraFields) {
+        for (const field of svc.extraFields) {
+          if (savedKeys[field.key]) {
+            await apiFetch(`/api/tokens/${field.key}`, { method: 'DELETE' }).catch(() => {})
+          }
+        }
+      }
+    }
+    // Delete the project secret(s) when the integration lives there
+    if (scope !== 'user' && projectId) {
+      const main = projectSecretByKey[key]
+      if (main) {
+        await deleteProjectSecret(projectId, main.secret_id)
+      }
+      for (const field of svc?.extraFields ?? []) {
+        const pf = projectSecretByKey[field.key]
+        if (pf) {
+          await deleteProjectSecret(projectId, pf.secret_id).catch(() => {})
         }
       }
     }
@@ -578,10 +760,13 @@ async function deleteIntegration(key: string) {
     delete savedBaseUrls[key]
     delete formValues[key]
     delete formValues[key + ':base_url']
+    delete projectSecretByKey[key]
+    delete integrationScopes[key]
     if (svc?.extraFields) {
       for (const field of svc.extraFields) {
         delete savedKeys[field.key]
         delete formValues[field.key]
+        delete projectSecretByKey[field.key]
       }
     }
     configuredIntegrationKeys.value = new Set(
@@ -606,8 +791,14 @@ const newIntegrationService = computed(() =>
 
 function cancelAddIntegration() {
   showAddIntegrationForm.value = false
+  if (newIntegrationKey.value) {
+    // The form binds token and base_url to formValues[key] / [key + ':base_url']
+    // — the old literal '__new_integration_base_url__' key never existed, so
+    // the value stayed behind in memory and would pre-fill the next attempt.
+    delete formValues[newIntegrationKey.value]
+    delete formValues[newIntegrationKey.value + ':base_url']
+  }
   newIntegrationKey.value = ''
-  delete formValues['__new_integration_base_url__']
   delete messages['__new_integration__']
 }
 
@@ -638,6 +829,7 @@ async function addIntegration() {
       }
     }
     configuredIntegrationKeys.value = new Set([...configuredIntegrationKeys.value, key])
+    integrationScopes[key] = 'user'  // new integrations always go to user_tokens
     // Reset add form
     formValues[key] = ''
     delete formValues[key + ':base_url']
@@ -686,6 +878,7 @@ onMounted(async () => {
   initEditForms()
   loadIntegrationDefaults()
   loadIntegrationTokens()
+  loadMcpServers()
   document.addEventListener('keydown', onKeydown)
 })
 onUnmounted(() => document.removeEventListener('keydown', onKeydown))
@@ -739,5 +932,111 @@ onUnmounted(() => document.removeEventListener('keydown', onKeydown))
 }
 .token-url-input {
   flex: 1;
+}
+.token-section-hint {
+  margin: 0 16px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.token-section-hint code {
+  font-size: 11px;
+  background: var(--bg-secondary, rgba(127, 127, 127, 0.15));
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+.scope-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.scope-badge.user-scope {
+  background: rgba(59, 130, 246, 0.15);
+  color: #60a5fa;
+}
+.scope-badge.project-scope {
+  background: rgba(16, 185, 129, 0.15);
+  color: #34d399;
+}
+.mcp-section {
+  margin-top: 4px;
+  padding-top: 12px;
+}
+.token-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.mcp-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.mcp-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.mcp-item:last-child {
+  border-bottom: none;
+}
+.mcp-item-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mcp-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+.mcp-slug {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+.mcp-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mcp-url {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcp-status,
+.mcp-auth {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.mcp-status.on {
+  background: rgba(16, 185, 129, 0.15);
+  color: #34d399;
+}
+.mcp-status.off {
+  background: rgba(127, 127, 127, 0.15);
+  color: var(--text-muted);
+}
+.mcp-auth.ok {
+  background: rgba(16, 185, 129, 0.15);
+  color: #34d399;
+}
+.mcp-auth.warn {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fbbf24;
 }
 </style>
