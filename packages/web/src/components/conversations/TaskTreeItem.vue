@@ -2,14 +2,14 @@
   <div class="task-tree-item" :class="'task-' + task.status">
     <div class="task-header">
       <span class="task-status-icon" :class="'status-' + task.status" />
-      <span class="task-title">{{ task.title }}</span>
+      <span class="task-title" :title="task.title">{{ task.title }}</span>
       <span v-if="task.modelTier" class="task-tier-badge">{{ task.modelTier }}</span>
       <span v-if="progressText" class="task-progress">{{ progressText }}</span>
     </div>
     <div v-if="task.status === 'running' && task.currentStep" class="task-step-info">
-      <span class="current-step">{{ task.currentStep }}</span>
+      <span class="current-step" :title="task.currentStep">{{ task.currentStep }}</span>
       <span v-if="task.nextStep" class="step-arrow">→</span>
-      <span v-if="task.nextStep" class="next-step">{{ task.nextStep }}</span>
+      <span v-if="task.nextStep" class="next-step" :title="task.nextStep">{{ task.nextStep }}</span>
     </div>
     <div v-if="showProgressBar" class="task-progress-track">
       <div class="task-progress-fill" :style="{ width: progressBarWidth }" />

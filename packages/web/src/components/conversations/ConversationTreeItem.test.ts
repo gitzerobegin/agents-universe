@@ -140,6 +140,9 @@ describe('ConversationTreeItem', () => {
     expect(items).toHaveLength(2)
     expect(items[0].text()).toContain('调研需求')
     expect(items[1].text()).toContain('写测试')
+    // 截断的标题/步骤带 title 悬停提示，可显示完整内容
+    expect(items[0].find('.task-title').attributes('title')).toBe('调研需求')
+    expect(items[1].find('.current-step').attributes('title')).toBe('写测试')
   })
 
   it('renders status icon classes per task state', () => {
