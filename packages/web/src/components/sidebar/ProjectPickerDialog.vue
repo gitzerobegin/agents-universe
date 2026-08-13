@@ -49,10 +49,10 @@
               <Star :size="14" />
             </button>
             <button
-              v-if="project.can_delete"
               class="picker-delete-btn"
+              :class="{ 'picker-delete-btn--hidden': !project.can_delete }"
               title="永久删除项目"
-              @click.stop="openDeleteDialog(project)"
+              @click.stop="project.can_delete && openDeleteDialog(project)"
             >
               <Trash2 :size="14" />
             </button>
