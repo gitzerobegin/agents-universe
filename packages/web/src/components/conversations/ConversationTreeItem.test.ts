@@ -142,6 +142,30 @@ describe('ConversationTreeItem', () => {
     expect(items[1].text()).toContain('写测试')
   })
 
+  it('renders status icon classes per task state', () => {
+    const tasks: AgentTask[] = [
+      { id: 't1', title: '调研需求', status: 'pending' },
+      { id: 't2', title: '编写代码', status: 'completed' },
+      { id: 't3', title: '写测试', status: 'running' },
+      { id: 't4', title: '发布', status: 'failed' },
+      { id: 't5', title: '跳过', status: 'skipped' },
+    ]
+    const wrapper = mount(ConversationTreeItem, {
+      props: {
+        conversation: makeConv(),
+        isActive: false,
+        isExpanded: true,
+        isStreaming: false,
+        tasks,
+      },
+    })
+    expect(wrapper.findAll('.status-pending')).toHaveLength(1)
+    expect(wrapper.findAll('.status-completed')).toHaveLength(1)
+    expect(wrapper.findAll('.status-running')).toHaveLength(1)
+    expect(wrapper.findAll('.status-failed')).toHaveLength(1)
+    expect(wrapper.findAll('.status-skipped')).toHaveLength(1)
+  })
+
   it('shows empty placeholder when expanded without tasks', () => {
     const wrapper = mount(ConversationTreeItem, {
       props: {
