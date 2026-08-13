@@ -862,9 +862,12 @@ async def _handle_message(
             # Set by the stream_end persist below; the handler tail waits on it
             # after a drain timeout so event_db isn't closed under the persist.
             _persist_guard: asyncio.Task | None = None
+            # task_ids that received a terminal event (completed/failed/skipped)
+            # this turn — the stale-task reconcile must never flip those rows.
+            _terminal_task_ids: set[str] = set()
 
             async def forward_events():
-                nonlocal _persist_guard
+                nonlocal _persist_guard, _terminal_task_ids
                 _text_buf: str = ""
                 _tool_calls_buf: list[dict] = []
                 _images_buf: list[dict] = []
@@ -897,7 +900,10 @@ async def _handle_message(
                         elif event.type == "tool_call_end":
                             call_id = event.data.get("call_id")
                             output = event.data.get("output", {})
-                            tc_status = event.data.get("status") or ("error" if isinstance(output, dict) and "error" in output else "done")
+                            # Truthy check on the error value, matching the
+                            # frontend (output.error): an output with a null/
+                            # empty error key is not a failure.
+                            tc_status = event.data.get("status") or ("error" if isinstance(output, dict) and output.get("error") else "done")
                             matched = False
                             for tc in _tool_calls_buf:
                                 if tc["call_id"] == call_id:
@@ -982,24 +988,10 @@ async def _handle_message(
                                 event_db, conversation_id, event.type,
                                 event.data.get("task_id"), event.data,
                             )
-                        elif event.type == "task_completed":
-                            await _update_task_status(
-                                event_db, conversation_id, event.data.get("task_id", ""), "completed",
-                                result_summary=event.data.get("summary", "")
-                            )
-                            await _persist_task_event(
-                                event_db, conversation_id, event.type,
-                                event.data.get("task_id"), event.data,
-                            )
-                        elif event.type == "task_failed":
-                            await _update_task_status(
-                                event_db, conversation_id, event.data.get("task_id", ""), "failed",
-                                error_message=event.data.get("error", "")
-                            )
-                            await _persist_task_event(
-                                event_db, conversation_id, event.type,
-                                event.data.get("task_id"), event.data,
-                            )
+                        elif event.type in ("task_completed", "task_failed", "task_skipped"):
+                            await _persist_terminal_task_event(event_db, conversation_id, event)
+                            if event.data.get("task_id"):
+                                _terminal_task_ids.add(event.data.get("task_id"))
                     except asyncio.CancelledError:
                         # CancelledError is a BaseException — it must be surfaced
                         # (the previous silent catchless unwind dropped the
@@ -1061,38 +1053,10 @@ async def _handle_message(
                 await manager.send(conversation_id, {"type": "error", "message": error_message, "stream_message_id": err_msg_id})
                 await manager.send(conversation_id, {"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
 
-            # Abort or crash leaves task_plan rows stuck at pending/running:
-            # agent-core's abort paths never emit a terminal event for the
-            # remaining tasks, and CancelledError often bypasses them entirely
-            # — those rows would block project deletion forever
-            # (PROJECT_HAS_RUNNING_WORK). The turn has truly ended here, so
-            # reconcile any such rows. Idempotent: completed/failed rows and
-            # the next turn's fresh rows are never touched.
-            try:
-                from sqlalchemy import update as _sa_update
-                from api.models.conversation import AgentTask as _AgentTaskM
-
-                _stale = await event_db.execute(
-                    _sa_update(_AgentTaskM)
-                    .where(
-                        _AgentTaskM.conversation_id == conversation_id,
-                        _AgentTaskM.status.in_(("pending", "running")),
-                    )
-                    .values(
-                        status="failed",
-                        error_message=("Turn aborted" if _aborted else "Agent execution ended without task completion"),
-                        completed_at=datetime.now(timezone.utc),
-                    )
-                )
-                if _stale.rowcount:
-                    await event_db.commit()
-            except Exception:
-                _log.debug("Finalize stale tasks failed for %s", conversation_id, exc_info=True)
-
             # Agent is done and session.close() was called — forward_task will
             # see the None sentinel and exit naturally. Give it a short timeout.
             try:
-                await asyncio.wait_for(forward_task, timeout=5.0)
+                await asyncio.wait_for(forward_task, timeout=30.0)
             except asyncio.TimeoutError:
                 forward_task.cancel()
                 if _persist_guard is None:
@@ -1115,8 +1079,59 @@ async def _handle_message(
                             "Assistant message persist did not complete for %s — message may be lost",
                             conversation_id,
                         )
+                # The drain timed out: terminal task events still sitting in the
+                # queue would be swept to failed below — drain and persist them
+                # directly (bounded: queue ≤ maxsize, agent already finished).
+                while True:
+                    try:
+                        _ev = session._event_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if _ev is None:
+                        break
+                    if _ev.type in ("task_completed", "task_failed", "task_skipped"):
+                        try:
+                            await _persist_terminal_task_event(event_db, conversation_id, _ev)
+                        except Exception:
+                            _log.warning(
+                                "Failed to persist drained terminal event %s for %s",
+                                _ev.type, conversation_id, exc_info=True,
+                            )
             except Exception:
                 _log.debug("forward_task cleanup exception for %s", conversation_id, exc_info=True)
+
+            # Abort or crash leaves task_plan rows stuck at pending/running:
+            # agent-core's abort paths never emit a terminal event for the
+            # remaining tasks, and CancelledError often bypasses them entirely
+            # — those rows would block project deletion forever
+            # (PROJECT_HAS_RUNNING_WORK). The turn has truly ended here and
+            # forward_events has drained every event, so reconcile any rows
+            # that STILL have no terminal status. Idempotent: terminal rows and
+            # the next turn's fresh rows are never touched. Aborted turns
+            # become skipped (the work never ran — grey, not red); only
+            # genuinely failed turns mark leftovers failed.
+            try:
+                from sqlalchemy import update as _sa_update
+                from api.models.conversation import AgentTask as _AgentTaskM
+
+                _sweep = _sa_update(_AgentTaskM).where(
+                    _AgentTaskM.conversation_id == conversation_id,
+                    _AgentTaskM.status.in_(("pending", "running")),
+                )
+                if _terminal_task_ids:
+                    _sweep = _sweep.where(_AgentTaskM.task_id.notin_(_terminal_task_ids))
+                _abort = session.is_aborted()
+                _stale = await event_db.execute(
+                    _sweep.values(
+                        status=("skipped" if _abort else "failed"),
+                        error_message=("Turn aborted" if _abort else "Agent execution ended without task completion"),
+                        completed_at=datetime.now(timezone.utc),
+                    )
+                )
+                if _stale.rowcount:
+                    await event_db.commit()
+            except Exception:
+                _log.debug("Finalize stale tasks failed for %s", conversation_id, exc_info=True)
 
             await event_db.close()
             await tool_db.close()
@@ -1567,6 +1582,32 @@ async def _persist_task_event(db, conversation_id: str, event_type: str, task_id
     return eid, next_seq
 
 
+async def _persist_terminal_task_event(db, conversation_id: str, event) -> None:
+    """Persist a terminal task event (task_completed/task_failed/task_skipped)
+    to the AgentTask row + TaskEvent log.
+
+    Shared by forward_events and the post-drain-timeout drain so a task's
+    final status is written exactly once, whichever path wins.
+    """
+    task_id = event.data.get("task_id", "")
+    if event.type == "task_completed":
+        await _update_task_status(
+            db, conversation_id, task_id, "completed",
+            result_summary=event.data.get("summary", ""),
+        )
+    elif event.type == "task_failed":
+        await _update_task_status(
+            db, conversation_id, task_id, "failed",
+            error_message=event.data.get("error", ""),
+        )
+    elif event.type == "task_skipped":
+        await _update_task_status(
+            db, conversation_id, task_id, "skipped",
+            error_message=event.data.get("error", ""),
+        )
+    await _persist_task_event(db, conversation_id, event.type, task_id, event.data)
+
+
 async def _persist_tasks(db, conversation_id: str, tasks: list[dict]) -> None:
     """Bulk insert AgentTask rows on task_plan_created."""
     import json as _json
@@ -1655,7 +1696,7 @@ async def _update_task_status(
     values: dict = {"status": status}
     if status == "running":
         values["started_at"] = datetime.datetime.now(datetime.timezone.utc)
-    elif status in ("completed", "failed"):
+    elif status in ("completed", "failed", "skipped"):
         values["completed_at"] = datetime.datetime.now(datetime.timezone.utc)
     if result_summary is not None:
         values["result_summary"] = result_summary[:2000]

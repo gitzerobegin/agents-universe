@@ -73,7 +73,7 @@ def _make_agent() -> Agent:
 
     agent = Agent(
         config=config,
-        credentials={},
+        credentials={"cfg1": {"api_key": "test-key"}},
         tier_models={"cfg1": {"provider": "openai", "model": "test-model"}},
         skill_registry=MagicMock(),
         tool_context=tool_ctx,
@@ -217,12 +217,17 @@ async def test_failed_task_cascades_skip_to_dependents():
     # Only A should have been executed; B and C should be skipped
     assert executed == ["Task a"], f"Only 'a' should execute, got {executed}"
 
-    # Verify task_failed events for B and C (skipped) by their UUID ids
+    # Verify task_skipped events for B and C (cascade-skipped, never executed)
     title_to_id = _title_to_id(agent)
+    skipped_events = [(t, d) for t, d in session.events_emitted if t == "task_skipped"]
+    skipped_ids = {d.get("task_id") for _, d in skipped_events}
+    assert title_to_id["Task b"] in skipped_ids, f"B should be skipped (task_skipped), got ids: {skipped_ids}"
+    assert title_to_id["Task c"] in skipped_ids, f"C should be skipped (task_skipped), got ids: {skipped_ids}"
+    # Cascade-skip must not emit task_failed — skipped is not a failure
     failed_events = [(t, d) for t, d in session.events_emitted if t == "task_failed"]
     failed_ids = {d.get("task_id") for _, d in failed_events}
-    assert title_to_id["Task b"] in failed_ids, f"B should be skipped (task_failed), got ids: {failed_ids}"
-    assert title_to_id["Task c"] in failed_ids, f"C should be skipped (task_failed), got ids: {failed_ids}"
+    assert title_to_id["Task b"] not in failed_ids, f"B must not be task_failed, got ids: {failed_ids}"
+    assert title_to_id["Task c"] not in failed_ids, f"C must not be task_failed, got ids: {failed_ids}"
 
     # Verify skipped status in the plan
     statuses = _plan_statuses(agent)
@@ -309,6 +314,17 @@ async def test_abort_skips_remaining_tasks():
     # B and C should not be "running" after abort
     assert statuses["Task b"] != "running", f"B should not be running after abort, got {statuses}"
     assert statuses["Task c"] != "running", f"C should not be running after abort, got {statuses}"
+    # C was never dispatched (abort blocked it) — it must emit task_skipped,
+    # not task_failed, so the UI shows a grey skip instead of a red error
+    title_to_id = _title_to_id(agent)
+    skipped_events = [(t, d) for t, d in session.events_emitted if t == "task_skipped"]
+    skipped_c = [d for _, d in skipped_events if d.get("task_id") == title_to_id["Task c"]]
+    assert skipped_c, f"C should emit task_skipped after abort, got events: {skipped_events}"
+    assert skipped_c[0].get("error") == "Aborted", f"C's skip reason should be Aborted, got: {skipped_c}"
+    failed_events = [d for t, d in session.events_emitted if t == "task_failed"]
+    assert title_to_id["Task c"] not in {d.get("task_id") for d in failed_events}, (
+        f"C must not be task_failed after abort, got: {failed_events}"
+    )
 
 
 @pytest.mark.asyncio
@@ -438,6 +454,50 @@ async def test_partial_failure_independent_task_continues():
     )
 
 
+@pytest.mark.asyncio
+async def test_inflight_task_aborted_emits_task_skipped():
+    """Abort firing mid-task: the in-flight task emits task_skipped (not
+    completed/failed) and reports status 'skipped' — the UI must not show a
+    red error for work that was interrupted, not failed."""
+    agent = _make_agent()
+    session = _DrainingSession(conversation_id="c1", project_id="p1", user_id="u1")
+    session.start_drainer()
+
+    task = {
+        "id": "task-1",
+        "title": "Task a",
+        "tools_needed": [],
+        "depends_on": [],
+        "estimated_complexity": "low",
+    }
+    agent._task_plan = [dict(task)]
+
+    async def _run_loop(*args, **kwargs):
+        session.abort_event.set()
+        return "partial work output"
+
+    with patch.object(agent, "_run_task_loop", new=AsyncMock(side_effect=_run_loop)):
+        result = await agent._execute_single_task(
+            task,
+            provider=MagicMock(),
+            session=session,
+            messages=[],
+            tool_defs=[],
+            provider_key="cfg1",
+            plan_tool_id="call_plan",
+        )
+
+    await session.stop_drainer()
+
+    assert result["status"] == "skipped", f"Expected skipped, got {result}"
+    skipped = [d for t, d in session.events_emitted if t == "task_skipped"]
+    assert skipped and skipped[0]["task_id"] == "task-1", f"Expected task_skipped for task-1, got {skipped}"
+    assert skipped[0]["error"] == "Aborted", f"Skip reason should be Aborted, got: {skipped}"
+    emitted = [t for t, _ in session.events_emitted]
+    assert "task_completed" not in emitted, f"Aborted task must not emit task_completed: {emitted}"
+    assert "task_failed" not in emitted, f"Aborted task must not emit task_failed: {emitted}"
+
+
 # ---------------------------------------------------------------------------
 # ConversationSession.close() — queue-full drain keeps the stream content
 # ---------------------------------------------------------------------------
@@ -492,3 +552,52 @@ async def test_close_keeps_content_when_queue_holds_only_stream_events():
     assert drained[-1] is None
     assert drained[-2].type == "stream_end"
     assert all(e.type == "stream_delta" for e in drained[:-2])
+
+
+@pytest.mark.asyncio
+async def test_close_on_full_queue_keeps_terminal_task_events():
+    """Terminal task events (task_completed/task_skipped/task_failed) are the
+    only source of a task row's final status — the queue-full drain must keep
+    them alongside the stream content, or completed work would be swept to
+    failed by the handler's stale-task reconcile."""
+    session = ConversationSession(conversation_id="c", project_id="p", user_id="u")
+    queue = session._event_queue
+    # Fill the queue: UI-only events first, then terminal task + stream tail.
+    for i in range(queue.maxsize - 3):
+        queue.put_nowait(SessionEvent(type="token_update", data={"i": i}))
+    queue.put_nowait(SessionEvent(type="task_completed", data={"task_id": "t1", "summary": "done"}))
+    queue.put_nowait(SessionEvent(type="stream_delta", data={"delta": "hello "}))
+    queue.put_nowait(SessionEvent(type="stream_end", data={"message_id": "m1"}))
+    assert queue.full()
+
+    await session.close()
+
+    drained: list[SessionEvent] = []
+    while not queue.empty():
+        drained.append(queue.get_nowait())
+    assert drained[-1] is None  # sentinel last — consumer can exit
+    types = [e.type for e in drained[:-1]]
+    assert types == ["task_completed", "stream_delta", "stream_end"], (
+        f"Terminal task events must survive the queue-full drain, got {types}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_close_on_full_queue_keeps_task_skipped_event():
+    """task_skipped is likewise a terminal task event that must survive."""
+    session = ConversationSession(conversation_id="c", project_id="p", user_id="u")
+    queue = session._event_queue
+    for i in range(queue.maxsize - 2):
+        queue.put_nowait(SessionEvent(type="token_update", data={"i": i}))
+    queue.put_nowait(SessionEvent(type="task_skipped", data={"task_id": "t2", "error": "Aborted"}))
+    queue.put_nowait(SessionEvent(type="stream_end", data={"message_id": "m1"}))
+    assert queue.full()
+
+    await session.close()
+
+    drained: list[SessionEvent] = []
+    while not queue.empty():
+        drained.append(queue.get_nowait())
+    assert drained[-1] is None
+    types = [e.type for e in drained[:-1]]
+    assert types == ["task_skipped", "stream_end"], f"task_skipped must survive, got {types}"

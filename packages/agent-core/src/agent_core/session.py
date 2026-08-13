@@ -118,8 +118,12 @@ class ConversationSession:
         # forward_events() can exit cleanly. The stream content is kept: the
         # final stream_end tells the handler to persist the assistant message
         # and the stream_delta events carry its text — dropping either would
-        # silently lose the whole reply from history. Other event types
-        # (progress/tool updates) are dropped; they are UI-only.
+        # silently lose the whole reply from history. Terminal task events
+        # (task_completed/task_failed/task_skipped) are kept too: they are the
+        # only source of a task row's final status, and dropping them would
+        # leave the row at pending/running for the handler's stale-task
+        # reconcile to mark failed. Other event types (progress/tool updates)
+        # are dropped; they are UI-only.
         if self._event_queue.full():
             kept: list[SessionEvent] = []
             while not self._event_queue.empty():
@@ -127,7 +131,13 @@ class ConversationSession:
                     ev = self._event_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-                if ev is not None and ev.type in ("stream_delta", "stream_end"):
+                if ev is not None and ev.type in (
+                    "stream_delta",
+                    "stream_end",
+                    "task_completed",
+                    "task_failed",
+                    "task_skipped",
+                ):
                     kept.append(ev)
             # Leave one slot for the sentinel below so forward_events() can
             # still exit; the kept tail preserves the message text (newest

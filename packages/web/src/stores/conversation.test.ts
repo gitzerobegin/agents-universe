@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
-import { useConversationStore } from './conversation'
+import { mapDbTasks, useConversationStore } from './conversation'
 import type { ToolCallRecord, DbMessage, DbTask } from '@/types'
 
 function makeDbMessage(over: Partial<DbMessage> = {}): DbMessage {
@@ -278,5 +278,43 @@ describe('conversation store - per-conversation runtime', () => {
     // A malformed frame without `delta` must not append "undefined"
     store.appendDelta('' as string, undefined, 'conv-a')
     expect(store.streamingContent).toBe('real text')
+  })
+})
+
+describe('mapDbTasks', () => {
+  it('maps error_message to the error field', () => {
+    const tasks: DbTask[] = [{
+      task_id: 't1',
+      title: 'Task A',
+      status: 'failed',
+      error_message: 'LLM API error',
+    }]
+    const mapped = mapDbTasks(tasks)
+    expect(mapped[0].error).toBe('LLM API error')
+    expect(mapped[0].status).toBe('failed')
+  })
+
+  it('passes skipped status through from DB rows', () => {
+    // The stale-task reconcile and cascade-skip persist `skipped` — the
+    // sidebar must render a grey dash, not a red error, after reload.
+    const tasks: DbTask[] = [{
+      task_id: 't2',
+      title: 'Task B',
+      status: 'skipped',
+      error_message: 'Skipped: dependency failed',
+    }]
+    const mapped = mapDbTasks(tasks)
+    expect(mapped[0].status).toBe('skipped')
+    expect(mapped[0].error).toBe('Skipped: dependency failed')
+  })
+
+  it('leaves error undefined when error_message is absent', () => {
+    const tasks: DbTask[] = [{
+      task_id: 't3',
+      title: 'Task C',
+      status: 'completed',
+    }]
+    const mapped = mapDbTasks(tasks)
+    expect(mapped[0].error).toBeUndefined()
   })
 })

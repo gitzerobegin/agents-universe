@@ -26,6 +26,7 @@ export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
       status: (raw.status as AgentTask['status']) ?? 'pending',
       modelTier: raw.estimated_complexity ?? undefined,
       summary: raw.result_summary ?? undefined,
+      error: raw.error_message ?? undefined,
       currentStep: raw.current_step ?? undefined,
       nextStep: raw.next_step ?? undefined,
       progressCompleted: raw.progress_completed ?? undefined,

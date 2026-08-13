@@ -339,6 +339,9 @@ export function useWebSocket(conversationId: Ref<string | null>) {
       case 'task_failed':
         conv.updateTask(msg.task_id as string, { status: 'failed', error: msg.error as string | undefined }, convId)
         break
+      case 'task_skipped':
+        conv.updateTask(msg.task_id as string, { status: 'skipped', error: msg.error as string | undefined }, convId)
+        break
       case 'tool_call_preparing':
         conv.addToolCall({
           callId: msg.call_id as string,

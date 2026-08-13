@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import json
 import uuid
+from types import SimpleNamespace
+
+from sqlalchemy import select
 
 from api.models.agent import Agent
 from api.models.conversation import AgentTask, Conversation
 from api.models.task_event import TaskEvent
+from api.websocket.handlers import _persist_terminal_task_event, _update_task_status
 
 
 def _uid() -> str:
@@ -129,3 +133,50 @@ async def test_tasks_scoped_to_conversation(client, db, make_project):
     resp = await client.get(f"/api/conversations/{conv_b.conversation_id}/tasks")
     assert resp.status_code == 200
     assert [t["task_id"] for t in resp.json()] == [b1]
+
+
+async def test_update_task_status_skipped_persists_row(client, db, make_project):
+    """skipped 状态落库：status / error_message / completed_at 齐全。
+
+    跳过（依赖失败级联/中止）不是失败——落库必须为 skipped，前端才能
+    渲染灰色「跳过」而非红色错误。
+    """
+    project = await make_project()
+    conv = await _make_conversation(client, db, project)
+    tid = f"t-{_uid()}"
+    _add_task(db, conv.conversation_id, tid, "任务X", 0, status="running")
+    await db.commit()
+
+    await _update_task_status(db, conv.conversation_id, tid, "skipped", error_message="Aborted")
+
+    row = await db.get(AgentTask, tid)
+    assert row is not None
+    assert row.status == "skipped"
+    assert row.error_message == "Aborted"
+    assert row.completed_at is not None, "skipped 任务也应写入 completed_at"
+
+
+async def test_persist_terminal_task_event_skipped_writes_row_and_log(client, db, make_project):
+    """task_skipped 事件经 _persist_terminal_task_event 落库：AgentTask 行
+    状态更新 + TaskEvent 日志写入。"""
+    project = await make_project()
+    conv = await _make_conversation(client, db, project)
+    tid = f"t-{_uid()}"
+    _add_task(db, conv.conversation_id, tid, "任务Y", 0)
+    await db.commit()
+
+    event = SimpleNamespace(type="task_skipped", data={"task_id": tid, "error": "Skipped: dependency failed"})
+    await _persist_terminal_task_event(db, conv.conversation_id, event)
+
+    row = await db.get(AgentTask, tid)
+    assert row is not None
+    assert row.status == "skipped"
+    assert row.error_message == "Skipped: dependency failed"
+
+    events = (await db.execute(
+        select(TaskEvent).where(
+            TaskEvent.conversation_id == conv.conversation_id,
+            TaskEvent.event_type == "task_skipped",
+        )
+    )).scalars().all()
+    assert len(events) == 1, f"应写入 1 条 task_skipped 日志，got {len(events)}"

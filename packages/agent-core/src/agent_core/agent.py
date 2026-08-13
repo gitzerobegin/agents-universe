@@ -1117,7 +1117,7 @@ class Agent:
                         tp["error"] = "Skipped: dependency failed"
                         break
                 self._mark_prompt_dirty()
-                await session.emit("task_failed", task_id=dep_tid, error="Skipped: dependency failed")
+                await session.emit("task_skipped", task_id=dep_tid, error="Skipped: dependency failed")
                 task_results[dep_tid] = f"[SKIPPED] {task_map[dep_tid]['title']}"
                 await _cascade_skip(dep_tid)
 
@@ -1148,6 +1148,8 @@ class Agent:
                             tp["status"] = "skipped"
                             tp["error"] = "Aborted"
                             break
+                    self._mark_prompt_dirty()
+                    await session.emit("task_skipped", task_id=task_id, error="Aborted")
                     return
                 try:
                     result = await self._execute_single_task(
@@ -1212,6 +1214,7 @@ class Agent:
                             tp["error"] = "Aborted"
                             break
                     await session.emit("abort_ack", task_id=tid)
+                    await session.emit("task_skipped", task_id=tid, error="Aborted")
                     task_results.setdefault(tid, f"[ABORTED] {t['title']}")
 
         self._current_task_id = None
@@ -1343,7 +1346,7 @@ class Agent:
         # message_id would finalize the frontend stream twice.
         if session.is_aborted():
             error_text = "Aborted"
-            await session.emit("task_failed", task_id=task_id, error=error_text)
+            await session.emit("task_skipped", task_id=task_id, error=error_text)
             for tp in self._task_plan:
                 if tp["id"] == task_id:
                     tp["status"] = "skipped"
