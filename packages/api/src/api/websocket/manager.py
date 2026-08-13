@@ -183,12 +183,22 @@ class ConnectionManager:
 
     # --- In-flight injection buffering (claim window) ---
 
-    def enqueue_pending_injection(self, conversation_id: str, msg: dict) -> None:
+    # Upper bound mirrors the session user-input queue (maxsize=20): the claim
+    # window is transient, but an unbounded buffer would let a fast sender
+    # grow process memory without limit (every other input path is capped).
+    _PENDING_INJECTION_LIMIT = 20
+
+    def enqueue_pending_injection(self, conversation_id: str, msg: dict) -> bool:
         """Buffer a message received while the turn is claimed but its
         session is not registered yet. Drained into the session by
         _handle_message after register_session, so the agent consumes it at
-        its first step boundary."""
-        self._pending_injections.setdefault(conversation_id, []).append(msg)
+        its first step boundary. Returns False when the buffer is full —
+        the caller rejects the message with input_rejected."""
+        buf = self._pending_injections.setdefault(conversation_id, [])
+        if len(buf) >= self._PENDING_INJECTION_LIMIT:
+            return False
+        buf.append(msg)
+        return True
 
     def drain_pending_injections(self, conversation_id: str) -> list[dict]:
         """Return and clear the buffered messages for *conversation_id*."""
@@ -207,7 +217,12 @@ class ConnectionManager:
     # --- Session memory (ephemeral, in-memory only) ---
 
     def get_session_memories(self, conversation_id: str) -> list[dict]:
-        return self._session_memories.get(conversation_id, [])
+        # setdefault (not get): the returned list IS the manager's backing
+        # store — agent-core memory_rw appends to it in place, so a
+        # `get()`-returned orphan list would never persist to the manager
+        # and every recall/GET /memories/session across turns came back
+        # empty.
+        return self._session_memories.setdefault(conversation_id, [])
 
     def add_session_memory(self, conversation_id: str, note: str, timestamp: float) -> None:
         notes = self._session_memories.setdefault(conversation_id, [])

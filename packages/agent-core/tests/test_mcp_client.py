@@ -721,3 +721,79 @@ async def test_resolve_final_url_blocks_unvalidated_redirect_target(monkeypatch)
         )
         with pytest.raises(McpConnectError):
             await session._resolve_final_url("https://origin.example.com/mcp")
+
+
+# ---------------------------------------------------------------------------
+# _connect_sse transport factory
+# ---------------------------------------------------------------------------
+
+
+async def test_connect_sse_factory_signature_and_redirect_policy():
+    """The injected SSE factory must accept the SDK's keyword signature
+    (headers/auth/timeout) — ssl_verify=False previously crashed with
+    TypeError — and disable redirect following so credentials cannot ride an
+    unvalidated 302 to a new origin."""
+    sess = McpServerSession(
+        "srv",
+        {"connect_timeout_seconds": 5},
+        {"Authorization": "Bearer tok"},
+        ssl_verify=False,
+    )
+
+    async def _fake_resolve(url):
+        return url, {"Authorization": "Bearer tok"}
+
+    sess._resolve_final_url = _fake_resolve
+
+    captured: dict = {}
+
+    class _FakeSSE:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+        async def __aenter__(self):
+            return AsyncMock(), AsyncMock()
+
+        async def __aexit__(self, *args):
+            return False
+
+    fake_session = AsyncMock()
+    fake_session.initialize = AsyncMock()
+    fake_session.list_tools = AsyncMock(return_value=MagicMock(tools=[_make_mcp_tool()]))
+
+    with (
+        patch("mcp.client.sse.sse_client", _FakeSSE),
+        patch("mcp.ClientSession", return_value=fake_session),
+    ):
+        task = asyncio.create_task(sess._connect_sse("https://mcp.example.com/sse"))
+        await asyncio.wait_for(sess._ready.wait(), timeout=5)
+        sess._shutdown.set()
+        await task
+
+    factory = captured["httpx_client_factory"]
+    # The SDK calls the factory with headers/auth/timeout keywords — the
+    # regression: an argument-less factory raised TypeError there.
+    client = factory(headers={"x-extra": "1"}, auth=None, timeout=None)
+    try:
+        assert client.follow_redirects is False
+        # SDK-passed headers win when provided
+        assert client.headers.get("x-extra") == "1"
+        assert client.headers.get("Authorization") is None
+    finally:
+        import httpx2
+        await client.aclose()
+    # headers=None falls back to the resolved connect headers
+    client = factory(headers=None, auth=None, timeout=None)
+    try:
+        assert client.headers.get("Authorization") == "Bearer tok"
+    finally:
+        await client.aclose()
+    # The SDK's injected 5s connect timeout must NOT win — slow-handshake
+    # servers would be cut at 5s. The factory always applies the explicit
+    # MCP default (30s connect / 300s read), matching the streamable path.
+    client = factory(headers=None, auth=None, timeout=httpx2.Timeout(5.0, read=300.0))
+    try:
+        assert client.timeout.connect == 30.0
+        assert client.timeout.read == 300.0
+    finally:
+        await client.aclose()

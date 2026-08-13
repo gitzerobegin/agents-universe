@@ -17,6 +17,10 @@ function makeDbMessage(over: Partial<DbMessage> = {}): DbMessage {
 describe('conversation store - per-conversation runtime', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    // appendDelta persists a draft on every streaming turn — without
+    // clearing localStorage the previous test's draft leaks into the next
+    // one (loadHistory would recover it as an extra message).
+    localStorage.clear()
   })
 
   it('isolates messages between conversations', () => {
@@ -250,8 +254,10 @@ describe('conversation store - per-conversation runtime', () => {
 
   it('main stream_end keeps parallel task streams alive', () => {
     // A main-stream stream_end must not wipe task streams still running:
-    // the per-task buffer and streaming flag survive, and the ghost message
-    // is pushed with the main content .
+    // the per-task buffer and streaming flag survive. A snapshot with no
+    // text, no tool calls and no images/files is skipped — pushing it would
+    // create a blank assistant bubble (the abort flow produces exactly such
+    // empty final stream_ends).
     const store = useConversationStore()
     store.startConversation('conv-a')
     store.appendDelta('task text ', 'task-1', 'conv-a')
@@ -259,8 +265,7 @@ describe('conversation store - per-conversation runtime', () => {
 
     store.pushStreamingMessage('assistant-1', undefined, false, 'conv-a')
 
-    expect(store.messages).toHaveLength(1)
-    expect(store.messages[0].id).toBe('assistant-1')
+    expect(store.messages).toHaveLength(0)
     // Task stream still intact
     expect(store.taskStreamingText('task-1', 'conv-a')).toBe('task text task more')
     expect(store.isStreaming).toBe(true)
@@ -271,6 +276,53 @@ describe('conversation store - per-conversation runtime', () => {
     expect(store.isStreaming).toBe(false)
   })
 
+  it('task round winds down when the last task completes', () => {
+    // Mid-run-injection sequence: a task's stream_end can arrive BEFORE its
+    // task_completed (the agent emits them in that order) — at stream_end the
+    // task is still pending, so no wind-down (correct: the turn isn't over).
+    // But when the last task later turns terminal, nothing else fires: the
+    // finished tool card keeps activeToolCalls non-empty, and without the
+    // finalizeStreaming/updateTask idle re-check the turn stays "running"
+    // forever (spinning Stop button) while the next turn snapshots the done
+    // task's cards into a fresh message.
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startThinking('conv-a')
+    store.setTasks([{ task_id: 't1', title: 'Plan', status: 'pending' }], 'conv-a')
+
+    store.addToolCall({ callId: 'c1', tool: 'shell', input: {}, status: 'running', taskId: 't1' }, 'conv-a')
+    store.completeToolCall('c1', { exit_code: 0 }, 'done', 'conv-a')
+    expect(store.isStreaming).toBe(true) // turn still live
+
+    // Task stream ends before task_completed arrives
+    store.finalizeStreaming('assistant-1', 't1', 'conv-a')
+    expect(store.isStreaming).toBe(true) // plan still active — no wind-down yet
+
+    // Last task completes — the turn's true end
+    store.updateTask('t1', { status: 'completed' }, 'conv-a')
+    expect(store.isStreaming).toBe(false)
+    expect(store.streamingIds['conv-a']).toBeUndefined()
+    expect(store.activeToolCalls).toHaveLength(0)
+  })
+
+  it('task stream_end after task_completed also winds down', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startThinking('conv-a')
+    store.setTasks([{ task_id: 't1', title: 'Plan', status: 'running' }], 'conv-a')
+    store.appendDelta('partial task text', 't1', 'conv-a')
+
+    // task_completed lands first — plan now terminal, but the per-task
+    // buffer is still streaming, so the turn stays alive.
+    store.updateTask('t1', { status: 'completed' }, 'conv-a')
+    expect(store.isStreaming).toBe(true)
+
+    // The task's own stream_end clears the buffer and winds down.
+    store.finalizeStreaming('assistant-1', 't1', 'conv-a')
+    expect(store.isStreaming).toBe(false)
+    expect(store.taskStreamingText('t1', 'conv-a')).toBe('')
+  })
+
   it('appendDelta guards falsy deltas', () => {
     const store = useConversationStore()
     store.startConversation('conv-a')
@@ -278,6 +330,69 @@ describe('conversation store - per-conversation runtime', () => {
     // A malformed frame without `delta` must not append "undefined"
     store.appendDelta('' as string, undefined, 'conv-a')
     expect(store.streamingContent).toBe('real text')
+  })
+
+  it('real tool failure snapshot is pushed despite empty text', () => {
+    // A tool that genuinely failed (not aborted) has no text — its error
+    // tool card IS the turn's output and must be pushed, not skipped as an
+    // "empty snapshot" (the skip exists only for abort duplicates).
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.addToolCall({
+      callId: 'tc-1',
+      tool: 'code_executor',
+      input: { code: 'raise' },
+      status: 'running',
+    }, 'conv-a')
+    store.completeToolCall('tc-1', { error: 'boom' }, 'error', 'conv-a')
+
+    store.pushStreamingMessage('assistant-1', undefined, false, 'conv-a')
+
+    expect(store.messages).toHaveLength(1)
+    expect(store.messages[0].toolCalls?.[0].status).toBe('error')
+  })
+
+  it('abort snapshot marks the turn so the final stream_end is skipped', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('partial text', undefined, 'conv-a')
+    store.addToolCall({
+      callId: 'tc-1',
+      tool: 'code_executor',
+      input: { code: 'x' },
+      status: 'running',
+    }, 'conv-a')
+
+    // Stop: pushes the abort snapshot (text + error cards)…
+    store.abortStreaming('工具调用已停止', 'conv-a')
+    expect(store.messages).toHaveLength(1)
+    expect(store.messages[0].isError).toBe(true)
+
+    // …and the server's final stream_end finds nothing new to render.
+    store.pushStreamingMessage('assistant-1', undefined, false, 'conv-a')
+    expect(store.messages).toHaveLength(1)
+    expect(store.messages[0].id.startsWith('abort-')).toBe(true)
+  })
+
+  it('new content clears the abort snapshot flag', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('partial', undefined, 'conv-a')
+    store.abortStreaming('stop', 'conv-a')
+    // A fresh turn starts streaming — the abort marker must be gone, so a
+    // genuinely failed tool in this new turn is not mistaken for a
+    // duplicate abort snapshot.
+    store.appendDelta('next turn', undefined, 'conv-a')
+    store.addToolCall({
+      callId: 'tc-1',
+      tool: 'code_executor',
+      input: {},
+      status: 'running',
+    }, 'conv-a')
+    store.completeToolCall('tc-1', { error: 'boom' }, 'error', 'conv-a')
+
+    store.pushStreamingMessage('assistant-2', undefined, false, 'conv-a')
+    expect(store.messages).toHaveLength(2) // abort msg + new turn snapshot
   })
 
   it('addStreamingFiles snapshots into the finalized message attachments', () => {
@@ -345,6 +460,183 @@ describe('conversation store - per-conversation runtime', () => {
     const msg = store.messages[0]
     expect(msg.images).toHaveLength(1)
     expect(msg.attachments).toHaveLength(1)
+  })
+
+  it('second Stop before abort_ack pushes no duplicate abort message', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('partial', undefined, 'conv-a')
+    store.addToolCall({
+      callId: 'tc-1',
+      tool: 'code_executor',
+      input: {},
+      status: 'running',
+    }, 'conv-a')
+
+    store.abortStreaming('stop', 'conv-a')
+    expect(store.messages).toHaveLength(1)
+
+    // Parallel-task streaming keeps isStreaming alive, so the Stop button
+    // stays visible — a second click before abort_ack arrives must not
+    // append a second abort bubble.
+    store.abortStreaming('stop again', 'conv-a')
+    expect(store.messages).toHaveLength(1)
+    expect(store.messages[0].content).toBe('partial')
+  })
+
+  it('applySync resets the abort snapshot flag for live content', () => {
+    // Half-open connection: Stop pushes the abort snapshot locally while the
+    // server turn actually kept running. Reconnect sync restores live state —
+    // a later all-failed stream_end of THAT turn must not be skipped as an
+    // abort duplicate.
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('partial', undefined, 'conv-a')
+    store.abortStreaming('stop', 'conv-a')
+
+    store.applySync('conv-a', {
+      streamingContent: 'restored live text',
+      toolCalls: [],
+    })
+    store.appendDelta(' continues', undefined, 'conv-a')
+    store.addToolCall({
+      callId: 'tc-1',
+      tool: 'code_executor',
+      input: {},
+      status: 'running',
+    }, 'conv-a')
+    store.completeToolCall('tc-1', { error: 'boom' }, 'error', 'conv-a')
+
+    store.pushStreamingMessage('assistant-2', undefined, false, 'conv-a')
+    expect(store.messages).toHaveLength(2) // abort msg + real failure snapshot
+    expect(store.messages[1].toolCalls?.[0].status).toBe('error')
+  })
+
+  it('loadHistory keeps messages pushed after the history snapshot', () => {
+    // Reconnect race: the final stream_end message was pushed while the
+    // history GET was in flight — the server persists it only AFTER pushing
+    // it, so it sits in neither history nor the draft. The non-streaming
+    // branch must not drop the just-finished answer.
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.addMessage({
+      id: 'live-final',
+      role: 'assistant',
+      content: 'just finished',
+      timestamp: Date.now() + 1000,
+    })
+
+    store.loadHistory([makeDbMessage({
+      message_id: 'h1',
+      role: 'user',
+      content: 'older question',
+      created_at: '2026-01-01T00:00:00Z',
+    })], 'conv-a')
+
+    expect(store.messages.map((m) => m.id)).toEqual(['h1', 'live-final'])
+  })
+
+  it('loadHistory streaming branch unregisters a deduped injection', () => {
+    // A turn is live (isStreaming) and the server already persisted the
+    // injected message — the content-match dedup drops the optimistic copy,
+    // and the stale pendingInjected entry must go too, or confirmInjected's
+    // content-fallback could latch onto it for a later, genuinely-new
+    // injection of the same text.
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.startThinking('conv-a') // turn is live
+    store.addMessage({
+      id: 'opt-inj',
+      role: 'user',
+      content: 'injected instruction',
+      timestamp: Date.now(),
+    })
+    store.registerInjectedMessage('opt-inj', 'injected instruction', 'conv-a')
+
+    store.loadHistory([makeDbMessage({
+      message_id: 'h1',
+      role: 'user',
+      content: 'injected instruction',
+      created_at: new Date(Date.now() + 5000).toISOString(),
+    })], 'conv-a')
+
+    expect(store.messages.map((m) => m.id)).toEqual(['h1'])
+    expect(store.pendingInjected.length).toBe(0)
+  })
+
+  it('loadHistory drops stale local messages older than the history tail', () => {
+    // Compression replaced old rows with a summary line — stale local copies
+    // from before the summary must not resurrect alongside it.
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.addMessage({
+      id: 'stale-old',
+      role: 'assistant',
+      content: 'old answer',
+      timestamp: 1000,
+    })
+
+    store.loadHistory([makeDbMessage({
+      message_id: 'h1',
+      role: 'assistant',
+      content: 'summary of old rows',
+      created_at: '2026-08-14T12:00:00Z',
+    })], 'conv-a')
+
+    expect(store.messages.map((m) => m.id)).toEqual(['h1'])
+  })
+
+  it('loadHistory resurrects a draft newer than the last persisted message', () => {
+    localStorage.setItem('agents-universe:draft:conv-a', JSON.stringify({
+      activeToolCalls: [{ callId: 'c1', tool: 'shell', input: {}, status: 'running' }],
+      streamingContent: 'interrupted text',
+      streamingImages: [],
+      streamingFiles: [],
+      tasks: [],
+      savedAt: Date.now(),
+    }))
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+
+    store.loadHistory([makeDbMessage({
+      message_id: 'h1',
+      role: 'assistant',
+      content: 'persisted reply',
+      created_at: '2026-01-01T00:00:00Z',
+    })], 'conv-a')
+
+    // Draft is newer than the last message → the interrupted execution is
+    // recovered as an error bubble.
+    expect(store.messages.length).toBe(2)
+    expect(store.messages[1].isError).toBe(true)
+    expect(store.messages[1].id.startsWith('recovered-')).toBe(true)
+    localStorage.removeItem('agents-universe:draft:conv-a')
+  })
+
+  it('loadHistory does not resurrect a draft older than the last message', () => {
+    // The turn finished while offline: its output was persisted, so the
+    // stale draft must not come back as a fake "interrupted" recovery note.
+    localStorage.setItem('agents-universe:draft:conv-a', JSON.stringify({
+      activeToolCalls: [{ callId: 'c1', tool: 'shell', input: {}, status: 'running' }],
+      streamingContent: 'stale text',
+      streamingImages: [],
+      streamingFiles: [],
+      tasks: [],
+      savedAt: 1000,
+    }))
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+
+    store.loadHistory([makeDbMessage({
+      message_id: 'h1',
+      role: 'assistant',
+      content: 'finished while offline',
+      created_at: '2026-08-14T12:00:00Z',
+    })], 'conv-a')
+
+    expect(store.messages.length).toBe(1)
+    expect(store.messages[0].id).toBe('h1')
+    localStorage.removeItem('agents-universe:draft:conv-a')
   })
 })
 

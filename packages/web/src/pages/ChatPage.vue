@@ -37,6 +37,10 @@ let latestSeq = 0
 export function invalidateLatestConversation() {
   latestSeq++
 }
+// "+ 新建对话" consumed: the empty state is the USER'S intent, so the
+// agentSlug watch (agent re-resolution after an async AgentSwitcher fetch)
+// must not auto-restore the old latest conversation over it.
+let pendingNew = false
 </script>
 
 <script setup lang="ts">
@@ -101,6 +105,12 @@ async function loadLatestConversation() {
       ])
       if (seq !== latestSeq) return
       convStore.loadHistory(msgs, latest.conversation_id)
+      // Restore the token meter for a resumed (idle) conversation — the WS
+      // only reports token figures while a run is active, so without this
+      // a reload shows 0 / 128,000 until the next run.
+      if (latest.tokens_used != null && latest.token_budget != null) {
+        convStore.setTokens(latest.tokens_used, latest.token_budget, latest.conversation_id)
+      }
       if (convStore.conversationId === latest.conversation_id) convStore.setTasks(tasks, latest.conversation_id)
     }
   } catch (e) {
@@ -125,6 +135,7 @@ onMounted(() => {
   if (route.query.new === '1') {
     // "+ 新建对话" from a non-chat page: show the fresh empty state instead
     // of auto-restoring the old latest conversation .
+    pendingNew = true
     router.replace({ query: {} })
     return
   }
@@ -153,6 +164,7 @@ watch(
   () => route.query.new,
   (val) => {
     if (val === '1') {
+      pendingNew = true
       router.replace({ query: {} })
     }
   },
@@ -168,6 +180,12 @@ watch(agentSlug, (slug) => {
     invalidateOnboardingIfProjectChanged()
     closeAllConnections()
     convStore.reset()
+    // The user asked for a fresh conversation (?new=1); the re-resolved
+    // agent must not auto-restore the old latest conversation over it.
+    if (pendingNew) {
+      pendingNew = false
+      return
+    }
     loadLatestConversation()
   }
 })
@@ -182,12 +200,20 @@ watch(projectId, () => {
   // See the agentSlug watch: only a different-project switch invalidates
   // the onboarding kickoff .
   invalidateOnboardingIfProjectChanged()
+  // A pending "new chat" flag belongs to the old project — if it survives the
+  // switch, the next watch(agentSlug) fires on a new project+agent and skips
+  // loading the latest conversation (consuming the stale flag). Drop it so
+  // the fresh project loads normally.
+  pendingNew = false
   closeAllConnections()
   convStore.reset()
   loadLatestConversation()
 })
 
 async function startChat() {
+  // The user commits to a new conversation — a later agent re-resolution
+  // must be free to load normally again.
+  pendingNew = false
   // Same monotonic guard as loadLatestConversation: the create() round-trip
   // can land after a project/agent switch reset everything. Without the seq
   // check, project A's new conversation overwrites the (now active) B
@@ -200,6 +226,10 @@ async function startChat() {
     const data = await conversationsApi.create(pid, agentSlug.value)
     if (seq !== latestSeq) return
     convStore.startConversation(data.conversation_id)
+    // A fresh conversation's budget comes from create() — the previous
+    // runtime's budget (or the 128k default) would otherwise stick forever,
+    // showing the wrong ContextMeter on non-default budgets.
+    convStore.setTokens(0, data.token_budget, data.conversation_id)
     if (pendingOnboarding.value) {
       pendingOnboarding.value = false
       onboardingPid = null

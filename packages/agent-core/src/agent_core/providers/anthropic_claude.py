@@ -346,8 +346,12 @@ class AnthropicClaudeProvider(LLMProvider):
             line = line.strip()
             if not line:
                 continue
-            if line.startswith("data: "):
-                data_str = line[6:]
+            # SSE spec allows both "data: <payload>" and "data:<payload>";
+            # some gateways/nginx configs emit the latter — matching only the
+            # spaced form would silently swallow the whole stream (empty reply,
+            # no error).
+            if line.startswith("data:"):
+                data_str = line[5:].strip()
                 if data_str == "[DONE]":
                     return
                 try:

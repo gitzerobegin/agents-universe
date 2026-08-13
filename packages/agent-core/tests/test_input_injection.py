@@ -536,3 +536,54 @@ async def test_inject_during_task_mode_defers_remaining_tasks():
     # Entry still queued for the main loop to consume.
     assert not entry.consumed
     assert session.has_pending_user_input()
+
+
+# ── Malformed plan_task arguments ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_malformed_plan_task_degrades_to_tool_error():
+    """A plan_task call whose arguments are not a list of task dicts (tasks as
+    a bare string, list entries without id/title) must surface as a tool
+    error the model can self-correct — not crash the whole turn."""
+    agent = _make_agent()
+    session = _DrainingSession(conversation_id="c1", project_id="p1", user_id="u1")
+    session.start_drainer()
+
+    provider_calls = 0
+    seen_messages: list[list[Message]] = []
+
+    async def _stream(messages, tools=None, max_tokens=4096, temperature=0.0):
+        nonlocal provider_calls
+        provider_calls += 1
+        seen_messages.append(list(messages))
+        if provider_calls == 1:
+            yield StreamChunk(
+                tool_call_delta={
+                    "index": 0,
+                    "id": "call-plan",
+                    "function": {"name": "plan_task", "arguments": '{"goal": "X", "tasks": "do things"}'},
+                },
+                stop_reason=StopReason.END_TURN,
+            )
+        else:
+            yield StreamChunk(delta="Recovered from bad plan", stop_reason=StopReason.END_TURN)
+
+    provider = MagicMock()
+    provider.stream = _stream
+    provider.model_name = "fake"
+    provider.supports_vision = False
+    provider.context_window = 100000
+
+    await agent._run_loop(
+        [Message(role="user", content="Initial")], [], provider, session, "cfg1"
+    )
+    await session.stop_drainer()
+
+    # The loop survived and called the provider again (tool error in history).
+    assert provider_calls == 2, f"expected loop to continue after tool error, got {provider_calls}"
+    # The second call carries the plan_task tool result with an error message.
+    last = seen_messages[1][-1]
+    assert last.role == "tool"
+    assert last.name == "plan_task"
+    assert "error" in last.content

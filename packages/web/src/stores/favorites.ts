@@ -10,14 +10,20 @@ const AGENT_FAV_KEY = 'agents-universe:favoriteAgentSlugs'
 function loadFromStorage(key: string): string[] {
   try {
     const raw = localStorage.getItem(key)
-    return raw ? JSON.parse(raw) : []
+    if (!raw) return []
+    // JSON.parse can succeed with a non-array (e.g. "{}" from a foreign
+    // writer) — a truthy non-array would crash every .map() consumer.
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
   } catch {
     return []
   }
 }
 
 function saveToStorage(key: string, value: string[]) {
-  localStorage.setItem(key, JSON.stringify(value))
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch { /* storage unavailable — favorites survive in memory only */ }
 }
 
 export const useFavoritesStore = defineStore('favorites', () => {

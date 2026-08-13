@@ -20,7 +20,7 @@ export const conversationsApi = {
     apiFetch<CompressResult>(`/api/conversations/${enc(conversationId)}/compress`, { method: 'POST' }),
 
   getLatest: (projectId: string, agentSlug: string) =>
-    apiFetch<{ conversation_id: string } | null>(
+    apiFetch<{ conversation_id: string; tokens_used: number; token_budget: number } | null>(
       `/api/projects/${enc(projectId)}/conversations/latest?agent_slug=${enc(agentSlug)}`,
     ),
 

@@ -66,6 +66,10 @@ async function load() {
 async function selectConversation(conv: ConversationItem) {
   if (convStore.conversationId === conv.conversation_id) return
   convStore.startConversation(conv.conversation_id)
+  // Switch the token meter to this conversation's figures — the list item
+  // already carries them and the previous conversation's runtime would
+  // otherwise keep showing stale usage.
+  convStore.setTokens(conv.tokens_used, conv.token_budget, conv.conversation_id)
   try {
     const [msgs, tasks] = await Promise.all([
       conversationsApi.getMessages(conv.conversation_id),
@@ -154,17 +158,17 @@ watch(
   { immediate: true },
 )
 
-// 活动会话一轮流式结束后 store 运行时任务被清空（回落到 DB 快照）——
-// 此时强制重拉，让展开区显示 turn 结束后的最终进度。id 守卫防止
-// 切换会话时旧 id 的"结束"误触发。
+// 任意会话一轮流式结束后（不限于活动会话——后台会话的 turn 结束时
+// store 运行时任务被清空，回落到 DB 快照），强制重拉该会话的任务缓存；
+// 否则展开区永远显示上一次展开/上次轮询时的陈旧进度。streamingIds 的
+// 停止是 delete 键（见 _updateStreamingFlag），Object.keys 每次返回新
+// 数组引用，watch 无需 deep 也能拿到前后两组键做差集。
 watch(
-  [
-    () => convStore.conversationId,
-    () => (convStore.conversationId ? !!convStore.streamingIds[convStore.conversationId] : false),
-  ],
-  ([id, streaming], [prevId, prevStreaming]) => {
-    if (id && prevId === id && prevStreaming && !streaming) {
-      ensureTasks(id, { force: true })
+  () => Object.keys(convStore.streamingIds),
+  (now, prev) => {
+    const ended = prev?.filter((cid) => !now.includes(cid)) ?? []
+    for (const cid of ended) {
+      ensureTasks(cid, { force: true })
     }
   },
 )

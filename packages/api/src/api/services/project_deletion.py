@@ -98,7 +98,9 @@ async def _check_delete(db: AsyncSession, project: Project) -> None:
         raise DeletionError(409, "PROJECT_HAS_CHILDREN", "Projects with children cannot be deleted")
     task = await db.execute(
         select(AgentTask.task_id).join(Conversation).where(
-            Conversation.project_id == project.project_id, AgentTask.status.in_(_RUNNING)
+            Conversation.project_id == project.project_id,
+            Conversation.status == "active",
+            AgentTask.status.in_(_RUNNING),
         ).limit(1)
     )
     run = await db.execute(
@@ -110,8 +112,19 @@ async def _check_delete(db: AsyncSession, project: Project) -> None:
         raise DeletionError(409, "PROJECT_HAS_RUNNING_WORK", "Project has pending or running work")
     # In-flight WebSocket agent sessions are not visible in the DB (no row
     # exists until the turn ends) but they hold the workspace open — deleting
-    # now would break every subsequent tool call mid-turn.
-    if manager.get_running_for_project(project.project_id):
+    # now would break every subsequent tool call mid-turn. is_turn_active
+    # additionally covers the claimed-but-not-yet-registered window (WS frame
+    # received, history still loading) that get_running_for_project misses —
+    # the same gap delete_conversation/compress close with is_turn_active.
+    conv_ids = (await db.execute(
+        select(Conversation.conversation_id).where(
+            Conversation.project_id == project.project_id,
+            Conversation.status == "active",
+        )
+    )).scalars().all()
+    if manager.get_running_for_project(project.project_id) or any(
+        manager.is_turn_active(str(cid)) for cid in conv_ids
+    ):
         raise DeletionError(409, "PROJECT_HAS_RUNNING_WORK", "Project has an active agent session running")
 
 
@@ -134,19 +147,34 @@ async def delete_project(db: AsyncSession, project_id: str, owner_id: str, confi
         raise DeletionError(422, "SLUG_CONFIRMATION_MISMATCH", "Confirmation must equal the project slug")
     if project.parent_id is not None:
         raise DeletionError(409, "PROJECT_IS_CHILD", "Child projects cannot be deleted")
-    await _check_delete(db, project)
-
+    # Close the door for new turns BEFORE _check_delete: the check spans
+    # several queries, and a turn claimed in that window (is_active still
+    # committed True) would persist messages the deletion transaction then
+    # silently drops. authorize_* gates new turns on is_active, so the flip
+    # is committed together with the job row below; a failed check reopens
+    # the project.
     job_id = str(uuid4())
     source, trash = _safe_paths(project.slug, job_id)
     if trash.exists() or trash.is_symlink():
         raise DeletionError(409, "TRASH_COLLISION", "Trash destination already exists")
+    project.is_active = False
     job = ProjectDeletionJob(
         job_id=job_id, project_id=str(project.project_id), slug=project.slug,
         owner_id=owner_id, source_path=str(source), trash_path=str(trash),
         status="prepared", attempt_count=0, prepared_at=_now(),
     )
     db.add(job)
-    await db.commit()  # prepare is durable before touching the filesystem
+    await db.commit()  # flip + prepare are durable before touching the filesystem
+
+    try:
+        await _check_delete(db, project)
+    except BaseException as exc:
+        # Running work refuses the deletion — reopen the project (the flip
+        # would otherwise freeze it) and record the refusal on the job row.
+        await db.rollback()
+        await db.execute(update(Project).where(Project.project_id == project_id).values(is_active=True))
+        await _job_error(db, job_id, exc if isinstance(exc, Exception) else RuntimeError(str(exc)))
+        raise
 
     quarantined = False
     try:
@@ -169,9 +197,18 @@ async def delete_project(db: AsyncSession, project_id: str, owner_id: str, confi
         if quarantined:
             try:
                 if not source.exists() and trash.exists() and not _reparse_point(trash):
-                    trash.rename(source)
+                    await asyncio.to_thread(trash.rename, source)
             except Exception:
                 _log.exception("Could not restore workspace for deletion job %s", job_id)
+        # The workspace is either untouched (failure happened before the
+        # rename) or restored above — reopen the project. delete_project
+        # flipped is_active off to close the TOCTOU window; a failed
+        # deletion must not freeze the project forever. When the workspace
+        # is truly gone (moved to trash and the restore itself failed) the
+        # update is skipped — reopening a project without its workspace
+        # would be worse.
+        if source.exists() or source.is_symlink():
+            await db.execute(update(Project).where(Project.project_id == project_id).values(is_active=True))
         await _job_error(db, job_id, exc)
         raise exc if isinstance(exc, DeletionError) else DeletionError(503, "PROJECT_DELETE_PENDING", "Project deletion is pending cleanup", deletion_id=job_id, retryable=True) from exc
 
@@ -210,9 +247,18 @@ async def delete_project(db: AsyncSession, project_id: str, owner_id: str, confi
         if still_exists and quarantined:
             try:
                 if not source.exists() and trash.exists() and not _reparse_point(trash):
-                    trash.rename(source)
+                    await asyncio.to_thread(trash.rename, source)
+                    # Workspace restored — reopen the project (see the
+                    # rename-failure recovery branch).
+                    await db.execute(update(Project).where(Project.project_id == project_id).values(is_active=True))
             except Exception:
                 _log.exception("Could not restore workspace for deletion job %s", job_id)
+        elif still_exists:
+            # The workspace was never touched (no workspace directory
+            # existed) — nothing was quarantined, so reopening the project
+            # carries no risk. Without this the project would stay frozen
+            # forever with no recovery path.
+            await db.execute(update(Project).where(Project.project_id == project_id).values(is_active=True))
         await _job_error(db, job_id, exc)
         raise DeletionError(503, "PROJECT_DELETE_PENDING", "Project deletion is pending cleanup", deletion_id=job_id, retryable=True) from exc
 
@@ -237,12 +283,33 @@ async def startup_sweep(db: AsyncSession) -> None:
             source, trash = _safe_paths(job.slug, job.job_id)
             project_exists = (await db.execute(select(Project.project_id).where(Project.project_id == job.project_id))).first() is not None
             if project_exists:
-                # A prepared job has not quarantined anything and remains
-                # durable for an operator/retry decision. Never silently drop it.
-                if job.status in ("quarantined", "failed") and trash.exists() and not source.exists():
+                # A prepared job has not quarantined anything yet, but the
+                # process may have died between the is_active=False commit
+                # and the rename — the project would stay frozen forever
+                # otherwise. Restore whichever state the deletion left
+                # behind, then mark the job failed for audit (never silently
+                # dropped).
+                if source.exists() or source.is_symlink():
+                    # Workspace never moved (crash before the rename) — the
+                    # project is fully intact, just reopen it.
+                    await db.execute(update(Project).where(Project.project_id == job.project_id).values(is_active=True))
+                    await db.execute(update(ProjectDeletionJob).where(ProjectDeletionJob.job_id == job.job_id).values(status="failed", last_attempt_at=_now(), attempt_count=ProjectDeletionJob.attempt_count + 1))
+                    await db.commit()
+                elif trash.exists() and not source.exists():
+                    # Crash after the rename: restore the workspace and
+                    # reopen the project (a deletion job that flipped
+                    # is_active off failed before finishing).
                     if _reparse_point(trash):
                         raise DeletionError(422, "UNSAFE_PATH", "Trash entry is a reparse point")
-                    trash.rename(source)
+                    await asyncio.to_thread(trash.rename, source)
+                    await db.execute(update(Project).where(Project.project_id == job.project_id).values(is_active=True))
+                    await db.execute(update(ProjectDeletionJob).where(ProjectDeletionJob.job_id == job.job_id).values(status="failed", last_attempt_at=_now(), attempt_count=ProjectDeletionJob.attempt_count + 1))
+                    await db.commit()
+                else:
+                    # No workspace directory ever existed — the DB transaction
+                    # failed before touching the filesystem. Reopen the project
+                    # (never frozen by a failed deletion).
+                    await db.execute(update(Project).where(Project.project_id == job.project_id).values(is_active=True))
                     await db.execute(update(ProjectDeletionJob).where(ProjectDeletionJob.job_id == job.job_id).values(status="failed", last_attempt_at=_now(), attempt_count=ProjectDeletionJob.attempt_count + 1))
                     await db.commit()
                 continue

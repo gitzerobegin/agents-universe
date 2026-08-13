@@ -232,3 +232,52 @@ def test_continuation_target_index_falls_back_to_last_call_without_overlap():
 
     assert _continuation_target_index({0: {"a"}, 1: {"x"}}, {"z": 1}, fallback=1) == 1
     assert _continuation_target_index({}, {"z": 1}, fallback=0) == 0
+
+
+@pytest.mark.asyncio
+async def test_task_loop_summary_accumulates_text_across_iterations():
+    """A multi-iteration task (tool call then final answer) must return the
+    concatenation of ALL iterations' text — the task summary previously only
+    carried the last iteration (often a bare 'done')."""
+    from unittest.mock import AsyncMock
+
+    from agent_core.providers.base import StopReason, StreamChunk
+    from agent_core.session import ConversationSession
+    from agent_core.tools.base import ToolContext
+
+    agent = _make_agent()
+    calls = {"n": 0}
+
+    class _TwoTurnProvider:
+        model_name = "test-model"
+
+        async def stream(self, messages, tool_defs=None, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                yield StreamChunk(
+                    delta="step one text ",
+                    stop_reason=StopReason.END_TURN,
+                    tool_call_delta={"index": 0, "id": "call_1",
+                                     "function": {"name": "echo", "arguments": "{}"}},
+                )
+            else:
+                yield StreamChunk(delta="final summary", stop_reason=StopReason.END_TURN)
+
+    echo = AsyncMock(return_value={"ok": True})
+    agent._tools = {"echo": echo}
+
+    session = ConversationSession("c1", "p1", "u1")
+    ctx = ToolContext(
+        project_id="p1", project_fs_path="/tmp/p1", conversation_id="c1",
+        user_id="u1", db_session=None,
+    )
+    messages = [Message(role="user", content="do it")]
+
+    result = await agent._run_task_loop(
+        messages, [], _TwoTurnProvider(), session,
+        task_id="t1", turn=1, task_tool_ctx=ctx,
+    )
+
+    assert calls["n"] == 2
+    echo.execute.assert_awaited_once()
+    assert result == "step one text final summary"

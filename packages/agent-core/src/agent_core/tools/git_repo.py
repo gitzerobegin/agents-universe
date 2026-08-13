@@ -21,7 +21,10 @@ _TIMEOUT_DEFAULT = 30
 _MAX_OUTPUT = 20_000
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _REPO_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
-_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+# git refnames cannot start with '-' (or '.') — a leading '-' would be
+# parsed by git as an OPTION, turning e.g. `checkout -f` / `merge --abort`
+# into destructive commands on the wrong target.
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _REF_RE = re.compile(r"^(?!-)[A-Za-z0-9._~/@^:-]+$")
 # git log options may not carry file-writing flags. git log accepts
 # --output=<file> / -o <file> (and -o can combine: "-on" = -o -n) — with the
@@ -247,7 +250,10 @@ class GitRepoTool(Tool):
             return resolved, None
 
         name = _extract_repo_name(str(repository))
-        if not _REPO_NAME_RE.fullmatch(name):
+        # "." / ".." match the name regex but resolve to the workspace root
+        # (repos/.. == the project itself) — if the workspace is a git repo,
+        # every operation would silently target it instead of a cloned repo.
+        if name in (".", "..") or not _REPO_NAME_RE.fullmatch(name):
             return None, {"error": f"Invalid repository name: {name!r}"}
         return (base / "repos" / name).resolve(), None
 
@@ -397,6 +403,8 @@ class GitRepoTool(Tool):
         if not repository or not _REPO_PATH_RE.fullmatch(repository):
             return {"error": "A valid repository (org/name or name) is required for clone"}
         name = _extract_repo_name(repository)
+        if name in (".", ".."):
+            return {"error": f"Invalid repository name: {name!r}"}
         destination = (self._repos_dir(context) / name).resolve()
         base = Path(context.project_fs_path).resolve()
         if not destination.is_relative_to(base):
@@ -411,8 +419,14 @@ class GitRepoTool(Tool):
             return error
         self._repos_dir(context).mkdir(parents=True, exist_ok=True)
         command = ["clone", "--depth", "1", "--no-single-branch"]
-        if params.get("branch"):
-            command += ["--branch", params["branch"]]
+        branch = params.get("branch")
+        if branch is not None:
+            # _valid_branch rejects empty / traversal / option-like values —
+            # every other git op validates it; clone was the only exception
+            # (a malformed value would land in argv as --branch payload).
+            if not isinstance(branch, str) or not self._valid_branch(branch):
+                return {"error": f"Invalid branch name: {branch!r}"}
+            command += ["--branch", branch]
         result = await self._run_git(
             command + [url, str(destination)], self._repos_dir(context), _TIMEOUT_CLONE, token
         )
@@ -890,6 +904,11 @@ class GitRepoTool(Tool):
             # Fork fallback: push straight to the fork's URL (built from the
             # configured host) instead of origin. No remote bookkeeping, and the
             # token still travels only via the askpass helper, never the URL.
+            # Same shape check as clone's repository parameter — anything
+            # outside owner/name would push the project token's credentials
+            # to an arbitrary repo on the configured host.
+            if not _REPO_PATH_RE.fullmatch(target_repository):
+                return {"error": "Invalid target_repository (expected owner/name, e.g. 'my-fork/agent-world')"}
             base = context.cfg("GIT_BASE_URL", "")
             if not base:
                 return {"error": "GIT_BASE_URL not configured — cannot resolve fork push target"}

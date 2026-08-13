@@ -30,10 +30,13 @@ exactly that, so ``python -m pytest`` keeps working even on Windows).
 Residual risks (accepted, defense-in-depth only):
   - Non-Python commands spawned via ``subprocess`` from guarded Python are not
     covered in non-strict mode (strict mode, ``_AGENT_BLOCK_SUBPROCESS=1``,
-    denies the ``subprocess.Popen`` call itself, with a narrow fc-list/fc-cache
-    allowlist for matplotlib's font probing; ``import subprocess`` stays
-    allowed because matplotlib/pandas need it).
-  - ``os.posix_spawn``/``os.spawn*`` and fd-inherited operations are not hooked.
+    denies the ``subprocess.Popen`` call itself — and patches the audit-free
+    ``os.posix_spawn*`` plus rejects the ``os.spawn``/``os.fork`` audit events
+    — with a narrow fc-list/fc-cache allowlist for matplotlib's font probing;
+    ``import subprocess`` stays allowed because matplotlib/pandas need it).
+    ``os.fork``/``os.forkpty`` emit the same ``os.fork`` audit event and are
+    denied with the rest: a forked child would survive the parent's kill
+    (kill only reaches the direct child) and keep running unguarded.
   - ``os.stat``/``os.lstat``/``os.access``/``os.readlink`` emit NO audit events
     in CPython 3.12 (verified on Linux and Windows despite the docs table), so
     pure metadata/existence probing of outside paths is not blocked. File
@@ -147,6 +150,21 @@ if _project_root:
     # below — the actual escape path — and the tool's text-level regex already
     # blocks user code that names subprocess explicitly.
 
+    if _STRICT:
+        # os.posix_spawn/os.posix_spawnp emit NO audit event (verified in
+        # CPython 3.12) — they would bypass the Popen block below and run an
+        # unguarded child (cat /etc/passwd, any binary). Patch them at
+        # startup so the denial matches the Popen one; the os.spawn* family
+        # is covered by the "os.spawn" audit event in _dispatch.
+        def _deny_posix_spawn(*_args, **_kwargs):
+            raise PermissionError(
+                "[agent-guard] os.posix_spawn is blocked in the strict "
+                "sandbox; use the shell tool for external commands"
+            )
+        for _spawn_name in ("posix_spawn", "posix_spawnp"):
+            if hasattr(os, _spawn_name):
+                setattr(os, _spawn_name, _deny_posix_spawn)
+
     # Reentrancy guard: canonicalizing a path may itself trigger audited
     # syscalls (e.g. realpath's lstat on Linux). Those inner events must not
     # be re-checked — the parent components of a legitimate in-project path
@@ -258,7 +276,7 @@ if _project_root:
                 _check("read", path, _READ_ROOTS)
             return
 
-        if event in ("os.system", "os.exec"):
+        if event in ("os.system", "os.exec", "os.spawn", "os.fork"):
             raise PermissionError(
                 f"[agent-guard] {event} is blocked in the agent sandbox; "
                 "use the shell tool instead"

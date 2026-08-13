@@ -6,7 +6,7 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.database import get_db
@@ -106,7 +106,14 @@ async def get_latest_conversation(
     conv = result.scalar_one_or_none()
     if not conv:
         return None
-    return {"conversation_id": str(conv.conversation_id)}
+    # Token figures ride along so a page reload restores the ContextMeter
+    # immediately — the client has no other cheap source (token_update
+    # events only fire while a run is active).
+    return {
+        "conversation_id": str(conv.conversation_id),
+        "tokens_used": conv.tokens_used,
+        "token_budget": conv.token_budget,
+    }
 
 
 @router.get("/projects/{project_id}/conversations")
@@ -229,8 +236,27 @@ async def delete_conversation(
     # policy as the compress endpoint.
     if ws_manager.is_turn_active(conversation_id):
         raise HTTPException(status_code=409, detail="Agent 正在运行，请等待完成后再删除。")
-    conversation.status = "deleted"
-    await db.flush()
+    # Guarded update — the is_turn_active check is advisory: a turn can claim
+    # the conversation between that check and this UPDATE. Only a
+    # status='active' row may be soft-deleted; if a turn re-activated it
+    # meanwhile, rowcount stays 0 and the delete refuses instead of racing
+    # the running turn.
+    result = await db.execute(
+        update(Conversation)
+        .where(
+            Conversation.conversation_id == conversation_id,
+            Conversation.status == "active",
+        )
+        .values(status="deleted")
+    )
+    if result.rowcount == 0:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Agent 正在运行，请等待完成后再删除。")
+    # Commit before the (slow) media rmtree: a turn claimed while the status
+    # change was still uncommitted would see status='active', run a full turn,
+    # and its reply would land in a conversation deleted moments later —
+    # visible to nobody but the tokens were spent.
+    await db.commit()
     # Best-effort disk cleanup: uploads and generated images for this
     # conversation live under {PROJECTS_ROOT}/{slug}/.tmp/media/{id}/ and were
     # never reclaimed on delete — soft-deleted conversations' media (privacy
@@ -248,6 +274,15 @@ async def delete_conversation(
     except Exception:
         # The conversation delete itself must never fail because disk
         # cleanup failed — media is best-effort only.
+        pass
+    # In-memory upload store too: the is_turn_active guard above guarantees no
+    # turn is consuming these bytes, so they are dead weight on the global
+    # upload quota until the TTL sweep — and privacy data of a deleted
+    # conversation should not linger in memory at all.
+    try:
+        from api.routers.media import drop_uploads
+        drop_uploads(conversation_id)
+    except Exception:
         pass
     return {"ok": True}
 

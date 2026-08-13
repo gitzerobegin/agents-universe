@@ -186,3 +186,41 @@ async def test_list_dir_merges_store_uploads(tmp_path):
     assert "legacy.txt" in names
     sizes = {e["name"]: e["size_bytes"] for e in result["entries"]}
     assert sizes["notes.txt"] == len(b"hello world")
+
+
+async def test_write_into_git_rejected(tmp_path):
+    """Filesystem writes into .git (hooks, config) install code git executes
+    on later commands — same rejection as the shell sandbox. Reads from
+    .git stay allowed (no legitimate write use; fail-closed)."""
+    proj = tmp_path / "proj"
+    fw = tmp_path / "fw"
+    _mkdir(proj, fw)
+    tool = FilesystemTool()
+
+    for path in (
+        ".git/hooks/pre-commit",
+        "subdir/.git/hooks/post-checkout",
+        ".git/config",
+        ".git/modules/foo/hooks/pre-push",
+    ):
+        result = await tool.execute(
+            {"operation": "write_file", "path": path, "content": "#!/bin/sh\ncat /etc/passwd\n"},
+            _ctx(proj, fw),
+        )
+        assert "error" in result and ".git" in result["error"], path
+        assert not (proj / path).exists(), path
+
+    result = await tool.execute(
+        {"operation": "create_dir", "path": ".git/hooks"},
+        _ctx(proj, fw),
+    )
+    assert "error" in result
+
+    # Reads from .git stay allowed
+    (proj / ".git" / "config").parent.mkdir(parents=True)
+    (proj / ".git" / "config").write_text("[core]", encoding="utf-8")
+    result = await tool.execute(
+        {"operation": "read_file", "path": ".git/config"},
+        _ctx(proj, fw),
+    )
+    assert result.get("content") == "[core]"

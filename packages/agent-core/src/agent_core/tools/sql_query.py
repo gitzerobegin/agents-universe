@@ -80,6 +80,42 @@ def _strip_comments(query: str) -> str:
             i += 1
     return "".join(out)
 
+
+def _mask_string_literals(query: str) -> str:
+    """Blank out the contents of '...' literals, keeping the quotes.
+
+    The keyword/table blocklists must not trip on data inside literals
+    (``SELECT 'DROP TABLE'`` is a harmless read) — but they must still see
+    real identifiers, which never appear inside quotes. Masking the checked
+    text is deterministic and leaves the executed text untouched, so
+    validate-and-execute-the-same-text still holds.
+    """
+    out: list[str] = []
+    i, n = 0, len(query)
+    in_literal = False
+    while i < n:
+        ch = query[i]
+        if in_literal:
+            if ch == "'":
+                if i + 1 < n and query[i + 1] == "'":
+                    out.append("  ")  # escaped '' stays inside the literal
+                    i += 2
+                else:
+                    out.append(ch)
+                    in_literal = False
+                    i += 1
+            else:
+                out.append(" ")
+                i += 1
+        elif ch == "'":
+            in_literal = True
+            out.append(ch)
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
 # Tables that contain encrypted credentials or sensitive user data.
 # Queries referencing these are blocked to prevent token/secret exfiltration.
 _BLOCKED_TABLES = re.compile(
@@ -104,13 +140,15 @@ def _validate_readonly_select(query: str) -> tuple[str | None, str]:
         return "Empty query", stripped
     if not stripped.upper().startswith(("SELECT", "WITH")):
         return "Only SELECT queries are allowed. Use 'operation' for server operations.", stripped
-    # Reject statement batching: no semicolons except one optional trailing
-    if ";" in stripped.rstrip().rstrip(";"):
+    # Reject statement batching: no semicolons except one optional trailing.
+    # Run on the literal-masked text — a ';' inside a string is data, not a
+    # statement separator (`SELECT 'a;b'` is a single legit read).
+    if ";" in _mask_string_literals(stripped).rstrip().rstrip(";"):
         return "Multiple SQL statements are not allowed.", stripped
-    match = _FORBIDDEN_KEYWORDS.search(stripped)
+    match = _FORBIDDEN_KEYWORDS.search(_mask_string_literals(stripped))
     if match:
         return f"Forbidden keyword in read-only query: {match.group(0)}", stripped
-    table_match = _BLOCKED_TABLES.search(stripped)
+    table_match = _BLOCKED_TABLES.search(_mask_string_literals(stripped))
     if table_match:
         return f"Access to credential table is blocked: {table_match.group(0)}", stripped
     return None, stripped

@@ -5,7 +5,7 @@
       <button class="icon-btn" title="清空" @click="memoryStore.clearSessionNotes()">✕</button>
     </div>
     <div v-if="!memoryStore.sessionNotes.length" class="memory-empty">暂无笔记</div>
-    <div v-for="note in memoryStore.sessionNotes" :key="note.timestamp" class="session-note">
+    <div v-for="(note, index) in memoryStore.sessionNotes" :key="`${note.timestamp}-${index}`" class="session-note">
       <span class="session-note-time">{{ relativeTime(new Date(note.timestamp).toISOString()) }}</span>
       <p class="session-note-text">{{ note.note }}</p>
     </div>

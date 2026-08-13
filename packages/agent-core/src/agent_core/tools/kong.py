@@ -288,7 +288,27 @@ class KongTool(Tool):
                 kwargs["params"] = merged_params
             if method in ("POST", "PUT", "PATCH") and raw_body is not None:
                 kwargs["json"] = raw_body
-            resp = await http.request(method, url, **kwargs)
+            # Stream the body with a byte cap — a plain request() buffers the
+            # whole payload before the checks below could see it, so an
+            # oversized backend response would still exhaust memory.
+            async with http.stream(method, url, **kwargs) as resp:
+                status = resp.status_code
+                response_headers = dict(resp.headers)
+                content_type = response_headers.get("content-type", "")
+                # Fast-fail on an explicit oversized Content-Length.
+                _cl = response_headers.get("content-length", "")
+                if _cl.isdigit() and int(_cl) > _MAX_RESPONSE:
+                    _log.warning("kong response too large: %s %s (%s bytes)", method, url, _cl)
+                    return {"error": f"Kong response too large ({_cl} bytes > {_MAX_RESPONSE})"}
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_RESPONSE:
+                        _log.warning("kong response too large: %s %s (%d bytes)", method, url, total)
+                        return {"error": f"Kong response too large (> {_MAX_RESPONSE} bytes)"}
+                    chunks.append(chunk)
+                body_bytes = b"".join(chunks)
         except httpx.TimeoutException:
             _log.warning("kong request timeout: %s %s", method, url)
             return {"error": "Request timed out"}
@@ -296,22 +316,13 @@ class KongTool(Tool):
             _log.warning("kong request failed: %s %s | %s", method, url, e)
             return {"error": f"Kong request failed: {e}"}
 
-        # Byte-level response cap: reject by content-length before parsing so
-        # an oversized backend payload never fully enters memory or the LLM
-        # context .
-        _cl = resp.headers.get("content-length", "")
-        if _cl.isdigit() and int(_cl) > _MAX_RESPONSE:
-            _log.warning("kong response too large: %s %s (%s bytes)", method, url, _cl)
-            return {"error": f"Kong response too large ({_cl} bytes > {_MAX_RESPONSE})"}
-
-        content_type = resp.headers.get("content-type", "")
-        if "json" in content_type and len(resp.content) <= _MAX_RESPONSE:
+        if "json" in content_type and total <= _MAX_RESPONSE:
             try:
-                body = resp.json()
+                body = json.loads(body_bytes.decode("utf-8", errors="replace"))
             except Exception:
-                body = resp.text[:_MAX_RESPONSE]
+                body = body_bytes.decode("utf-8", errors="replace")[:_MAX_RESPONSE]
         else:
-            body = resp.text[:_MAX_RESPONSE]
+            body = body_bytes.decode("utf-8", errors="replace")[:_MAX_RESPONSE]
 
         # gateways echo the x-api-key back in error bodies ("invalid
         # x-api-key: <token>") — scrub the resolved token before the body
@@ -325,11 +336,11 @@ class KongTool(Tool):
             body = _redact_secret_values(body, {token_key: token})
 
         result: dict[str, Any] = {
-            "status": resp.status_code,
+            "status": status,
             "content_type": content_type,
             "body": body,
         }
-        if resp.status_code >= 400:
-            _log.warning("kong HTTP %d: %s %s | response: %s", resp.status_code, method, url, str(body)[:500])
-            result["error"] = f"HTTP {resp.status_code}"
+        if status >= 400:
+            _log.warning("kong HTTP %d: %s %s | response: %s", status, method, url, str(body)[:500])
+            result["error"] = f"HTTP {status}"
         return result

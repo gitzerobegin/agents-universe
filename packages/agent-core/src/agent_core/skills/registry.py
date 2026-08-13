@@ -61,7 +61,7 @@ class SkillRegistry:
                 continue
             # A blank trigger (frontmatter typo like `triggers: [""]`) is
             # substring-matched by every message — require a non-blank trigger.
-            if any(t.strip() and t.lower() in text_lower for t in s.triggers):
+            if any(str(t).strip() and str(t).lower() in text_lower for t in s.triggers):
                 matched.append(s)
 
         return matched

@@ -111,3 +111,21 @@ async def test_load_project_context_compat_path_enforces_ownership(tmp_path):
     )
     assert result.loaded_content == {"system/ok": "ok"}
     assert "system/evil" not in result.overflow_slugs
+
+
+async def test_try_read_file_strips_utf8_bom(tmp_path):
+    """A UTF-8 BOM (Windows editors) must not stick to the frontmatter —
+    \ufefftitle would break metadata parsing and hash matching."""
+    proj = tmp_path / "proj" / "knowledge"
+    proj.mkdir(parents=True)
+    f = proj / "bom.md"
+    f.write_bytes(b"\xef\xbb\xbf---\ntitle: BOM File\n---\nBody text")
+
+    text = await _try_read_file(
+        _entry("bom", str(f), project_id="p1"),
+        project_knowledge_dir=str(proj),
+    )
+
+    assert text is not None
+    assert not text.startswith("\ufeff")
+    assert text.startswith("---")

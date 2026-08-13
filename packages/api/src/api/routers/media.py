@@ -62,6 +62,7 @@ _MAX_CONVERSATION_UPLOAD_BYTES = 64 * 1024 * 1024
 class _UploadEntry:
     data: bytes
     expires_at: float
+    stored_at: float  # upload time — lets a turn boundary drop only prior uploads
 
 
 _uploads: dict[tuple[str, str], _UploadEntry] = {}  # (conversation_id, filename) -> entry
@@ -91,7 +92,7 @@ def store_upload(conversation_id: str, filename: str, data: bytes) -> None:
             status_code=413,
             detail="Too many uploads for this conversation — send the message or wait for them to expire, then retry",
         )
-    _uploads[(conversation_id, filename)] = _UploadEntry(data, time.time() + _UPLOAD_TTL_SECONDS)
+    _uploads[(conversation_id, filename)] = _UploadEntry(data, time.time() + _UPLOAD_TTL_SECONDS, time.time())
 
 
 def get_upload(conversation_id: str, filename: str) -> bytes | None:
@@ -111,11 +112,18 @@ def list_upload_names(conversation_id: str) -> list[str]:
     return [fname for (cid, fname) in _uploads if cid == conversation_id]
 
 
-def drop_uploads(conversation_id: str) -> None:
-    """Release all uploads for a conversation — called when the turn ends."""
+def drop_uploads(conversation_id: str, older_than: float | None = None) -> None:
+    """Release a conversation's uploads — called when the turn ends.
+
+    With *older_than*, only entries uploaded before that moment are dropped:
+    an upload made during the turn (or while waiting for a reply) survives the
+    turn boundary and stays available for the next send, instead of being
+    wiped by every turn end while the TTL still promises an hour.
+    """
     _sweep_expired()
-    for key in [k for k in _uploads if k[0] == conversation_id]:
-        _uploads.pop(key, None)
+    for key, entry in [(k, e) for k, e in _uploads.items() if k[0] == conversation_id]:
+        if older_than is None or entry.stored_at < older_than:
+            _uploads.pop(key, None)
 
 
 def _image_size_bytes(data: bytes) -> tuple[int, int] | None:

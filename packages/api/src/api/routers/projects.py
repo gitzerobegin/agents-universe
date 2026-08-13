@@ -122,6 +122,15 @@ async def create_project(
 
     # 2. Compute filesystem path
     fs_path = PROJECTS_ROOT / slug
+    # A workspace directory with no DB row (manual creation, leftover from a
+    # failed deletion) must not be silently adopted: template copy2 would
+    # overwrite same-named files inside it and the new project would manage a
+    # workspace it never created. Refuse the slug before the DB insert.
+    if fs_path.exists() or fs_path.is_symlink():
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "slug_conflict", "message": "工作区路径已被占用，请更换项目名称"},
+        )
 
     # 3. Insert project record — commit DB first to release locks quickly.
     # The slug check above is check-then-insert: a concurrent request can win
@@ -143,6 +152,14 @@ async def create_project(
             suffix += 1
             slug = f"{base_slug}-{suffix}"
             fs_path = PROJECTS_ROOT / slug
+            # The pre-insert existence check ran for the FIRST slug only — a
+            # retried slug may sit on a leftover (DB-less) directory from a
+            # failed creation/deletion and must not be silently adopted.
+            if fs_path.exists() or fs_path.is_symlink():
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "slug_conflict", "message": "工作区路径已被占用，请更换项目名称"},
+                )
     else:
         raise HTTPException(
             status_code=409,
@@ -196,6 +213,8 @@ async def create_project(
                     rel = template_file.relative_to(KNOWLEDGE_TEMPLATE_DIR)
                     dest = knowledge_dir / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.exists():
+                    continue  # never overwrite an existing workspace file
                 shutil.copy2(template_file, dest)
         return knowledge_dir
 

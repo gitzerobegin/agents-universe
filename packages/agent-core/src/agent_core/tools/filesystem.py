@@ -47,12 +47,17 @@ def _normalize_rel_path(rel_path: str, project_fs_path: str) -> str:
 
     normalized = normalized.lstrip("/")
 
-    # Strip "projects/slug/" prefix
-    prefix_pattern = re.compile(rf"^projects/{re.escape(slug)}/", re.IGNORECASE)
-    normalized = prefix_pattern.sub("", normalized)
+    # Strip "projects/slug/" prefix — only when no real projects/{slug}/
+    # subdirectory exists; the model may legitimately mean that subdir (e.g.
+    # a monorepo checkout inside the workspace).
+    if not (base / "projects" / slug).is_dir():
+        prefix_pattern = re.compile(rf"^projects/{re.escape(slug)}/", re.IGNORECASE)
+        normalized = prefix_pattern.sub("", normalized)
 
-    # Strip bare "slug/" prefix (only if it matches the current project slug)
-    if normalized.startswith(f"{slug}/"):
+    # Strip bare "slug/" prefix — same guard: with a real top-level {slug}/
+    # subdirectory, `web/index.html` means the subdir, not a path prefix to
+    # strip (which would silently read/write/delete the WRONG file).
+    if normalized.startswith(f"{slug}/") and not (base / slug).is_dir():
         normalized = normalized[len(slug) + 1:]
 
     return normalized or rel_path
@@ -64,7 +69,9 @@ def _read_file(target: Path, rel_path: str) -> dict[str, Any]:
         # context (mirrors api_request's 5MB cap.
         if target.stat().st_size > _MAX_READ_BYTES:
             return {"error": f"Cannot read {rel_path}: file too large ({target.stat().st_size} bytes > {_MAX_READ_BYTES})"}
-        content = target.read_text(encoding="utf-8")
+        # BOM (VS Code saves) would stick to the content and break consumers
+        # that expect clean markdown/text.
+        content = target.read_text(encoding="utf-8").lstrip("\ufeff")
     except UnicodeDecodeError:
         _log.warning("filesystem read_file: not UTF-8: %s", rel_path)
         return {"error": f"Cannot read {rel_path}: file is not valid UTF-8 (binary?)"}
@@ -155,6 +162,16 @@ class FilesystemTool(Tool):
     async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         operation = params["operation"]
         rel_path = _normalize_rel_path(params["path"], context.project_fs_path)
+
+        # Writes into .git (hooks, config) install code git executes
+        # unvalidated on later commands or let config repoint hooksPath —
+        # the shell sandbox rejects these targets, the filesystem tool must
+        # too (nested repos: subdir/.git/hooks, submodules:
+        # .git/modules/<name>/hooks). Reads from .git stay allowed.
+        if operation in ("write_file", "delete_file", "create_dir"):
+            _git_rel = rel_path.replace("\\", "/")
+            if ".git" in _git_rel.split("/"):
+                return {"error": ".git 目录为只读：hooks/config 会被 git 在后续命令中执行，请写到项目其他位置"}
 
         # Framework dirs (agents/, workflows/, knowledge/_template/) are read
         # from the framework root. agents/ and workflows/ are overlay paths:

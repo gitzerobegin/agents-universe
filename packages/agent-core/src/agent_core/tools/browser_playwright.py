@@ -74,6 +74,11 @@ class BrowserPlaywrightTool(Tool):
     async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         operation = params["operation"]
 
+        # The page is a session-scoped resource (like the browser): read and
+        # write it through the shared context so a task clone reuses the
+        # session's page and cleanup() can close it.
+        owner = getattr(context, "_shared", None) or context
+
         # Initialize browser lazily, sharing the session lifecycle with other tools.
         try:
             browser = await context.ensure_browser()
@@ -82,7 +87,7 @@ class BrowserPlaywrightTool(Tool):
             return {"error": f"Failed to start browser ({type(e).__name__}): {msg}. Run: playwright install chromium"}
 
         # Get or create a page; recreate if previous page was closed or crashed
-        page = getattr(context, "_browser_page", None)
+        page = getattr(owner, "_browser_page", None)
         if page is not None:
             try:
                 await page.title()
@@ -92,12 +97,12 @@ class BrowserPlaywrightTool(Tool):
                 except Exception:
                     pass
                 page = None
-                context._browser_page = None
+                owner._browser_page = None
 
         if page is None:
             ignore_https = not getattr(context, "browser_ssl_verify", True)
             page = await browser.new_page(ignore_https_errors=ignore_https)
-            context._browser_page = page
+            owner._browser_page = page
             # SSRF interception is registered ONCE and stays for the
             # page's lifetime. It was first registered inside `goto` and unrouted
             # in finally — a later click (link navigation), form submit, or
@@ -176,7 +181,7 @@ class BrowserPlaywrightTool(Tool):
                             await page.close()
                         except Exception:
                             pass
-                        context._browser_page = None
+                        owner._browser_page = None
                         return {"error": f"URL blocked by SSRF protection: {e}"}
                 finally:
                     page.remove_listener("requestfailed", _on_request_failed)
@@ -247,7 +252,7 @@ class BrowserPlaywrightTool(Tool):
         except Exception as e:
             # If page crashed, clear reference so next call creates a fresh one
             if "Target closed" in str(e) or "crashed" in str(e).lower():
-                context._browser_page = None
+                owner._browser_page = None
             return {"error": str(e)}
 
         return {"error": f"Unknown operation: {operation}"}

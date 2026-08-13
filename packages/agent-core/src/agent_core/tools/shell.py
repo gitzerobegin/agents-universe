@@ -11,7 +11,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ..sandbox import python_guard_env, validate_command
+from ..sandbox import (
+    python_guard_env,
+    spawn_in_new_session,
+    terminate_process_tree,
+    validate_command,
+)
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
@@ -164,7 +169,7 @@ async def _resolve_env_refs(
 _ALLOWED_CMDS = re.compile(
     r"^(git|ls|cat|grep|find|jq|echo|printf|pwd|head|tail|wc|sort|uniq|diff|"
     r"mkdir|cp|mv|touch|stat|file|date|basename|dirname|"
-    r"which|whoami|uname|env|printenv|test|"
+    r"which|whoami|uname|printenv|test|"
     r"sed|awk|gawk|cut|tr|"
     r"npx|npm|node|python3?|java|javac|mvn)"
     r"(?:\s|$)"
@@ -235,8 +240,9 @@ class ShellTool(Tool):
     prompt_hint = (
         "Allowed commands: git, ls, cat, grep, find, jq, sed, awk, cut, tr, "
         "echo, printf, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, "
-        "touch, stat, file, date, basename, dirname, which, whoami, uname, env, "
+        "touch, stat, file, date, basename, dirname, which, whoami, uname, "
         "printenv, test, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
+        "Set environment variables with VAR=value prefixes. "
         "Never use `cd` - use the `cwd` parameter instead. `git clone` is blocked - "
         "use the `git_repo` tool to clone repositories. "
         "ALL paths must be relative to the project root - absolute paths, ~, and ../ "
@@ -249,7 +255,7 @@ class ShellTool(Tool):
         "`git clone` is blocked in shell - clone repositories with the `git_repo` tool. "
         "Allowed: git, ls, cat, grep, find, jq, echo, printf, pwd, head, tail, wc, "
         "sort, uniq, diff, mkdir, cp, mv, touch, stat, file, date, basename, dirname, "
-        "which, whoami, uname, env, printenv, test, sed, awk, gawk, cut, tr, "
+        "which, whoami, uname, printenv, test, sed, awk, gawk, cut, tr, "
         "npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
         "Every command in a compound pipeline (separated by ; | && ||) must be in the allowlist. "
         "All paths must stay inside the current project: absolute paths, '~', and '..' segments are rejected "
@@ -383,6 +389,9 @@ class ShellTool(Tool):
                     stderr=asyncio.subprocess.PIPE,
                     cwd=cwd,
                     env=env,
+                    # Own session on POSIX so a backgrounded grandchild dies
+                    # with the tree on timeout/abort.
+                    **spawn_in_new_session(),
                 )
             else:
                 proc = await asyncio.create_subprocess_shell(
@@ -397,13 +406,13 @@ class ShellTool(Tool):
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_value)
         except asyncio.TimeoutError:
-            proc.kill()
+            terminate_process_tree(proc)
             await proc.wait()
             return {"error": f"Command timed out after {timeout_value}s"}
         except asyncio.CancelledError:
             # Task cancelled (user abort / session close): the child must not
             # keep running with side effects (git push, npm install, writes).
-            proc.kill()
+            terminate_process_tree(proc)
             await proc.wait()
             raise
 
@@ -421,13 +430,22 @@ class ShellTool(Tool):
             "exit_code": proc.returncode,
         }
 
+    @staticmethod
+    def _strip_env_prefix(command: str) -> str:
+        """Leading VAR=value assignments (FOO=bar npm ...) before the command word."""
+        seg = command.split()
+        idx = 0
+        while idx < len(seg) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[idx]):
+            idx += 1
+        return " ".join(seg[idx:]) if idx else command
+
     def _inject_npm_cache_env(self, command: str, cwd: str) -> str:
         """Prefix npm/npx commands with a writable cache directory.
 
         Linux containers support symlinks, so npm creates local package binaries in
         ``node_modules/.bin`` without disabling bin links.
         """
-        if not re.match(r"^(npm|npx)\b", command):
+        if not re.match(r"^(npm|npx)\b", self._strip_env_prefix(command)):
             return command
         if "npm_config_cache=" not in command and "--cache" not in command:
             if sys.platform != "win32":
@@ -443,7 +461,7 @@ class ShellTool(Tool):
         generated Playwright tests invoke the local ``playwright`` and ``tsc``
         shims, so checking only for the node_modules directory is insufficient.
         """
-        if not re.match(r"^(npx\b|npm\s+(?:run\b|test\b|install\b|i\b))", command):
+        if not re.match(r"^(npx\b|npm\s+(?:run\b|test\b|install\b|i\b))", self._strip_env_prefix(command)):
             return None
 
         cwd_path = Path(cwd)
@@ -503,6 +521,7 @@ class ShellTool(Tool):
                 proc = await asyncio.create_subprocess_exec(
                     *_SHELL_ARGS, install_cmd, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE, cwd=str(pkg_dir), env=env,
+                    **spawn_in_new_session(),
                 )
             else:
                 proc = await asyncio.create_subprocess_shell(
@@ -515,12 +534,12 @@ class ShellTool(Tool):
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_NPM_INSTALL_TIMEOUT)
         except asyncio.TimeoutError:
-            proc.kill()
+            terminate_process_tree(proc)
             await proc.wait()
             _log.warning("npm dependency install timed out in %s", pkg_dir)
             return f"npm dependency install timed out after {_NPM_INSTALL_TIMEOUT}s"
         except asyncio.CancelledError:
-            proc.kill()
+            terminate_process_tree(proc)
             await proc.wait()
             raise
         stderr_text = stderr.decode(errors="replace")[:_MAX_OUTPUT]
@@ -538,13 +557,19 @@ class ShellTool(Tool):
                         retry_proc = await asyncio.create_subprocess_exec(
                             *_SHELL_ARGS, retry_cmd, stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE, cwd=str(pkg_dir), env=env,
+                            **spawn_in_new_session(),
                         )
                     else:
                         retry_proc = await asyncio.create_subprocess_shell(
                             retry_cmd, stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE, cwd=str(pkg_dir), env=env,
                         )
-                    _, retry_stderr = await asyncio.wait_for(retry_proc.communicate(), timeout=_NPM_INSTALL_TIMEOUT)
+                    try:
+                        _, retry_stderr = await asyncio.wait_for(retry_proc.communicate(), timeout=_NPM_INSTALL_TIMEOUT)
+                    except asyncio.TimeoutError:
+                        terminate_process_tree(retry_proc)
+                        await retry_proc.wait()
+                        raise
                     retry_stderr_text = retry_stderr.decode(errors="replace")[:_MAX_OUTPUT]
                     if retry_proc.returncode != 0:
                         _log.warning("npm retry failed (exit=%d) in %s: %s", retry_proc.returncode, pkg_dir, retry_stderr_text[:500])

@@ -49,7 +49,8 @@ async def _read_knowledge_file(path: Path) -> str:
             f"{MAX_FILE_SIZE} byte load limit. Split the file or lower its "
             f"knowledge_level."
         )
-    return await asyncio.to_thread(path.read_text, "utf-8")
+    # A UTF-8 BOM would stick to the content start and skew hash/parse.
+    return (await asyncio.to_thread(path.read_text, "utf-8")).lstrip("\ufeff")
 
 
 def _safe_resolve(slug: str, knowledge_dir: Path) -> Path | None:
@@ -283,7 +284,12 @@ class KnowledgeRWTool(Tool):
                 "with knowledge_level: detail)."
             )}
 
-        file_path = knowledge_dir / f"{slug}.md"
+        file_path = _safe_resolve(slug, knowledge_dir)
+        if file_path is None:
+            # _safe_resolve also rejects a slug whose file already exists as
+            # a symlink pointing outside the knowledge dir (resolve_within
+            # realpaths) — writing there would overwrite an external file.
+            return {"error": f"Invalid or escaping slug: {slug!r}"}
 
         def _do_write() -> dict:
             file_path.parent.mkdir(parents=True, exist_ok=True)

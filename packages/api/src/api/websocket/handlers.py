@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import logging
+import time
 import uuid as _uuid_mod
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -100,14 +101,22 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
 
     # If an agent session is already running (e.g. user switched away and
     # came back), send a sync event so the client can restore streaming
-    # state before receiving new events.
+    # state before receiving new events. This send happens BEFORE the main
+    # loop's try block — a disconnect here (client closed mid-handshake)
+    # would otherwise skip the except WebSocketDisconnect cleanup and leave
+    # a dead socket pinned in manager._connections with its _abort_events
+    # and _session_memories. Clean up explicitly and bail.
     existing_session = manager.get_session(conversation_id)
     if existing_session:
-        await ws.send_json({
-            "type": "sync",
-            "streaming_text": existing_session.current_streaming_text,
-            "tool_calls": existing_session.current_tool_calls,
-        })
+        try:
+            await ws.send_json({
+                "type": "sync",
+                "streaming_text": existing_session.current_streaming_text,
+                "tool_calls": existing_session.current_tool_calls,
+            })
+        except Exception:
+            await manager.disconnect(conversation_id, ws)
+            return
 
     active_task: asyncio.Task | None = None
     try:
@@ -117,6 +126,12 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                 msg = json.loads(raw)
             except (json.JSONDecodeError, ValueError):
                 await ws.send_json({"type": "error", "message": "Invalid JSON"})
+                continue
+            # Legal JSON that is not an object ([] / "str" / 42 / null) would
+            # crash at msg.get() below and, via the outer except Exception,
+            # cancel the running agent turn — reject it like malformed JSON.
+            if not isinstance(msg, dict):
+                await ws.send_json({"type": "error", "message": "Invalid message format"})
                 continue
 
             if msg.get("type") == "ping":
@@ -202,19 +217,36 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                     content = msg.get("content", "")
                     attachments = msg.get("attachments") or []
                     # Same bounds the persist path enforces — an oversized
-                    # message must not be queued for the agent.
+                    # message must not be queued for the agent. attachments
+                    # must be a list too: a str/dict passes len() and later
+                    # AttributeErrors inside attachment validation.
                     if not isinstance(content, str) or len(content) > 200_000:
-                        await ws.send_json({"type": "error", "message": "Message content exceeds the 200,000 character limit"})
+                        # input_rejected (not "error"): the turn keeps streaming
+                        # and only the optimistic pending entry is settled — an
+                        # "error" event would clear the streaming state and pin
+                        # a permanent error message onto a running turn.
+                        await ws.send_json({"type": "input_rejected", "message_id": None, "content": content, "message": "Message content exceeds the 200,000 character limit"})
+                        continue
+                    if not isinstance(attachments, list):
+                        await ws.send_json({"type": "input_rejected", "message_id": None, "content": content, "message": "Message carries invalid attachments"})
                         continue
                     if len(attachments) > 10:
-                        await ws.send_json({"type": "error", "message": "Message carries more than 10 attachments"})
+                        await ws.send_json({"type": "input_rejected", "message_id": None, "content": content, "message": "Message carries more than 10 attachments"})
+                        continue
+                    if not content.strip() and not attachments:
+                        # An empty message would persist a blank user row and
+                        # run a full agent turn on nothing. Pure-attachment
+                        # messages stay legal.
+                        await ws.send_json({"type": "input_rejected", "message_id": None, "content": content, "message": "Message is empty"})
                         continue
                     sess = manager.get_session(conversation_id)
                     if sess is None:
                         # Turn claimed but session not yet registered (the
                         # history-load window) — buffer it; _handle_message
                         # drains into the session after register_session.
-                        manager.enqueue_pending_injection(conversation_id, msg)
+                        if not manager.enqueue_pending_injection(conversation_id, msg):
+                            await ws.send_json({"type": "input_rejected", "message_id": None, "content": content, "message": "Input queue is full. Wait for the agent to finish."})
+                            continue
                         await ws.send_json({"type": "input_queued", "message_id": None, "content": content})
                         continue
                     await _enqueue_injected_message(conversation_id, sess, msg)
@@ -222,16 +254,24 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                 try:
                     # Reset abort event before processing new message
                     manager.reset_abort(conversation_id)
-                    # Renew session TTL on each user message (skip in auth bypass mode)
-                    if not settings.auth_bypass_enabled:
-                        await save_session(redis, session_id, session_data, settings.session_ttl)
                 except Exception:
                     # The claim is only released by _handle_message's finally —
-                    # if the task is never created (save_session failed), the
-                    # conversation would stay claimed forever, rejecting every
-                    # later message even after Redis recovers.
+                    # if the task is never created, the conversation would
+                    # stay claimed forever, rejecting every later message.
                     manager.release_turn(conversation_id)
                     raise
+                # Renew session TTL on each user message — best-effort like
+                # the REST side (renew_session_ttl): a transient Redis
+                # failure must not drop the user's message or kill the
+                # connection, so the session entry simply ages out sooner.
+                if not settings.auth_bypass_enabled:
+                    try:
+                        await save_session(redis, session_id, session_data, settings.session_ttl)
+                    except Exception:
+                        _log.warning(
+                            "save_session failed for session %s (continuing)",
+                            session_id, exc_info=True,
+                        )
                 active_task = asyncio.create_task(
                     _handle_message(conversation_id, ws, msg, user_id)
                 )
@@ -247,7 +287,14 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                 "WS disconnected but agent still running for %s - continuing in background",
                 conversation_id,
             )
-        else:
+        elif not manager.is_turn_active(conversation_id):
+            # A PASSIVE connection (never sent a message) has no local
+            # active_task even while the background agent is still running —
+            # the session stays registered until the turn finishes. Without
+            # the is_turn_active guard, disconnecting such a connection would
+            # snapshot a PARTIAL conversation into episodic memories, and the
+            # existing-episode early-return in episodic_service would then
+            # permanently block the complete summary.
             asyncio.create_task(_maybe_generate_episode(conversation_id, user_id))
         await manager.disconnect(conversation_id, ws)
     except Exception as e:
@@ -302,6 +349,16 @@ async def _enqueue_injected_message(
             "message": "Message content exceeds the 200,000 character limit",
         })
         return
+    # attachments must be a list — a str/dict slides past len() and then
+    # _validate_attachment_url's att.get("url") AttributeErrors, taking the
+    # whole message down with it (injection path: consumed but never
+    # persisted, silently lost).
+    if not isinstance(attachments, list):
+        await manager.send(conversation_id, {
+            "type": "input_rejected", "message_id": None, "content": content,
+            "message": "Message carries invalid attachments",
+        })
+        return
     if len(attachments) > 10:
         await manager.send(conversation_id, {
             "type": "input_rejected", "message_id": None, "content": content,
@@ -318,13 +375,15 @@ async def _enqueue_injected_message(
     entry.persisted = asyncio.get_running_loop().create_future()
     if not session.enqueue_user_input(entry):
         await manager.send(conversation_id, {
-            "type": "error", "message": "Input queue is full. Wait for the agent to finish.",
+            "type": "input_rejected", "message_id": None, "content": content,
+            "message": "Input queue is full. Wait for the agent to finish.",
         })
         return
     # Watchdog: if the turn ends before the agent consumes this entry, it is
     # persisted as an ordinary user message so the user's words are never
-    # lost. (None task — no local turn task on this path.)
-    asyncio.create_task(_guard_injected_message(conversation_id, entry, None))
+    # lost. Watches THIS session — a new turn's session gets its own input
+    # queue and could never consume this entry.
+    asyncio.create_task(_guard_injected_message(conversation_id, entry, session))
     await manager.send(conversation_id, {
         "type": "input_queued",
         "message_id": entry.message_id,
@@ -333,30 +392,29 @@ async def _enqueue_injected_message(
 
 
 async def _guard_injected_message(
-    conversation_id: str, entry, task: asyncio.Task | None
+    conversation_id: str, entry, session
 ) -> None:
     """Persist an injected message as an ordinary user message when the turn
     ends before the agent consumed it.
 
     The agent consumes queued input only at step boundaries; a message sent
     just as the turn is finishing stays queued. This watchdog waits for the
-    turn to end (local *task* done, then the session deregistered), and if
-    the entry was never consumed, falls back to normal persistence and tells
-    the client with input_not_processed. Idempotency comes from the
-    pre-generated message_id PK — racing the forward_events persist of the
-    same message is safe either way.
+    owning session to be deregistered (the turn ended), and if the entry was
+    never consumed, falls back to normal persistence and tells the client
+    with input_not_processed. Idempotency comes from the pre-generated
+    message_id PK — racing the forward_events persist of the same message is
+    safe either way.
     """
     try:
-        if task is not None:
-            try:
-                await asyncio.shield(task)
-            except Exception:
-                pass  # the turn died; fall through to the session wait
-        # The session is deregistered when _handle_message unwinds.
+        # The session is deregistered when _handle_message unwinds. Waiting
+        # for ANY session would wait on the next turn's session too — it has
+        # its own input queue and can never consume this entry, so the
+        # orphan would sit until the conversation went fully idle.
         while True:
             if entry.consumed:
                 return
-            if manager.get_session(conversation_id) is None:
+            sess = manager.get_session(conversation_id)
+            if sess is None or sess is not session:
                 break
             await asyncio.sleep(0.2)
         if entry.consumed:
@@ -390,9 +448,24 @@ async def _persist_orphan_injection(conversation_id: str, entry) -> None:
         fs_path = await resolve_project_fs_path(str(project_id), gdb)
         if not fs_path:
             return
+        # Attachments expire with the turn: this watchdog's persist races the
+        # turn's finally drop_uploads, and a lost upload would otherwise fail
+        # the whole persist ("Attachment expired") — taking the message text
+        # down with it. Filter out unresolvable attachments so the user's
+        # words are still persisted; the remaining ones stay attached.
+        from api.routers.media import get_upload
+        from pathlib import Path as _Path
+        media_dir = _Path(fs_path) / ".tmp" / "media" / conversation_id
+        survivors = []
+        for att in entry.attachments or []:
+            path = _validate_attachment_url(att, str(project_id), conversation_id, media_dir)
+            if path is None:
+                continue
+            if get_upload(conversation_id, path.name) is not None or path.is_file():
+                survivors.append(att)
         _, persist_err = await _prepare_and_persist_user_message(
             gdb, conversation_id, str(project_id), str(fs_path),
-            entry.content, entry.attachments or [],
+            entry.content, survivors,
             set_title=False, message_id=entry.message_id,
         )
     await manager.send(conversation_id, {
@@ -430,6 +503,12 @@ def _validate_attachment_url(att: dict, project_id: str, conversation_id: str, m
     resolve inside the conversation's media dir. The file itself may live in
     the in-memory upload store (user uploads are never written to disk).
     """
+    # attachments is checked as a list by callers, but its ELEMENTS are
+    # client-supplied too — a non-dict element (str/int/None) would
+    # AttributeError on att.get below and take the whole turn down
+    # (message consumed but never persisted).
+    if not isinstance(att, dict):
+        return None
     from api.routers.media import _FILENAME_RE, get_upload
     url = str(att.get("url") or "")
     marker = url.find(_MEDIA_URL_MARKER)
@@ -525,6 +604,15 @@ async def _handle_message(
     from api.services.token_vault import decrypt
 
     settings = get_settings()
+
+    # Uploads made before this moment are this turn's consumed attachments and
+    # are released on exit; uploads arriving DURING the turn (user attaches a
+    # file while the agent runs) must survive for the next send.
+    turn_started = time.time()
+
+    # False until manager.register_session runs — a failure before that point
+    # leaves the claim-window buffer belonging to a dead turn (see finally).
+    session_registered = False
 
     req_token = request_id_var.set(str(_uuid_mod.uuid4())[:8])
     ctx_token = correlation_ctx_var.set({
@@ -770,7 +858,7 @@ async def _handle_message(
             # disk) for the duration of this turn — expose it to filesystem
             # tools so read_file can serve full content when the inline
             # preview was truncated or omitted.
-            from api.routers.media import list_upload_names as _list_upload_names
+            from api.routers.media import get_upload, list_upload_names as _list_upload_names
             tool_context.upload_file_lookup = lambda fname: get_upload(conversation_id, fname)
             tool_context.upload_file_names = lambda: _list_upload_names(conversation_id)
             tool_context.integration_settings = {
@@ -876,6 +964,7 @@ async def _handle_message(
 
             # Register session so conversation_ws can route user_selection_response messages
             manager.register_session(conversation_id, session)
+            session_registered = True
             # Drain messages buffered during the claim window (session not yet
             # registered) into the injection queue — the agent consumes them
             # at its first step boundary.
@@ -937,6 +1026,10 @@ async def _handle_message(
             # Set by the stream_end persist below; the handler tail waits on it
             # after a drain timeout so event_db isn't closed under the persist.
             _persist_guard: asyncio.Task | None = None
+            # Set by the user_message_injected persist below — same detached-
+            # task hazard: it must finish (or be cancelled) before the drain
+            # loop runs on the same event_db session.
+            _inj_guard: asyncio.Task | None = None
             # task_ids that received a terminal event (completed/failed/skipped)
             # this turn — the stale-task reconcile must never flip those rows.
             _terminal_task_ids: set[str] = set()
@@ -945,7 +1038,7 @@ async def _handle_message(
             _deferred_task_ids: set[str] = set()
 
             async def forward_events():
-                nonlocal _persist_guard, _terminal_task_ids, _deferred_task_ids
+                nonlocal _persist_guard, _inj_guard, _terminal_task_ids, _deferred_task_ids
                 _text_buf: str = ""
                 _tool_calls_buf: list[dict] = []
                 _images_buf: list[dict] = []
@@ -1054,13 +1147,18 @@ async def _handle_message(
                             # part of the LLM history at that point).
                             _inj_mid = event.data.get("message_id")
                             _inj_content = event.data.get("content", "")
-                            _inj_result, _inj_err = await asyncio.shield(
+                            # Named task (like _persist_guard): a teardown
+                            # cancel detaches the shield's inner task, which
+                            # must be tracked so the tail can wait on it
+                            # before draining on the same event_db session.
+                            _inj_guard = asyncio.create_task(
                                 _prepare_and_persist_user_message(
                                     event_db, conversation_id, project_id, fs_path,
                                     _inj_content, event.data.get("attachments") or [],
                                     set_title=False, message_id=_inj_mid,
                                 )
                             )
+                            _inj_result, _inj_err = await asyncio.shield(_inj_guard)
                             if _inj_err is not None:
                                 session.resolve_input_persisted(_inj_mid, False)
                                 await manager.send(conversation_id, {
@@ -1080,7 +1178,14 @@ async def _handle_message(
                                     "sequence_num": _inj_result.sequence_num,
                                 })
                         elif event.type == "agentic_loop_completed":
-                            _deferred_task_ids.update(event.data.get("deferred_task_ids") or [])
+                            # Normalize like the persist path: rows store
+                            # _norm_task_id (capped to 36 chars), so an
+                            # uncapped raw id here would fail the sweep's
+                            # notin_ match and get the deferred task swept
+                            # to failed while the agent still works on it.
+                            _deferred_task_ids.update(
+                                _norm_task_id(t) for t in (event.data.get("deferred_task_ids") or [])
+                            )
                         elif event.type == "task_plan_created":
                             await _persist_tasks(
                                 event_db, conversation_id, event.data.get("tasks", [])
@@ -1111,7 +1216,11 @@ async def _handle_message(
                         elif event.type in ("task_completed", "task_failed", "task_skipped"):
                             await _persist_terminal_task_event(event_db, conversation_id, event)
                             if event.data.get("task_id"):
-                                _terminal_task_ids.add(event.data.get("task_id"))
+                                # _norm_task_id keeps this set in sync with the
+                                # capped ids persisted in agent_tasks, or the
+                                # stale-task sweep would flip the completed
+                                # row to failed (notin_ mismatch).
+                                _terminal_task_ids.add(_norm_task_id(event.data.get("task_id")))
                     except asyncio.CancelledError:
                         # CancelledError is a BaseException — it must be surfaced
                         # (the previous silent catchless unwind dropped the
@@ -1179,6 +1288,16 @@ async def _handle_message(
                 await asyncio.wait_for(forward_task, timeout=30.0)
             except asyncio.TimeoutError:
                 forward_task.cancel()
+                # Let the cancelled task unwind completely — its except/finally
+                # (rollback/close on event_db) must finish BEFORE the drain
+                # loop below touches the same AsyncSession; two coroutines
+                # sharing one session interleave commits and rollbacks on the
+                # same greenlet. Short timeout so a stuck finally can't hang
+                # the cleanup forever.
+                try:
+                    await asyncio.wait_for(forward_task, timeout=5.0)
+                except (asyncio.CancelledError, Exception):
+                    pass
                 if _persist_guard is None:
                     # forward_task was cancelled before it consumed stream_end
                     # (or the stream carried no persistable content). If the
@@ -1197,6 +1316,20 @@ async def _handle_message(
                         _persist_guard.cancel()
                         _log.error(
                             "Assistant message persist did not complete for %s — message may be lost",
+                            conversation_id,
+                        )
+                # The injection persist is shielded inside forward_events — it
+                # survives the task's cancellation as a detached task still
+                # owning event_db. Wait it out before the drain loop touches
+                # the same session (interleaved commits/rollbacks would
+                # corrupt both).
+                if _inj_guard is not None and not _inj_guard.done():
+                    try:
+                        await asyncio.wait_for(_inj_guard, timeout=60.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        _inj_guard.cancel()
+                        _log.warning(
+                            "Injected message persist did not complete for %s — message may be lost",
                             conversation_id,
                         )
                 # The drain timed out: terminal task events still sitting in the
@@ -1265,13 +1398,6 @@ async def _handle_message(
                 await manager.send(conversation_id, {"type": "abort_ack"})
                 await manager.send(conversation_id, {"type": "stream_end", "message_id": None, "total_tokens": session.tokens_used})
 
-            # Clean up abort watcher
-            if abort_task and not abort_task.done():
-                try:
-                    abort_task.cancel()
-                except Exception:
-                    _log.debug("Failed to cancel abort_task for %s", conversation_id, exc_info=True)
-
             manager.deregister_session(conversation_id)
 
             from sqlalchemy import update
@@ -1283,13 +1409,15 @@ async def _handle_message(
             )
             await db.commit()
 
-    except Exception as e:
+    except BaseException as e:
         _log.error("_handle_message outer exception for %s (%s)", conversation_id, type(e).__name__, exc_info=True)
         error_message = "Agent execution failed. Check server logs for details."
         err_msg_id = str(_uuid_mod.uuid4())
         # Error path: DB sessions opened mid-turn (tool_db / event_db) were not
         # closed by the normal drain path — close them here to avoid leaking
         # connection pool slots. close() is idempotent, so double-close is safe.
+        # BaseException (incl. CancelledError) is caught so a cancelled turn
+        # still releases its sessions instead of leaking pool slots.
         for _sess_name in ("event_db", "tool_db"):
             _sess = locals().get(_sess_name)
             if _sess is not None:
@@ -1306,6 +1434,9 @@ async def _handle_message(
             await manager.send(conversation_id, {"type": "stream_end", "message_id": err_msg_id, "total_tokens": 0})
         except Exception:
             _log.debug("Failed to send outer error to client for %s", conversation_id)
+        # Re-raise so task cancellation stays visible (the task wrapper logs
+        # non-cancellation exceptions) — the finally block below still runs.
+        raise
     finally:
         # Release per-turn resources even on error paths: provider HTTP
         # clients, in-memory uploads, and correlation context.
@@ -1314,16 +1445,36 @@ async def _handle_message(
         # session registered forever and is_session_active() blocks every
         # future message on the conversation).
         manager.deregister_session(conversation_id)
-        # Buffered injections whose turn died before register_session (agent
-        # error during history load) — the next turn's drain self-heals and
-        # the UI already showed input_queued for them.
-        manager.discard_pending_injections(conversation_id)
+        # Clean up the abort watcher on EVERY exit path (normal, error,
+        # cancellation) — otherwise each failed/cancelled turn leaks a
+        # watcher holding the closed session, the finished agent_task and
+        # the abort event until the next Stop on the same conversation.
+        _abort_watcher = locals().get("abort_task")
+        if _abort_watcher is not None and not _abort_watcher.done():
+            try:
+                _abort_watcher.cancel()
+            except Exception:
+                _log.debug("Failed to cancel abort_task for %s", conversation_id)
+        # Buffered injections must NOT be discarded here: a message sent in
+        # the window after deregister_session (tokens update, commit,
+        # agent.close) was buffered with an input_queued ack and no watchdog
+        # — dropping it would lose the user's message for good. The next
+        # turn's drain (after register_session) consumes whatever is buffered.
+        # EXCEPTION: a turn that died BEFORE register_session (conversation
+        # lookup, provider config, or any early exception) never drained
+        # anything — its buffer belongs to a dead turn, and the next turn's
+        # drain would inject stale messages into an unrelated turn. Discard
+        # them; the UI's input_queued settles on the failed turn.
+        if not session_registered:
+            manager.discard_pending_injections(conversation_id)
         # In-memory uploads and correlation context first: a reconnecting
         # client can grab the turn claim the moment release_turn() runs, and
         # drop_uploads() would then wipe the uploads the new turn is
-        # validating mid-flight ("Attachment expired").
+        # validating mid-flight ("Attachment expired"). Drop only uploads from
+        # BEFORE this turn — a file attached while the agent was running
+        # belongs to the user's next send, not to this turn's cleanup.
         from api.routers.media import drop_uploads
-        drop_uploads(conversation_id)
+        drop_uploads(conversation_id, older_than=turn_started)
         request_id_var.reset(req_token)
         correlation_ctx_var.reset(ctx_token)
         manager.release_turn(conversation_id)
@@ -1387,6 +1538,20 @@ async def _load_history(db, conversation_id: str, media_dir: Path, max_messages:
             content=f"[{dropped_count} earlier messages were removed from context due to size limits. The conversation below is a partial history.]",
         ))
         history.append(Message(role="assistant", content="Understood, I'll continue from the available context."))
+    # Count attachment turns up front so the vision budget below lands on the
+    # NEWEST _REHYDRATE_IMAGE_TURNS turns. Counting inside the loop would
+    # hydrate the OLDEST ones instead — the current task's screenshots (the
+    # most relevant) are the ones that need vision.
+    total_image_turns = 0
+    for m in db_messages:
+        if m.role != "user" or not m.knowledge_refs:
+            continue
+        try:
+            refs = _json.loads(m.knowledge_refs)
+        except (ValueError, TypeError):
+            continue
+        if refs.get("images"):
+            total_image_turns += 1
     rehydrated_image_turns = 0
     for m in db_messages:
         tool_calls = None
@@ -1457,7 +1622,9 @@ async def _load_history(db, conversation_id: str, media_dir: Path, max_messages:
                         parts.append({"type": "text", "text": f"### Attachment: {prepared.get('name', '') or a.get('name', '')}\n{prepared['inline_text']}"})
                         continue
                 parts.append({"type": "text", "text": _attachment_ref_text(a, conversation_id)})
-            hydrate_imgs = rehydrated_image_turns < _REHYDRATE_IMAGE_TURNS
+            # total <= _REHYDRATE_IMAGE_TURNS: every turn hydrates (0 >= 0).
+            # total > limit: only the newest limit turns get vision.
+            hydrate_imgs = rehydrated_image_turns >= max(0, total_image_turns - _REHYDRATE_IMAGE_TURNS)
             for img in imgs:
                 if not isinstance(img, dict) or not img.get("url"):
                     continue
@@ -1621,8 +1788,19 @@ async def _prepare_and_persist_user_message(
     """
     if not isinstance(content, str) or len(content) > 200_000:
         return None, "Message content exceeds the 200,000 character limit"
+    # attachments must be a list — a str/dict slides past len() and then
+    # _validate_attachment_url's att.get("url") AttributeErrors, taking the
+    # whole message down with it (injection path: consumed but never
+    # persisted, silently lost).
+    if not isinstance(attachments, list):
+        return None, "Message carries invalid attachments"
     if len(attachments) > 10:
         return None, "Message carries more than 10 attachments"
+    if not content.strip() and not attachments:
+        # Empty message: no content and no attachments — a blank user row
+        # plus a full agent turn on nothing. Pure-attachment messages stay
+        # legal.
+        return None, "Message is empty"
 
     # Validate + prepare user attachments (uploaded earlier via POST
     # /api/media into the in-memory store). image_records /
@@ -1642,6 +1820,11 @@ async def _prepare_and_persist_user_message(
     user_attachments: list[dict] = []
     image_records: list[dict] = []
     for att in attachments:
+        # Element-level type check: the loop below calls att.get() on the
+        # invalid-attachment error path too — a non-dict element would
+        # AttributeError there and silently drop the whole user message.
+        if not isinstance(att, dict):
+            return None, "Invalid attachment"
         path = _validate_attachment_url(att, project_id, conversation_id, media_dir)
         if path is None:
             return None, f"Invalid attachment: {att.get('url', '')}"
@@ -1671,7 +1854,10 @@ async def _prepare_and_persist_user_message(
         .with_for_update()
     )
     conv = conv_result.scalar_one_or_none()
-    if conv is None:
+    if conv is None or conv.status != "active":
+        # Soft-deleted row still exists — a delete raced this persist (the
+        # delete guard passed before the row lock). Writing the message into
+        # an invisible, unrecoverable conversation would lose it silently.
         await db.rollback()
         return None, "Conversation not found"
     max_seq_result = await db.execute(

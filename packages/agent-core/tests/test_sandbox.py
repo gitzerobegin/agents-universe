@@ -10,7 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.sandbox import GUARD_DIR, python_guard_env, validate_command
+from agent_core.sandbox import (
+    GUARD_DIR,
+    python_guard_env,
+    spawn_in_new_session,
+    terminate_process_tree,
+    validate_command,
+)
 
 
 @pytest.fixture
@@ -179,6 +185,15 @@ ALLOWED = [
     "x=42; echo $x",
     "echo $PATH",                      # data command: args are never paths
     "git -m \"see $f in notes\" commit",  # data value, not a path
+    # sed text-command payloads embed bare ` e` / trailing `e` — the program
+    # scan must not mistake them for the `e` command or the s///e flag:
+    "sed 'a\\hello e' f.txt",
+    "sed 'c\\line e' f.txt",
+    "sed 'c\\done' f.txt",
+    "sed '1a\\hello' f.txt",
+    # s///w with a bare-letter filename (we) — `e` is the filename, not the
+    # e flag; only `ew` (e flag + w flag) executes the shell:
+    "sed 's/foo/bar/we' f.txt",
 ]
 
 DENIED = [
@@ -190,9 +205,17 @@ DENIED = [
     "ls ../proj-b",
     "cat x>../proj-b/y",          # redirect without spaces
     "echo hi > ../proj-b/y",
+    "echo hi >| ../proj-b/y",     # noclobber override — same open, same check
+    "echo hi &>> ../proj-b/y",    # append stdout+stderr
     "cat < ../proj-b/secret.txt",
     "cat $(printf '../proj-b/secret.txt')",
     "cat `printf ../proj-b/secret.txt`",
+    # Unquoted $() splits into a bare `$` token that ends up in a path
+    # position (`cat $(echo /etc/passwd)` → cat $ ( echo ... )):
+    "cat $(echo /etc/passwd)",
+    "echo hi > $(echo /etc/passwd)",
+    "rm -rf $(echo /etc/passwd)",
+    "for f in $(echo /etc/passwd); do cat $f; done",
     "git -C ../proj-b status",
     "git --git-dir=/abs/x status",
     "git --git-dir=rel/x status",
@@ -206,6 +229,36 @@ DENIED = [
     "git -c core.pager='cat ../proj-b/secret.txt' status",
     "git -c user.name=../evil status",
     "git -c user.name='x; rm -rf /' status",
+    # sed's `e` command executes the rest of the line via the shell — the
+    # delimiter/whitespace variants below all must stay blocked:
+    "sed '1e' f.txt",
+    "sed '{e}' f.txt",
+    "sed '/./e ' f.txt",
+    "sed '\\#HOST#e' f.txt",
+    "sed 's|x|echo HOST3|e ' f.txt",
+    "sed '1 e' f.txt",                 # address, whitespace, then e
+    "sed '1\ne cat /etc/passwd'",      # multi-line script: newline is whitespace
+    # `e` executes everything after the command letter — a glued-on payload
+    # must not slip past the old "only after whitespace" boundary:
+    "sed '1ewhoami' f.txt",
+    "sed 'ecat /etc/passwd' f.txt",    # program starting with e (no address)
+    "sed '\\#HOST#ecat /etc/passwd'",  # escaped-delimiter address, glued text
+    "sed 's/x/y/\ne cat /etc/passwd'", # line-start e on a later script line
+    "sed '1!eid' f.txt",               # negated address before e
+    "sed '\\#HOST# eid' f.txt",        # escaped-delimiter address + whitespace + e
+    "sed ':lbl eid' f.txt",            # label definition, whitespace, then e
+    "sed 's|x|y|e2' f.txt",            # e flag with a count suffix
+    # s///e with a non-standard delimiter — GNU sed accepts any separator,
+    # the e flag still executes the replacement via the shell:
+    "sed 's#a#b#e' f.txt",
+    "sed 's%a%b%ge' f.txt",
+    "sed 's/a/b/ew' f.txt",            # e flag before the w flag
+    "sed 's/a/b/eg' f.txt",            # e flag before g
+    "sed 's/a\\/b/c/e' f.txt",         # escaped delimiter inside content
+    # awk one-way pipe to a command string — `| "cmd"` hands the string to
+    # the shell (only `|&` and system() used to be covered):
+    "awk 'BEGIN{print \"x\" | \"cat secretfile.txt\"}'",
+    "awk 'BEGIN{print \"x\" | \"rm -rf /tmp\"}'",
     # sed attached write targets (s///w flag, address forms) must not smuggle
     # a filename outside the project:
     "sed 's/x/y/w/tmp/out' f.txt",
@@ -213,6 +266,7 @@ DENIED = [
     "sed '2,5r/etc/passwd' f.txt",
     "sed 's/x/y/gw/tmp/out' f.txt",
     "sed '1w/tmp/out' f.txt",
+    "sed 's#a#b#w/tmp/x' f.txt",       # non-standard delimiter w target
     "node -e \"console.log(1)\"",
     "node --eval=console.log(1)",
     "node -p \"1+1\"",
@@ -240,6 +294,26 @@ DENIED = [
     "cat $1",
     "cat $$/x",
     "cat \"unclosed",
+    # Command substitution in a PATH position expands at runtime — the
+    # payload is a data command (`echo`) with no leading /, so it is only
+    # the runtime expansion that reveals the escape:
+    "cat \"$(echo ../proj-b/secret.txt)\"",
+    "cat `echo ../proj-b/secret.txt`",
+    # Variable captured from command substitution then used as a path:
+    "x=$(echo ../proj-b/secret.txt); cat $x",
+    "x=$(echo ../proj-b/secret.txt)\ncat $x",
+    # Tainted-ness relays through assignments: `y=$x` copies the captured
+    # value, so `cat $y` smuggles the same path as `cat $x`:
+    "x=$(echo ../proj-b/secret.txt); y=$x; cat $y",
+    "x=$(echo ../proj-b/secret.txt); y=$x; z=$y; cat $z",
+    # Directory-attached substitution (`cat dir/$(echo x)`) splits into a
+    # `dir/` token plus a bare `$` — the bare form is unambiguous:
+    "cat dir/$(echo x)",
+    # shlex glues `);` into one token — it must still separate commands, or
+    # the following command's path checks are skipped (merged into the
+    # previous segment's data-argument list):
+    "(echo hi); cat ../proj-b/secret.txt",
+    "(echo hi);cat ../proj-b/secret.txt",
 ]
 
 
@@ -261,6 +335,17 @@ def test_validate_command_denies_absolute_path_to_sibling(tmp_path):
     secret = (proj_b / "secret.txt").as_posix()  # forward slashes for bash parity
     reason = validate_command(f"cat {secret}", cwd=proj_a, project_root=proj_a)
     assert reason is not None
+
+
+def test_validate_command_substitution_literal_dollar_filename(tmp_path):
+    """`cat file$` — a trailing $ is a literal filename character, not
+    command substitution (only a bare `$` or directory-attached `/$` is).
+    In substitution-allowed mode it passes; `cat dir/$(echo x)` still splits
+    into a directory token plus a bare `$` and must be rejected."""
+    assert validate_command("cat file$", cwd=tmp_path, project_root=tmp_path,
+                            allow_substitution=True) is None
+    assert validate_command("cat dir/$(echo x)", cwd=tmp_path, project_root=tmp_path,
+                            allow_substitution=True) is not None
 
 
 def test_validate_command_allows_in_project_subdir(tmp_path):
@@ -380,6 +465,49 @@ def test_guard_strict_blocks_subprocess_popen(sandbox_dirs):
         cwd=proj_a, env=guarded_env(proj_a, fake_temp),
     )
     assert r.returncode == 0, r.stderr
+
+
+def test_guard_strict_blocks_spawn_family(sandbox_dirs):
+    """os.spawn* and os.posix_spawn run an UNGUARDED child (cat /etc/passwd
+    etc.) — strict mode must deny both: the os.spawn audit event, and the
+    event-free os.posix_spawn via the startup monkeypatch."""
+    proj_a, _, fake_temp = sandbox_dirs
+    r = run_python(
+        "import os; os.spawnl(os.P_WAIT, 'echo', 'echo', 'hi')",
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True),
+    )
+    assert r.returncode != 0 and "agent-guard" in r.stderr
+    # os.posix_spawn exists only on POSIX — on Windows there is no such
+    # function, hence no escape surface to test.
+    r = run_python(
+        "import os; assert hasattr(os, 'posix_spawn')",
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True),
+    )
+    if r.returncode == 0:
+        r = run_python(
+            "import os; os.posix_spawn('/bin/echo', ['echo', 'hi'], {})",
+            cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True),
+        )
+        assert r.returncode != 0 and "agent-guard" in r.stderr
+
+
+def test_guard_strict_blocks_fork(sandbox_dirs):
+    """os.fork duplicates the process — a forked child would survive the
+    parent's kill (kill reaches only the direct child) and keep running
+    unguarded (CPU + writes). The os.fork audit event (also fired by
+    os.forkpty) is denied in strict mode. os.fork does not exist on
+    Windows — nothing to test there."""
+    proj_a, _, fake_temp = sandbox_dirs
+    r = run_python(
+        "import os; assert hasattr(os, 'fork')",
+        cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True),
+    )
+    if r.returncode == 0:
+        r = run_python(
+            "import os; os.fork()",
+            cwd=proj_a, env=guarded_env(proj_a, fake_temp, strict=True),
+        )
+        assert r.returncode != 0 and "agent-guard" in r.stderr
 
 
 def test_guard_blocks_network_access(sandbox_dirs):
@@ -599,3 +727,32 @@ def test_browser_url_gate_enforces_port_allowlist_when_ssrf_enabled(tmp_path, mo
     # Allowlisted port on a public IP passes (localhost would be DNS-blocked
     # under SSRF_ENABLED regardless of port; 8.8.8.8 resolves numerically).
     _check_browser_url("http://8.8.8.8:5173/")
+
+
+def test_spawn_in_new_session_platform_kwargs():
+    """POSIX spawns go into their own session so terminate_process_tree can
+    reach grandchildren; Windows asyncio subprocess has no session support."""
+    kwargs = spawn_in_new_session()
+    if os.name == "posix":
+        assert kwargs == {"start_new_session": True}
+    else:
+        assert kwargs == {}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+async def test_terminate_process_tree_kills_grandchild():
+    """proc.kill() alone leaves a backgrounded grandchild (`sleep 300 &`)
+    running — killpg on the child's session must take the whole tree down."""
+    import asyncio
+    import signal
+
+    proc = await asyncio.create_subprocess_exec(
+        "bash", "-c", "sleep 30 & wait",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        **spawn_in_new_session(),
+    )
+    await asyncio.sleep(0.3)  # let the grandchild fork into the session
+    terminate_process_tree(proc)
+    await asyncio.wait_for(proc.wait(), timeout=5)
+    assert proc.returncode == -signal.SIGKILL

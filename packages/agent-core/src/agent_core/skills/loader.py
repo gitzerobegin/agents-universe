@@ -30,6 +30,20 @@ _CODE_BLOCK_RE = re.compile(
 _MIXIN_INCLUDE_RE = re.compile(r"\[\[(_mixins/[^\]]+)\]\]")
 
 
+def _as_list(value: object) -> list:
+    """Normalize a YAML scalar to a one-item list.
+
+    frontmatter authors write `triggers: code-review` (a scalar) as often as
+    `triggers: [code-review]`. List-typed fields must not stay strings — a
+    str is iterated per character (`matching_triggers` would match any message
+    containing any letter of the trigger) and `x in str` degenerates to
+    substring matching.
+    """
+    if isinstance(value, str):
+        return [value]
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
 def load_skill(file_path: str | Path, mixin_dir: str | Path | None = None) -> SkillDefinition:
     """Parse a skill or workflow Markdown file into a SkillDefinition."""
     path = Path(file_path)
@@ -43,10 +57,23 @@ def load_skill(file_path: str | Path, mixin_dir: str | Path | None = None) -> Sk
     if code_match:
         execution_code = code_match.group(2).strip()
 
-    # Inline mixins if mixin_dir is provided
-    if mixin_dir and meta.get("mixins"):
-        for mixin_slug in meta["mixins"]:
-            mixin_path = Path(mixin_dir) / f"{mixin_slug.removeprefix('_mixins/')}.md"
+    # Inline mixins if mixin_dir is provided. _as_list normalizes a scalar
+    # (`mixins: _mixins/git`) to a one-item list — iterating the raw value
+    # would expand a str per character (`m`, `.`, `m`, ...) and silently
+    # resolve no mixin at all.
+    mixins = _as_list(meta.get("mixins"))
+    if mixin_dir and mixins:
+        from agent_core.paths import is_within
+        mixin_base = Path(mixin_dir)
+        for mixin_slug in mixins:
+            mixin_path = (mixin_base / f"{mixin_slug.removeprefix('_mixins/')}.md").resolve()
+            # frontmatter is agent-writable; a mixins value like
+            # "../../other-slug/knowledge/api-map" would resolve OUTSIDE the
+            # skills directory and splice a sibling project's knowledge into
+            # the LLM context — cross-project read. Refuse anything that
+            # escapes the mixin directory.
+            if not is_within(mixin_base, mixin_path):
+                continue
             if mixin_path.exists():
                 mixin_post = frontmatter.load(str(mixin_path))
                 body = body + f"\n\n---\n{mixin_post.content}"
@@ -55,11 +82,11 @@ def load_skill(file_path: str | Path, mixin_dir: str | Path | None = None) -> Sk
         slug=meta.get("slug", path.stem),
         skill_type=meta.get("type", "guidance"),
         description=meta.get("description", ""),
-        triggers=meta.get("triggers", []),
-        tools=meta.get("tools", []),
-        mixins=meta.get("mixins", []),
-        inputs=meta.get("inputs", []),
-        steps=meta.get("steps", []),
+        triggers=_as_list(meta.get("triggers")),
+        tools=_as_list(meta.get("tools")),
+        mixins=_as_list(meta.get("mixins")),
+        inputs=_as_list(meta.get("inputs")),
+        steps=_as_list(meta.get("steps")),
         body=body,
         execution_code=execution_code,
         file_path=str(path),

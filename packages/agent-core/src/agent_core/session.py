@@ -147,8 +147,14 @@ class ConversationSession:
         # (task_completed/task_failed/task_skipped) are kept too: they are the
         # only source of a task row's final status, and dropping them would
         # leave the row at pending/running for the handler's stale-task
-        # reconcile to mark failed. Other event types (progress/tool updates)
-        # are dropped; they are UI-only.
+        # reconcile to mark failed. user_message_injected is the ONLY writer of
+        # an injected user message's DB row (the handler consumes the input and
+        # waits for this event to persist it) — dropping it would erase the
+        # user's words from history and the LLM context. image_output/
+        # file_output are kept as well: the handler accumulates them into its
+        # buffers and persists them at stream_end, so dropping them loses the
+        # reply's attachments. Other event types (progress/tool updates) are
+        # dropped; they are UI-only.
         if self._event_queue.full():
             kept: list[SessionEvent] = []
             while not self._event_queue.empty():
@@ -162,6 +168,9 @@ class ConversationSession:
                     "task_completed",
                     "task_failed",
                     "task_skipped",
+                    "user_message_injected",
+                    "image_output",
+                    "file_output",
                 ):
                     kept.append(ev)
             # Leave one slot for the sentinel below so forward_events() can
@@ -258,14 +267,27 @@ class ConversationSession:
             event_data["save_to_user_tokens"] = True
 
         await self.emit("user_selection_required", **event_data)
+        # Also wake on abort: once the session is aborted the UI has closed
+        # this prompt's path (emit can even fail with a full queue) and the
+        # tool would otherwise block the full 300 s timeout on a prompt
+        # nobody can ever answer.
+        abort_waiter = asyncio.create_task(self.abort_event.wait())
         try:
-            return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
-        except asyncio.TimeoutError:
+            done, _ = await asyncio.wait(
+                {asyncio.shield(fut), abort_waiter},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            abort_waiter.cancel()
+            self._pending_prompts.pop(prompt_id, None)
+        if not done:
             raise RuntimeError(
                 f"User selection timed out after {timeout:.0f} s for field '{field_key}'"
             )
-        finally:
-            self._pending_prompts.pop(prompt_id, None)
+        if abort_waiter in done:
+            raise RuntimeError("Session aborted while waiting for user input")
+        return fut.result()
 
     def resolve_user_selection(self, prompt_id: str, value: str) -> bool:
         """Resolve a pending user_confirm Future. Returns True if found.

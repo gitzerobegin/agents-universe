@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import re
@@ -156,7 +157,11 @@ class ConfluenceTool(Tool):
         root_id = params.get("root_page_id", "")
         if not root_id:
             return {"error": "root_page_id is required"}
-        max_pages = params.get("max_pages", 100)
+        # LLM 常把数字参数传成字符串——str 与 int 比较（while len < max_pages）会抛 TypeError。
+        try:
+            max_pages = int(params.get("max_pages", 100))
+        except (TypeError, ValueError):
+            max_pages = 100
         include_body = params.get("include_body", False)
         tree = await client.get_page_tree(root_id, max_pages=max_pages)
         if include_body:
@@ -277,23 +282,34 @@ class _ConfluenceClient:
 
     async def get_page(self, page_id: str) -> dict:
         # expand=body.storage pulls the FULL page HTML with no size
-        # guard — a huge page ballooned the LLM context / event loop. Pre-check
-        # Content-Length and cap the response bytes (mirrors api_request's
-        # streaming cap).
+        # guard — a huge page ballooned the LLM context / event loop. Stream
+        # with a byte cap (mirrors api_request's streaming cap): a plain
+        # request() buffers the whole page before any size check could run.
         _MAX_PAGE_BYTES = 5 * 1024 * 1024
         try:
-            resp = await self._http.get(
+            async with self._http.stream(
+                "GET",
                 f"{self._rest_base}/content/{page_id}",
                 headers=self._headers,
                 params={"expand": "body.storage,version,ancestors"},
-            )
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            return {"id": page_id, "error": f"HTTP {e.response.status_code}"}
-        cl = resp.headers.get("content-length", "")
-        if cl.isdigit() and int(cl) > _MAX_PAGE_BYTES:
-            return {"id": page_id, "error": f"Page too large ({cl} bytes > 5MB)"}
-        data = resp.json()
+            ) as resp:
+                if resp.status_code >= 400:
+                    return {"id": page_id, "error": f"HTTP {resp.status_code}"}
+                cl = resp.headers.get("content-length", "")
+                if cl.isdigit() and int(cl) > _MAX_PAGE_BYTES:
+                    return {"id": page_id, "error": f"Page too large ({cl} bytes > 5MB)"}
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_PAGE_BYTES:
+                        return {"id": page_id, "error": "Page too large (> 5MB)"}
+                    chunks.append(chunk)
+                data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+        except httpx.TimeoutException:
+            return {"id": page_id, "error": "Request timed out"}
+        except Exception:
+            return {"id": page_id, "error": "Confluence request failed"}
         body_html = data.get("body", {}).get("storage", {}).get("value", "")
         if len(body_html) > _MAX_PAGE_BYTES:
             return {"id": page_id, "error": "Page body too large (> 5MB)"}

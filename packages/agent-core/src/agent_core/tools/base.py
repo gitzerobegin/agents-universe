@@ -110,6 +110,12 @@ class ToolContext:
         import copy
 
         clone = copy.copy(self)  # shallow - shared refs for all resources
+        # Lazy resource slots (browser, http_client, _browser_page) are
+        # shared through the owner reference: ensure_* writes back to the
+        # session's context so parallel task clones reuse ONE browser/client
+        # instead of each starting their own — a per-clone resource would
+        # never be closed (cleanup() only sees the shared context's slots).
+        clone._shared = self
         clone.current_task_id = task_id
         clone.current_turn = turn
         # Concurrent tasks must not share one SQLAlchemy async session:
@@ -130,6 +136,14 @@ class ToolContext:
         async with self._browser_lock:
             if self.browser is not None:
                 return self.browser
+            # Lazy resources live on the SHARED context (see copy_for_task):
+            # a task clone must reuse the session's browser instead of
+            # launching one Chromium process per task, and cleanup() closes
+            # only the shared context's slots.
+            owner = getattr(self, "_shared", None) or self
+            if owner.browser is not None:
+                self.browser = owner.browser
+                return owner.browser
             import os
             from playwright.async_api import async_playwright
 
@@ -148,7 +162,8 @@ class ToolContext:
             except Exception:
                 await playwright.stop()
                 raise
-            self._playwright = playwright
+            owner._playwright = playwright
+            owner.browser = browser
             self.browser = browser
             return browser
 

@@ -83,14 +83,18 @@ async def generate_episodic_summary(conversation_id: str, user_id: str) -> None:
         if user_msg_count < MIN_USER_MESSAGES:
             return
 
-        # Load messages
+        # Load the most RECENT messages: sequence_num asc + limit would read
+        # the OLDEST 50 (and _format_conversation's [-30:] slice then drops
+        # the newest end) — a long conversation's summary would skip the
+        # actual outcome. Same desc+reverse last-N pattern as list_messages.
         msg_result = await db.execute(
             select(DbMessage)
             .where(DbMessage.conversation_id == conversation_id)
-            .order_by(DbMessage.sequence_num)
+            .order_by(DbMessage.sequence_num.desc())
             .limit(50)
         )
-        messages = msg_result.scalars().all()
+        messages = list(msg_result.scalars().all())
+        messages.reverse()  # back to chronological order for formatting
         if not messages:
             return
 

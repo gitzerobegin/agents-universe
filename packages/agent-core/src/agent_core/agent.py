@@ -918,8 +918,18 @@ class Agent:
                     emitted_end = True
                     break
 
-                # Append assistant message to history
-                tool_calls = list(tool_calls_buffer.values()) if tool_calls_buffer else None
+                # Append assistant message to history. A stream truncated
+                # mid-tool-call (finish_reason="length", pause_turn, dropped
+                # connection) can leave entries whose id/name never arrived —
+                # persisting them would orphan a tool_call without a matching
+                # tool_result and the next provider request 400s on it. Drop
+                # incomplete entries here (MAX_TOKENS/END_TURN then fall
+                # through to the plain-text path below).
+                tool_calls = (
+                    [tc for tc in tool_calls_buffer.values()
+                     if tc.get("id") and tc.get("function", {}).get("name")]
+                    if tool_calls_buffer else None
+                ) or None
                 assistant_msg = Message(role="assistant", content=full_text, tool_calls=tool_calls)
                 messages.append(assistant_msg)
 
@@ -996,7 +1006,7 @@ class Agent:
                         continue
                     try:
                         args = json.loads(tc["function"].get("arguments", "{}"))
-                    except json.JSONDecodeError as _e:
+                    except (json.JSONDecodeError, TypeError) as _e:
                         # Keep the assistant tool call serializable for the next
                         # provider request; Anthropic reparses this field.
                         tc["function"]["arguments"] = "{}"
@@ -1018,6 +1028,26 @@ class Agent:
                             result = {"error": "Tool execution interrupted"}
                             await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id, status="error")
                             raise
+                        except Exception as e:
+                            # Same degradation as the ordinary-tool path below:
+                            # a malformed plan (tasks not a list, entries without
+                            # id/title) must surface as a tool error the model
+                            # can see and self-correct, not crash the whole turn
+                            # into a generic "Agent execution failed".
+                            _log.warning("plan_task failed (call_id=%s): %s", tool_id, e, exc_info=True)
+                            # _run_task_mode may have died after arming
+                            # _current_task_id / _task_plan — reset them so the
+                            # stale task id is not re-injected into the shared
+                            # tool context next turn (dynamic knowledge would
+                            # bind to a task that never completes and leak) and
+                            # the snapshot below does not render stuck tasks.
+                            self._current_task_id = None
+                            self._tool_ctx.current_task_id = None
+                            for tp in self._task_plan or []:
+                                if tp["status"] in ("pending", "running"):
+                                    tp["status"] = "failed"
+                                    tp["error"] = "plan_task failed"
+                            result = {"error": f"plan_task failed: {str(e)[:500]}"}
                         # Attach the final plan snapshot to the tool output so
                         # finished messages can render the plan in history. The
                         # LLM-facing result below stays lean (no context bloat).
@@ -1491,12 +1521,6 @@ class Agent:
         finally:
             await _close_task_db()
 
-        # Success path (no exception raised in the try above): the finally
-        # branch already ran, but the per-task session must also be closed
-        # when the loop finished cleanly — this line is reached for both the
-        # aborted and completed cases below.
-        await _close_task_db()
-
         # An abort that fired mid-loop must not report the in-flight task as
         # completed — _run_task_mode's abort block marks the remaining pending
         # tasks "skipped", so keep the same semantics here. Otherwise this
@@ -1570,6 +1594,10 @@ class Agent:
         # clobbering).
         task_tool_ctx.current_message_id = message_id
         full_text = ""
+        # Text produced in EARLIER iterations of this task loop — each
+        # iteration resets full_text, but the task summary (task_completed)
+        # must reflect the whole task, not just the final turn.
+        full_text_total: list[str] = []
         # per-loop prompt revision (see _run_loop) — parallel tasks
         # each rebuild their own system prompt on the shared revision bump.
         prompt_revision = self._prompt_revision
@@ -1639,7 +1667,14 @@ class Agent:
                     f"messages={len(messages)}, error_type={type(api_err).__name__}"
                 ) from api_err
 
-            tool_calls = list(tool_calls_buffer.values()) if tool_calls_buffer else None
+            # Same truncation guard as the main loop: a task turn cut off
+            # mid-tool-call must not orphan an incomplete tool_call in
+            # history (next iteration would 400 on the message sequence).
+            tool_calls = (
+                [tc for tc in tool_calls_buffer.values()
+                 if tc.get("id") and tc.get("function", {}).get("name")]
+                if tool_calls_buffer else None
+            ) or None
             messages.append(Message(role="assistant", content=full_text, tool_calls=tool_calls))
 
             # ─── Stop Reason Handling ─────────────────────────────────
@@ -1655,21 +1690,23 @@ class Agent:
             if stop_reason == StopReason.MAX_TOKENS and not tool_calls:
                 await session.emit("warning", message="Task response truncated (max_tokens)")
                 await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
-                return full_text
+                return "".join([*full_text_total, full_text])
 
             if stop_reason == StopReason.PAUSE_TURN:
                 pause_count += 1
                 if pause_count > max_pause_continuations:
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
-                    return full_text
+                    return "".join([*full_text_total, full_text])
                 if not tool_calls:
+                    full_text_total.append(full_text)
                     continue
 
             if not tool_calls:
                 await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
-                return full_text
+                return "".join([*full_text_total, full_text])
 
             # ─── Process Tool Calls ───────────────────────────────────
+            full_text_total.append(full_text)
             pause_count = 0
             progress = self._compute_task_progress(task_id)
 
@@ -1680,7 +1717,7 @@ class Agent:
                     continue
                 try:
                     args = json.loads(tc["function"].get("arguments", "{}"))
-                except json.JSONDecodeError as _e:
+                except (json.JSONDecodeError, TypeError) as _e:
                     # Preserve a valid provider history when the next tool-loop
                     # iteration serializes this assistant message.
                     tc["function"]["arguments"] = "{}"
@@ -1757,4 +1794,4 @@ class Agent:
 
         # Loop exhausted (max_iterations)
         await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
-        return full_text
+        return "".join(full_text_total)

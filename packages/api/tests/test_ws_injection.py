@@ -60,6 +60,21 @@ def test_discard_pending_injections(mgr):
     mgr.discard_pending_injections("c1")
 
 
+def test_session_memories_register_in_manager(mgr):
+    """get_session_memories must return the manager's backing list (not an
+    orphan) — agent-core memory_rw appends to it in place, and a get()-only
+    list would never persist, losing every recall across turns."""
+    notes = mgr.get_session_memories("c1")
+    notes.append({"note": "remembered", "timestamp": 1.0})
+    mgr.add_session_memory("c2", "second", 2.0)
+    assert mgr.get_session_memories("c1") == [{"note": "remembered", "timestamp": 1.0}]
+    assert [n["note"] for n in mgr.get_session_memories("c2")] == ["second"]
+    # 20-note cap with eviction
+    for i in range(25):
+        mgr.add_session_memory("c3", f"note-{i}", float(i))
+    assert [n["note"] for n in mgr.get_session_memories("c3")] == [f"note-{i}" for i in range(5, 25)]
+
+
 # ── _prepare_and_persist_user_message ──────────────────────────────
 
 
@@ -130,6 +145,12 @@ async def test_persist_user_message_validation_errors(db, make_project):
         db, conv.conversation_id, str(project.project_id), fs_path, "hi", atts,
     )
     assert result is None and "10 attachments" in err
+    # Empty / whitespace-only content with no attachments
+    for empty in ("", "   ", "\n\t"):
+        result, err = await _prepare_and_persist_user_message(
+            db, conv.conversation_id, str(project.project_id), fs_path, empty, [],
+        )
+        assert result is None and "empty" in err, empty
     # Nothing persisted on the failure paths
     count = (await db.execute(
         select(func.count()).select_from(DbMessage).where(DbMessage.conversation_id == conv.conversation_id)
@@ -279,7 +300,8 @@ async def test_enqueue_injected_message_queue_full():
         return True
     with patch.object(manager, "send", side_effect=_fake_send):
         await _enqueue_injected_message("c1", sess, {"type": "message", "content": "overflow"})
-    assert sent[0]["type"] == "error"
+    assert sent[0]["type"] == "input_rejected"
+    assert sent[0]["content"] == "overflow"
 
 
 @pytest.mark.asyncio
@@ -322,3 +344,42 @@ async def test_guard_returns_when_consumed():
     entry.consumed = True
     with patch.object(manager, "get_session", side_effect=Exception("must not be called")) as _m:
         await _guard_injected_message("c1", entry, None)
+
+
+@pytest.mark.asyncio
+async def test_persist_refuses_soft_deleted_conversation(db, make_project):
+    """A delete that raced between the WS checks and the persist row lock
+    leaves the conversation soft-deleted; the locked status check must refuse
+    the write instead of persisting into an invisible, unrecoverable
+    conversation."""
+    from sqlalchemy import update as _sa_update
+
+    project = await make_project()
+    conv = await _make_conversation(db, project)
+    fs_path = await _project_fs_path(db, project)
+    # The persist helper rollbacks on refusal, expiring ORM objects — capture
+    # the id as a plain string BEFORE calling it.
+    cid = str(conv.conversation_id)
+
+    # Simulate the racing delete: row soft-deleted before the row lock.
+    await db.execute(
+        _sa_update(Conversation)
+        .where(Conversation.conversation_id == cid)
+        .values(status="deleted")
+    )
+    await db.commit()
+
+    result, err = await _prepare_and_persist_user_message(
+        db, cid, str(project.project_id), fs_path,
+        "hi there", [],
+    )
+    assert result is None
+    assert err == "Conversation not found"
+
+    # Nothing was written
+    rows = (
+        await db.execute(
+            select(DbMessage).where(DbMessage.conversation_id == cid)
+        )
+    ).scalars().all()
+    assert rows == []
