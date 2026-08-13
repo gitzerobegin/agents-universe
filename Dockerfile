@@ -102,6 +102,7 @@ RUN mkdir -p /tmp/agent-core/src/agent_core /tmp/api/src/api \
 
 # China PyPI mirror (override with --build-arg PIP_INDEX_URL for other environments).
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn
 # Cache pip's HTTP cache in BuildKit's cache store: a dependency change then
 # only re-downloads the wheels that actually changed, not the whole tree.
 # The [test] extras (pytest, pytest-asyncio, pytest-mock, vcrpy, aiosqlite)
@@ -109,6 +110,7 @@ ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 # `python -m pytest` against project checkouts directly.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --index-url $PIP_INDEX_URL \
+    --trusted-host $PIP_TRUSTED_HOST \
     "/tmp/agent-core[test]" \
     "/tmp/api[test]"
 
@@ -126,9 +128,13 @@ RUN if [ -f /usr/local/lib/python3.12/site-packages/sitecustomize.py ]; then \
         cp /tmp/sandbox-guard-sitecustomize.py /usr/local/lib/python3.12/site-packages/sitecustomize.py; \
     fi
 
-# Own layer, own cache key: pip dependency changes must not re-download the
-# ~170MB Playwright browser (and vice versa).
-RUN python -m playwright install chromium
+# Playwright browser: use a BuildKit cache mount so that even when the pip
+# layer above is invalidated (pyproject.toml change), the ~170MB Chromium
+# binary is restored from cache instead of re-downloaded.
+RUN --mount=type=cache,target=/playwright-cache \
+    cp -a /playwright-cache/. /ms-playwright/ 2>/dev/null || true \
+    && python -m playwright install chromium \
+    && cp -a /ms-playwright/. /playwright-cache/
 
 # ── Stage 4: Final combined image (API + Web) ─────────────────────────────
 FROM python-base AS final
@@ -183,14 +189,30 @@ RUN set -eux; \
         || test -x /ms-playwright/chromium-*/chrome-linux64/chrome; \
     python -m pytest --version
 
-# Configure nginx for non-root execution
+# Configure nginx for non-root execution.
+# All runtime-writable paths live under /tmp/nginx. /tmp is world-writable
+# (1777) for ANY uid, so this works whether the platform runs the container
+# as the in-image appuser or as a random OpenShift/K8s uid. The entrypoint
+# also recreates these dirs at startup in case the runtime mounts /tmp as an
+# empty tmpfs (wiping anything baked in here).
 RUN sed -i \
         -e 's|^user .*;|# user directive is unnecessary for non-root nginx|' \
-        -e 's|^pid .*;|pid /tmp/nginx.pid;|' \
+        -e 's|^pid .*|pid /tmp/nginx/nginx.pid;|' \
+        -e 's|^error_log .*|error_log /tmp/nginx/error.log;|' \
+        -e 's|access_log .*|access_log /tmp/nginx/access.log;|' \
+        -e '/client_body_temp_path/d' \
+        -e '/proxy_temp_path/d' \
+        -e '/fastcgi_temp_path/d' \
+        -e '/uwsgi_temp_path/d' \
+        -e '/scgi_temp_path/d' \
+        /etc/nginx/nginx.conf \
+    && sed -i '/^http {/a \    client_body_temp_path /tmp/nginx/body;\n    proxy_temp_path /tmp/nginx/proxy;\n    fastcgi_temp_path /tmp/nginx/fastcgi;\n    uwsgi_temp_path /tmp/nginx/uwsgi;\n    scgi_temp_path /tmp/nginx/scgi;' \
         /etc/nginx/nginx.conf \
     && rm -f /etc/nginx/sites-enabled/default \
-    && mkdir -p /tmp/nginx /var/cache/nginx /var/lib/nginx/body /var/log/nginx \
-    && chown -R appuser:appuser /tmp/nginx /var/cache/nginx /var/lib/nginx /var/log/nginx /usr/share/nginx/html
+    && mkdir -p /tmp/nginx/body /tmp/nginx/proxy /tmp/nginx/fastcgi \
+                 /tmp/nginx/uwsgi /tmp/nginx/scgi \
+    && chmod -R 0777 /tmp/nginx \
+    && chown -R appuser:appuser /usr/share/nginx/html
 
 # Copy nginx config and entrypoint script
 COPY nginx-combined.conf /etc/nginx/conf.d/default.conf
