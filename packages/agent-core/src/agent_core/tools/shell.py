@@ -237,12 +237,16 @@ class ShellTool(Tool):
         "echo, printf, pwd, head, tail, wc, sort, uniq, diff, mkdir, cp, mv, "
         "touch, stat, file, date, basename, dirname, which, whoami, uname, env, "
         "printenv, test, npx, npm, node, python, java, javac, mvn, ./mvnw, ./gradlew. "
+        "Never use `cd` - use the `cwd` parameter instead. `git clone` is blocked - "
+        "use the `git_repo` tool to clone repositories. "
         "ALL paths must be relative to the project root - absolute paths, ~, and ../ "
         "are rejected. If a command is rejected, switch to a dedicated tool instead of "
         "rephrasing."
     )
     description = (
         "Run shell commands (bash) in a restricted environment. "
+        "Never use `cd` - pass the working directory via the `cwd` parameter instead. "
+        "`git clone` is blocked in shell - clone repositories with the `git_repo` tool. "
         "Allowed: git, ls, cat, grep, find, jq, echo, printf, pwd, head, tail, wc, "
         "sort, uniq, diff, mkdir, cp, mv, touch, stat, file, date, basename, dirname, "
         "which, whoami, uname, env, printenv, test, sed, awk, gawk, cut, tr, "
