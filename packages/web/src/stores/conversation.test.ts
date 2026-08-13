@@ -279,6 +279,73 @@ describe('conversation store - per-conversation runtime', () => {
     store.appendDelta('' as string, undefined, 'conv-a')
     expect(store.streamingContent).toBe('real text')
   })
+
+  it('addStreamingFiles snapshots into the finalized message attachments', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('report ready', undefined, 'conv-a')
+    store.addStreamingFiles([{
+      id: 'f1',
+      url: '/api/media/p/c/report.csv',
+      name: 'report.csv',
+      media_type: 'text/csv',
+      size: 42,
+    }], 'conv-a')
+
+    store.pushStreamingMessage('assistant-1', undefined, false, 'conv-a')
+
+    const msg = store.messages[0]
+    expect(msg.attachments).toHaveLength(1)
+    expect(msg.attachments![0].name).toBe('report.csv')
+    // buffered files must not leak into the next turn
+    store.appendDelta('next turn', undefined, 'conv-a')
+    expect(store.streamingContent).toBe('next turn')
+  })
+
+  it('streamingFiles are cleared with the rest of streaming state', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.addStreamingFiles([{
+      id: 'f1',
+      url: '/api/media/p/c/report.csv',
+      name: 'report.csv',
+      media_type: 'text/csv',
+      size: 42,
+    }], 'conv-a')
+
+    store.clearStreamingState('conv-a')
+
+    store.addStreamingFiles([{
+      id: 'f1',
+      url: '/api/media/p/c/report.csv',
+      name: 'report.csv',
+      media_type: 'text/csv',
+      size: 42,
+    }], 'conv-a')
+    store.pushStreamingMessage('assistant-2', undefined, false, 'conv-a')
+    expect(store.messages).toHaveLength(1)
+    expect(store.messages[0].attachments).toHaveLength(1)
+  })
+
+  it('images and files both snapshot into one message', () => {
+    const store = useConversationStore()
+    store.startConversation('conv-a')
+    store.appendDelta('analysis done', undefined, 'conv-a')
+    store.addStreamingImages([{ id: 'i1', url: '/api/media/p/c/shot.png', alt: 'shot' }], 'conv-a')
+    store.addStreamingFiles([{
+      id: 'f1',
+      url: '/api/media/p/c/data.json',
+      name: 'data.json',
+      media_type: 'application/json',
+      size: 2,
+    }], 'conv-a')
+
+    store.pushStreamingMessage('assistant-3', undefined, false, 'conv-a')
+
+    const msg = store.messages[0]
+    expect(msg.images).toHaveLength(1)
+    expect(msg.attachments).toHaveLength(1)
+  })
 })
 
 describe('mapDbTasks', () => {

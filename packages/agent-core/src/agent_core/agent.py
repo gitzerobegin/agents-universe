@@ -555,6 +555,9 @@ class Agent:
             f"Your workspace root is `{workspace}`. "
             "All filesystem and shell paths are relative to this root. "
             "Key directories: `knowledge/`, `tests/generated/`, `.tmp/media/`, `.tmp/work/`. "
+            "Files you write to the code_executor `OUTPUT_DIR`, or hand over with the "
+            "`deliver_file` tool, appear in the chat as images or downloadable "
+            "attachments for the user. "
             "Never use `../`, absolute paths, or `projects/<slug>/` prefixes to access "
             "files outside this workspace - sibling project directories are invisible to you. "
             "Cross-project access is blocked by the filesystem, shell, and code_executor tools; "
@@ -935,6 +938,9 @@ class Agent:
 
                     if result.get("images"):
                         await session.emit("image_output", message_id=message_id, images=result["images"])
+
+                    if result.get("files"):
+                        await session.emit("file_output", message_id=message_id, files=result["files"])
 
                     if tool_name == "knowledge_rw" and self._project_context:
                         op = args.get("operation")
@@ -1564,6 +1570,9 @@ class Agent:
 
                 if result.get("images"):
                     await session.emit("image_output", message_id=message_id, images=result["images"])
+
+                if result.get("files"):
+                    await session.emit("file_output", message_id=message_id, files=result["files"])
 
                 if tool_name == "knowledge_rw" and self._project_context:
                     op = args.get("operation")

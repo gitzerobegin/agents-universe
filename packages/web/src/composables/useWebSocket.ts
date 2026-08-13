@@ -5,7 +5,7 @@ import { useKnowledgeStore } from '@/stores/knowledge'
 import { useMemoryStore } from '@/stores/memory'
 import { conversationsApi } from '@/api/conversations'
 import { apiBase } from '@/utils/basePath'
-import type { WsStatus, WsMessage, ToolCallRecord, ImageRecord, SelectionPrompt, PersonalMemory, EpisodicMemory } from '@/types'
+import type { WsStatus, WsMessage, ToolCallRecord, ImageRecord, AttachmentRecord, SelectionPrompt, PersonalMemory, EpisodicMemory } from '@/types'
 
 const MAX_RETRIES = 3
 const BACKOFF_MS = [1000, 2000, 4000]
@@ -399,6 +399,11 @@ export function useWebSocket(conversationId: Ref<string | null>) {
         // downloaded every image to an object store that nothing ever read
         // (display goes straight through /api/media), so it was pure network
         // + storage waste. Delete utils/imageCache.ts too.
+        break
+      }
+      case 'file_output': {
+        const files = msg.files as AttachmentRecord[]
+        conv.addStreamingFiles(files, convId)
         break
       }
       case 'user_selection_required':

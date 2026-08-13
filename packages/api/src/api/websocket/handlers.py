@@ -871,6 +871,7 @@ async def _handle_message(
                 _text_buf: str = ""
                 _tool_calls_buf: list[dict] = []
                 _images_buf: list[dict] = []
+                _files_buf: list[dict] = []
 
                 async for event in session.events():
                     # Forward to the client via manager.  If no WS is
@@ -921,6 +922,8 @@ async def _handle_message(
                             session.current_tool_calls = list(_tool_calls_buf)
                         elif event.type == "image_output":
                             _images_buf.extend(event.data.get("images", []))
+                        elif event.type == "file_output":
+                            _files_buf.extend(event.data.get("files", []))
                         elif event.type == "error":
                             err_msg = event.data.get("message", "error")
                             for tc in _tool_calls_buf:
@@ -929,15 +932,16 @@ async def _handle_message(
                                     tc["status"] = "error"
                         elif event.type == "stream_end":
                             msg_id = event.data.get("message_id")
-                            if (msg_id and (_text_buf or _tool_calls_buf or _images_buf)):
+                            if (msg_id and (_text_buf or _tool_calls_buf or _images_buf or _files_buf)):
                                 _log.info(
-                                    "Persisting assistant stream: conversation=%s message_id=%s text_chars=%d tool_calls=%d plan_task_calls=%d images=%d",
+                                    "Persisting assistant stream: conversation=%s message_id=%s text_chars=%d tool_calls=%d plan_task_calls=%d images=%d files=%d",
                                     conversation_id,
                                     msg_id,
                                     len(_text_buf),
                                     len(_tool_calls_buf),
                                     sum(tc.get("tool") == "plan_task" for tc in _tool_calls_buf),
                                     len(_images_buf),
+                                    len(_files_buf),
                                 )
                                 # Shield the persist: a teardown cancel (drain
                                 # timeout, handler cancellation) landing mid-commit
@@ -947,6 +951,7 @@ async def _handle_message(
                                     _persist_assistant_message(
                                         event_db, conversation_id, _text_buf, _tool_calls_buf, msg_id,
                                         images=_images_buf if _images_buf else None,
+                                        files=_files_buf if _files_buf else None,
                                     )
                                 )
                                 try:
@@ -959,6 +964,7 @@ async def _handle_message(
                             _text_buf = ""
                             _tool_calls_buf = []
                             _images_buf = []
+                            _files_buf = []
                             session.current_streaming_text = ""
                             session.current_tool_calls = []
                         elif event.type == "task_plan_created":
@@ -1459,6 +1465,7 @@ def _read_task_files_sync(conv_media_path: str) -> list[str]:
 async def _persist_assistant_message(
     db, conversation_id: str, content: str, tool_calls: list[dict],
     message_id: str | None = None, images: list[dict] | None = None,
+    files: list[dict] | None = None,
 ) -> None:
     """Save an assistant message to DB after stream_end."""
     import json as _json
@@ -1477,7 +1484,12 @@ async def _persist_assistant_message(
     )
     next_seq = max_seq_result.scalar() + 1
     tool_calls_json = _json.dumps(tool_calls) if tool_calls else None
-    knowledge_refs_json = _json.dumps({"images": images}) if images else None
+    refs = {}
+    if images:
+        refs["images"] = images
+    if files:
+        refs["attachments"] = files
+    knowledge_refs_json = _json.dumps(refs) if refs else None
     msg = DbMessage(
         message_id=message_id or str(_uuid.uuid4()),
         conversation_id=conversation_id,

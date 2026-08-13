@@ -4,6 +4,7 @@ import type {
   Message,
   ToolCallRecord,
   ImageRecord,
+  AttachmentRecord,
   SelectionPrompt,
   AgentTask,
   ContextUsage,
@@ -51,6 +52,7 @@ interface ConversationRuntime {
   loadedKnowledge: string[]
   activeToolCalls: ToolCallRecord[]
   streamingImages: ImageRecord[]
+  streamingFiles: AttachmentRecord[]
   currentModelTier: string | null
   currentModelName: string | null
   pendingPrompts: SelectionPrompt[]
@@ -71,6 +73,7 @@ function createRuntime(): ConversationRuntime {
     loadedKnowledge: [],
     activeToolCalls: [],
     streamingImages: [],
+    streamingFiles: [],
     currentModelTier: null,
     currentModelName: null,
     pendingPrompts: [],
@@ -168,6 +171,7 @@ export const useConversationStore = defineStore('conversation', () => {
     // already carry their own copies (pushStreamingMessage snapshots).
     rt.activeToolCalls = []
     rt.streamingImages = []
+    rt.streamingFiles = []
     rt.tasks = []
     _updateStreamingFlag(id, false)
   }
@@ -198,12 +202,13 @@ export const useConversationStore = defineStore('conversation', () => {
     if (!id) return
     const rt = runtimes.get(id)
     if (!rt) return
-    if (!rt.activeToolCalls.length && !rt.streamingContent && !rt.streamingImages.length) return
+    if (!rt.activeToolCalls.length && !rt.streamingContent && !rt.streamingImages.length && !rt.streamingFiles.length) return
     try {
       localStorage.setItem(`agents-universe:draft:${id}`, JSON.stringify({
         activeToolCalls: rt.activeToolCalls,
         streamingContent: rt.streamingContent,
         streamingImages: rt.streamingImages,
+        streamingFiles: rt.streamingFiles,
         tasks: rt.tasks,
         savedAt: Date.now(),
       }))
@@ -226,6 +231,7 @@ export const useConversationStore = defineStore('conversation', () => {
         activeToolCalls: ToolCallRecord[]
         streamingContent: string
         streamingImages: ImageRecord[]
+        streamingFiles: AttachmentRecord[]
         tasks: AgentTask[]
         savedAt: number
       }
@@ -253,6 +259,7 @@ export const useConversationStore = defineStore('conversation', () => {
             : tc.output,
         })),
         images: draft.streamingImages?.length ? draft.streamingImages : undefined,
+        attachments: draft.streamingFiles?.length ? draft.streamingFiles : undefined,
         isError: true,
         timestamp: draft.savedAt,
       }
@@ -399,6 +406,7 @@ export const useConversationStore = defineStore('conversation', () => {
     rt.streamingStartTime = null
     rt.activeToolCalls = []
     rt.streamingImages = []
+    rt.streamingFiles = []
     // completed tasks must not leak into the next turn's
     // TaskPlanCard. The reconnect path (preserveDraft) is safe: _applyDraft
     // restores tasks from the draft right after this runs.
@@ -435,6 +443,7 @@ export const useConversationStore = defineStore('conversation', () => {
           }))
         : undefined,
       images: rt.streamingImages.length > 0 ? [...rt.streamingImages] : undefined,
+      attachments: rt.streamingFiles.length > 0 ? [...rt.streamingFiles] : undefined,
       modelTier: rt.currentModelTier ?? undefined,
       modelName: rt.currentModelName ?? undefined,
       isError: isError || undefined,
@@ -481,7 +490,7 @@ export const useConversationStore = defineStore('conversation', () => {
         tc.status = 'error'
       }
     }
-    if (rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0) {
+    if (rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0 || rt.streamingFiles.length > 0) {
       pushStreamingMessage(messageId, rt.streamingContent || errorMessage, true, id)
     } else {
       rt.messages.push({
@@ -504,7 +513,7 @@ export const useConversationStore = defineStore('conversation', () => {
         tc.status = 'error'
       }
     }
-    if (rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0) {
+    if (rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0 || rt.streamingFiles.length > 0) {
       pushStreamingMessage(`abort-${Date.now()}`, rt.streamingContent || reason, true, id)
     } else {
       stopStreaming(id)
@@ -514,6 +523,11 @@ export const useConversationStore = defineStore('conversation', () => {
   function addStreamingImages(images: ImageRecord[], targetId?: string) {
     const rt = ensureRuntime(targetId ?? activeId.value!)
     rt.streamingImages.push(...images)
+  }
+
+  function addStreamingFiles(files: AttachmentRecord[], targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.streamingFiles.push(...files)
   }
 
   function setTokens(used: number, budget: number, targetId?: string) {
@@ -627,7 +641,7 @@ export const useConversationStore = defineStore('conversation', () => {
 
   function hasStreamingContent(targetId: string): boolean {
     const rt = runtimes.get(targetId)
-    return !!rt && (!!rt.streamingContent || Object.keys(rt.streamingByTask).length > 0 || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0)
+    return !!rt && (!!rt.streamingContent || Object.keys(rt.streamingByTask).length > 0 || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0 || rt.streamingFiles.length > 0)
   }
 
   function getActiveToolCalls(targetId: string): ToolCallRecord[] {
@@ -708,6 +722,7 @@ export const useConversationStore = defineStore('conversation', () => {
     finalizeStreaming,
     taskStreamingText,
     addStreamingImages,
+    addStreamingFiles,
     setTokens,
     setContextUsage,
     setTasks,

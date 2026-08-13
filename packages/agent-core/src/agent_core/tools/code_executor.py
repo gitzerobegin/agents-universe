@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..sandbox import has_unclosed_quote, python_guard_env, validate_command
+from ._media import _IMAGE_SUFFIXES, media_type_for, sanitize_suffix
 from .base import Tool, ToolContext
 
 _log = logging.getLogger(__name__)
@@ -110,8 +111,10 @@ class CodeExecutorTool(Tool):
         "Python code runs under a file-access guard that restricts reads/writes to "
         "the project directory; cross-project access via ../ or absolute paths is blocked. "
         "The working directory is the project root, available as the PROJECT_DIR env var. "
-        "For image output, write PNG files to OUTPUT_DIR env var "
-        "(e.g., $OUTPUT_DIR/output_0.png, $OUTPUT_DIR/output_1.png). "
+        "Files written to the OUTPUT_DIR env var are delivered to the user "
+        "(images appear in chat, other files as downloadable attachments) — "
+        "write anything the user should receive there "
+        "(e.g., $OUTPUT_DIR/output_0.png, $OUTPUT_DIR/report.csv). "
         "Bash mode is for in-project data processing; use the shell tool for external commands."
     )
     parameters = {
@@ -241,18 +244,35 @@ class CodeExecutorTool(Tool):
                 _log.warning("code_executor failed (exit=%d, language=%s)\nstderr: %s",
                              proc.returncode, language, stderr_text[:500])
 
-            # Check for image outputs in the isolated output directory
+            # Collect outputs from the isolated output directory: PNGs surface
+            # as images, everything else as downloadable attachments. Names
+            # are server-generated (the media whitelist rejects spaces and
+            # unicode — the sandboxed code can write any filename), the
+            # original name rides in the record's `name` field.
             images: list[dict[str, str]] = []
+            files: list[dict[str, Any]] = []
             media_path = Path(context.conversation_media_dir)
             media_path.mkdir(parents=True, exist_ok=True)
-            for img_file in sorted(output_dir.glob("*.png")):
-                dest = media_path / f"code_{img_file.name}"
+            for out_file in sorted(output_dir.iterdir()):
+                if not out_file.is_file():
+                    continue
+                suffix = sanitize_suffix(out_file.name)
+                dest = media_path / f"code_{uuid.uuid4().hex[:8]}{suffix}"
                 try:
-                    shutil.move(str(img_file), str(dest))
+                    shutil.move(str(out_file), str(dest))
                 except OSError:
                     continue
                 rel = f"/api/media/{context.project_id}/{context.conversation_id}/{dest.name}"
-                images.append({"id": dest.stem, "url": rel, "alt": f"Code output: {img_file.name}", "path": str(dest)})
+                if suffix in _IMAGE_SUFFIXES:
+                    images.append({"id": dest.stem, "url": rel, "alt": f"Code output: {out_file.name}", "path": str(dest)})
+                else:
+                    files.append({
+                        "id": dest.stem,
+                        "url": rel,
+                        "name": out_file.name[:255],
+                        "media_type": media_type_for(out_file.name),
+                        "size": dest.stat().st_size,
+                    })
 
             result: dict[str, Any] = {
                 "stdout": stdout_text,
@@ -261,6 +281,8 @@ class CodeExecutorTool(Tool):
             }
             if images:
                 result["images"] = images
+            if files:
+                result["files"] = files
             return result
         except OSError as exc:
             return {"error": f"Failed to create scratch directory inside the project: {exc}"}

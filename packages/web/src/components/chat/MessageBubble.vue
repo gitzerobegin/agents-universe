@@ -54,18 +54,18 @@
       </div>
     </div>
 
-    <!-- Attachments (non-image files) -->
+    <!-- Attachments (non-image files) — click downloads (same-origin cookie auth) -->
     <div v-if="message.attachments?.length" class="message-attachments">
       <a
         v-for="att in message.attachments"
         :key="att.id"
         class="attachment-chip"
         :href="withApi(att.url)"
-        target="_blank"
+        :download="att.name"
         rel="noopener"
         :title="att.name"
       >
-        <FileText :size="14" />
+        <Download :size="14" />
         <span class="attachment-name">{{ att.name }}</span>
         <span class="attachment-size">{{ formatSize(att.size) }}</span>
       </a>
@@ -87,6 +87,12 @@
         </div>
       </div>
       <div class="mermaid-modal-controls">
+        <a
+          v-if="lightboxImg"
+          class="lightbox-download"
+          :href="withApi(lightboxImg.url)"
+          :download="lightboxImg.alt || 'image'"
+        >下载</a>
         <button @click="zoomIn">+</button>
         <button @click="resetZoom">1:1</button>
         <button @click="zoomOut">−</button>
@@ -98,7 +104,7 @@
 
 <script setup lang="ts">
 import { computed, ref, onUnmounted } from 'vue'
-import { FileText } from 'lucide-vue-next'
+import { Download } from 'lucide-vue-next'
 import { renderMarkdown } from '@/utils/markdown'
 import { relativeTime } from '@/utils/time'
 import { withApi } from '@/utils/basePath'

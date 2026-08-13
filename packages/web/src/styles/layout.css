@@ -844,6 +844,23 @@
   background: var(--bg-hover, #333);
 }
 
+.mermaid-modal-controls .lightbox-download {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-primary, #1e1e2e);
+  border: 1px solid var(--border-strong, #444);
+  color: var(--text-primary, #cdd6f4);
+  border-radius: 6px;
+  padding: 6px 14px;
+  font-size: 14px;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.mermaid-modal-controls .lightbox-download:hover {
+  background: var(--bg-hover, #333);
+}
+
 .message-content a { color: #7eb8f5; text-decoration: underline; text-underline-offset: 2px; }
 .message-content a:hover { color: #9cc9f8; }
 

@@ -143,9 +143,52 @@ async def test_python_output_dir_write(sibling_projects, guarded_temp):
         make_context(str(proj_a)),
     )
     assert result.get("exit_code") == 0, result
-    # Image should be moved to media dir
+    # Image should be moved to media dir under a server-generated name
     media_dir = proj_a / ".tmp" / "media" / "conv"
-    assert (media_dir / "code_test_0.png").exists()
+    moved = list(media_dir.glob("code_*.png"))
+    assert len(moved) == 1, f"expected one moved png, got {moved}"
+    assert "images" in result and result["images"][0]["url"].endswith(moved[0].name)
+
+
+async def test_python_output_dir_files_delivered(sibling_projects, guarded_temp):
+    """Non-image outputs move into the media dir and surface as downloadable
+    file records (name, media_type, size) with a servable URL."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import os; p=os.path.join(os.environ['OUTPUT_DIR'],'报告 data.csv'); open(p,'w').write('a,b\\n1,2\\n')", "language": "python"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    files = result.get("files", [])
+    assert len(files) == 1, result
+    rec = files[0]
+    assert rec["name"] == "报告 data.csv"  # original name rides in the record
+    assert rec["media_type"] == "text/csv"
+    # size read from the moved file (avoids platform newline translation skew)
+    fname = rec["url"].rsplit("/", 1)[-1]
+    assert rec["size"] == (proj_a / ".tmp" / "media" / "conv" / fname).stat().st_size
+    # server-generated filename must satisfy the media whitelist
+    assert fname.startswith("code_") and fname.endswith(".csv")
+    assert (proj_a / ".tmp" / "media" / "conv" / fname).is_file()
+    # no images for a non-png output
+    assert "images" not in result
+
+
+async def test_python_output_dir_png_and_files_split(sibling_projects, guarded_temp):
+    """PNG outputs stay images; other outputs go to files — same execution."""
+    proj_a, _, _ = sibling_projects
+    tool = CodeExecutorTool()
+    result = await tool.execute(
+        {"code": "import os; d=os.environ['OUTPUT_DIR']; open(d+'/plot.png','wb').write(b'\\x89PNG'); open(d+'/data.json','w').write('{}')", "language": "python"},
+        make_context(str(proj_a)),
+    )
+    assert result.get("exit_code") == 0, result
+    assert len(result["images"]) == 1
+    assert result["images"][0]["alt"].startswith("Code output: plot.png")
+    assert len(result["files"]) == 1
+    assert result["files"][0]["name"] == "data.json"
+    assert result["files"][0]["media_type"] == "application/json"
 
 
 # ---------------------------------------------------------------------------
