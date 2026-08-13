@@ -37,7 +37,7 @@ import frontmatter
 from .knowledge.loader import KnowledgeContextResult
 from .providers.base import LLMProvider, Message, StopReason, ToolDefinition
 from .providers.registry import get_provider
-from .session import ConversationSession
+from .session import ConversationSession, UserInputEntry
 from .skills.registry import SkillRegistry
 from .tools.base import Tool, ToolContext
 from .tools.registry import build_tool_registry
@@ -118,6 +118,10 @@ class Agent:
     - Chat mode: single LLM call + tool loop
     - Task mode: plan_task → execute each task sequentially
     """
+
+    # Bound for awaiting the API handler's persistence ack of an injected
+    # user message. A timeout degrades to success (durability vs. progress).
+    _INJECT_PERSIST_TIMEOUT = 30.0
 
     def __init__(
         self,
@@ -692,6 +696,79 @@ class Agent:
         """Call when static knowledge changes (write to static file)."""
         self._static_prompt_cache = None
 
+    async def _consume_injected_input(
+        self,
+        session: ConversationSession,
+        messages: list[Message],
+        provider: LLMProvider,
+        message_id: str,
+    ) -> str | None:
+        """Consume every queued user message at a step boundary.
+
+        The current step's partial output is finalized as an "interrupted"
+        snapshot, the user messages are persisted by the API handler
+        (user_message_injected events), and the loop continues with the new
+        instructions appended to the message history. Returns the new message
+        id, or None when nothing was queued (or every message failed
+        validation — the handler already notified the client).
+        """
+        entries: list[UserInputEntry] = []
+        while True:
+            entry = session.dequeue_user_input()
+            if entry is None:
+                break
+            entries.append(entry)
+        if not entries:
+            return None
+
+        # Snapshot the current partial output as an interrupted message
+        # (persisted by forward_events). emitted_end stays False — the turn
+        # continues and must not be double-finalized by the finally block.
+        await session.emit(
+            "stream_end",
+            message_id=message_id,
+            total_tokens=session.tokens_used,
+            stop_reason="interrupted",
+        )
+
+        # Ask the handler to persist the user messages now — event order
+        # guarantees they land after the interrupted snapshot above.
+        for entry in entries:
+            await session.emit(
+                "user_message_injected",
+                message_id=entry.message_id,
+                content=entry.content,
+                attachments=entry.attachments,
+                agent_id=entry.agent_id,
+                config_id=entry.config_id,
+            )
+
+        async def _await_persist(entry: UserInputEntry) -> bool:
+            if entry.persisted is None:
+                return True
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(entry.persisted), timeout=self._INJECT_PERSIST_TIMEOUT
+                )
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                # Timeout only gates durability, not agent progress — degrade
+                # to success so a stuck handler never stalls the loop.
+                return True
+
+        oks = await asyncio.gather(*[_await_persist(e) for e in entries])
+        accepted = [e for e, ok in zip(entries, oks) if ok]
+        for entry in accepted:
+            messages.append(Message(
+                role="user",
+                content=build_user_content(
+                    entry.content, entry.attachment_records or [], provider.supports_vision
+                ),
+            ))
+            entry.consumed = True
+        if not accepted:
+            return None
+        return session.new_message()
+
     async def _run_loop(
         self,
         messages: list[Message],
@@ -715,7 +792,28 @@ class Agent:
         prompt_revision = self._prompt_revision
 
         try:
-            for iteration in range(max_iterations):
+            budget = max_iterations
+            # Safety valve: injections refresh budget but never total_budget,
+            # so a pathological stream of injections cannot loop forever.
+            total_budget = max_iterations * 5
+
+            async def _maybe_inject() -> bool:
+                """Consume queued user input at a step boundary and refresh
+                the iteration budget — an injection is a new user instruction."""
+                nonlocal message_id, budget
+                if session.is_aborted():
+                    return False
+                new_id = await self._consume_injected_input(
+                    session, messages, provider, message_id
+                )
+                if new_id is None:
+                    return False
+                message_id = new_id
+                budget = max_iterations
+                return True
+
+            exhausted = False
+            while True:
                 if session.is_aborted():
                     await session.emit("abort_ack", message_id=message_id)
                     # Persist whatever accumulated so an interrupted run stays
@@ -725,6 +823,23 @@ class Agent:
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="aborted")
                     emitted_end = True
                     break
+
+                if budget <= 0 or total_budget <= 0:
+                    # Budget exhausted. An injection that arrived since the
+                    # last check (e.g. while a tool was executing) refreshes
+                    # the budget; otherwise the loop ends. total_budget is the
+                    # hard safety valve and is never refreshed.
+                    if budget <= 0 and await _maybe_inject():
+                        continue
+                    exhausted = True
+                    break
+
+                budget -= 1
+                total_budget -= 1
+                iteration = max_iterations - budget
+
+                if await _maybe_inject():
+                    continue
 
                 if self._prompt_revision != prompt_revision:
                     messages[0] = Message(role="system", content=self._build_system_prompt())
@@ -829,6 +944,8 @@ class Agent:
 
                 if stop_reason == StopReason.MAX_TOKENS:
                     if not tool_calls:
+                        if await _maybe_inject():
+                            continue
                         await session.emit("warning", message="Response truncated (max_tokens reached)")
                         await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="max_tokens")
                         emitted_end = True
@@ -837,20 +954,28 @@ class Agent:
                 if stop_reason == StopReason.PAUSE_TURN:
                     pause_count += 1
                     if pause_count > max_pause_continuations:
+                        if await _maybe_inject():
+                            continue
                         await session.emit("warning", message="Too many pause_turn continuations, stopping")
                         await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="pause_turn_exhausted")
                         emitted_end = True
                         break
                     # Continue without tool processing — the model paused mid-generation
                     if not tool_calls:
+                        if await _maybe_inject():
+                            continue
                         continue
 
                 if stop_reason in (StopReason.END_TURN, StopReason.UNKNOWN) and not tool_calls:
+                    if await _maybe_inject():
+                        continue
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used)
                     emitted_end = True
                     break
 
                 if not tool_calls:
+                    if await _maybe_inject():
+                        continue
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used)
                     emitted_end = True
                     break
@@ -971,7 +1096,7 @@ class Agent:
                         tool_call_id=tool_id,
                         name=tool_name,
                     ))
-            else:
+            if exhausted:
                 if not emitted_end:
                     await session.emit("warning", message="Reached maximum loop iterations")
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="max_iterations")
@@ -1133,7 +1258,9 @@ class Agent:
                 tid = str(t["id"])
                 if tid in dispatched:
                     continue
-                if session.is_aborted():
+                # An injection (or abort) stops new dispatch; in-flight tasks
+                # finish naturally and the loop below exits.
+                if session.is_aborted() or session.has_pending_user_input():
                     break
                 task_deps = deps.get(tid, set())
                 if not task_deps or task_deps <= completed:
@@ -1207,6 +1334,33 @@ class Agent:
         # call time and would return while newly-dispatched tasks still run.
         while pending_futures:
             await asyncio.gather(*pending_futures, return_exceptions=True)
+
+        # In-flight injection: the user queued a message while tasks were
+        # running. Stop here (remaining tasks stay pending — the handler's
+        # stale-task sweep skips their ids), keep the plan in the dynamic
+        # prompt, and hand control back to _run_loop, whose step boundary
+        # consumes the queued message. Deferred tasks are NOT marked skipped:
+        # the user may resume them with the new instruction.
+        if session.has_pending_user_input():
+            deferred = [
+                str(t["id"]) for t in tasks
+                if str(t["id"]) not in completed and str(t["id"]) not in failed
+            ]
+            summary = (
+                f"Completed {len(completed)}/{len(tasks)} tasks. "
+                "User interrupted; remaining tasks kept pending."
+            )
+            await session.emit(
+                "agentic_loop_completed",
+                tasks_done=len(completed),
+                tasks_failed=len(failed),
+                summary=summary[:500],
+                interrupted=True,
+                deferred_task_ids=deferred,
+            )
+            self._current_task_id = None
+            self._tool_ctx.current_task_id = None
+            return summary
 
         # Abort: mark any remaining pending tasks as skipped
         if session.is_aborted():

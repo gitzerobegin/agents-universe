@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import uuid as _uuid_mod
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
@@ -188,17 +189,35 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
                 continue
 
             if msg.get("type") == "message":
-                # Reject new message if agent is still running - either a
-                # local task on this WS, a background session from a
-                # previous WS connection, or a turn claimed by a racing
-                # second connection (register_session happens only after
-                # history load, so is_session_active alone has a gap).
+                # New message while an agent turn is running (local task, a
+                # background session from a previous WS connection, or a turn
+                # claimed by a racing second connection) becomes an in-flight
+                # injection: queued, consumed at the agent's next step
+                # boundary — never interrupting the running LLM call or tool.
                 if (
                     (active_task and not active_task.done())
                     or manager.is_session_active(conversation_id)
                     or not await manager.claim_turn(conversation_id)
                 ):
-                    await ws.send_json({"type": "error", "message": "Agent is still processing. Send abort first."})
+                    content = msg.get("content", "")
+                    attachments = msg.get("attachments") or []
+                    # Same bounds the persist path enforces — an oversized
+                    # message must not be queued for the agent.
+                    if not isinstance(content, str) or len(content) > 200_000:
+                        await ws.send_json({"type": "error", "message": "Message content exceeds the 200,000 character limit"})
+                        continue
+                    if len(attachments) > 10:
+                        await ws.send_json({"type": "error", "message": "Message carries more than 10 attachments"})
+                        continue
+                    sess = manager.get_session(conversation_id)
+                    if sess is None:
+                        # Turn claimed but session not yet registered (the
+                        # history-load window) — buffer it; _handle_message
+                        # drains into the session after register_session.
+                        manager.enqueue_pending_injection(conversation_id, msg)
+                        await ws.send_json({"type": "input_queued", "message_id": None, "content": content})
+                        continue
+                    await _enqueue_injected_message(conversation_id, sess, msg)
                     continue
                 try:
                     # Reset abort event before processing new message
@@ -252,6 +271,136 @@ def _on_task_done(task: asyncio.Task, ws: WebSocket) -> None:
         logging.getLogger("agents_universe.ws").error(
             "Agent task failed (unhandled): %s", exc, exc_info=exc
         )
+
+
+# --- In-flight user input injection -----------------------------------------
+#
+# A message sent while the agent is running is queued on the session and
+# consumed at the agent's next step boundary (see agent-core
+# _consume_injected_input). The helpers below enqueue such messages, reply
+# input_queued, and — when the turn ends before the agent consumed one —
+# fall back to persisting it as an ordinary user message (watchdog).
+
+
+async def _enqueue_injected_message(
+    conversation_id: str, session, msg: dict
+) -> None:
+    """Enqueue a user message as an injection on the running session.
+
+    Replies to the current WS with input_queued (or an error when the
+    message fails validation or the queue is full). The agent consumes the
+    entry at its next step boundary; the watchdog persists it if the turn
+    ends first.
+    """
+    from agent_core.session import UserInputEntry
+
+    content = msg.get("content", "")
+    attachments = msg.get("attachments") or []
+    if not isinstance(content, str) or len(content) > 200_000:
+        await manager.send(conversation_id, {
+            "type": "input_rejected", "message_id": None, "content": content,
+            "message": "Message content exceeds the 200,000 character limit",
+        })
+        return
+    if len(attachments) > 10:
+        await manager.send(conversation_id, {
+            "type": "input_rejected", "message_id": None, "content": content,
+            "message": "Message carries more than 10 attachments",
+        })
+        return
+    entry = UserInputEntry(
+        message_id=str(_uuid_mod.uuid4()),
+        content=content,
+        attachments=attachments,
+        agent_id=msg.get("agent_id"),
+        config_id=msg.get("config_id"),
+    )
+    entry.persisted = asyncio.get_running_loop().create_future()
+    if not session.enqueue_user_input(entry):
+        await manager.send(conversation_id, {
+            "type": "error", "message": "Input queue is full. Wait for the agent to finish.",
+        })
+        return
+    # Watchdog: if the turn ends before the agent consumes this entry, it is
+    # persisted as an ordinary user message so the user's words are never
+    # lost. (None task — no local turn task on this path.)
+    asyncio.create_task(_guard_injected_message(conversation_id, entry, None))
+    await manager.send(conversation_id, {
+        "type": "input_queued",
+        "message_id": entry.message_id,
+        "content": content,
+    })
+
+
+async def _guard_injected_message(
+    conversation_id: str, entry, task: asyncio.Task | None
+) -> None:
+    """Persist an injected message as an ordinary user message when the turn
+    ends before the agent consumed it.
+
+    The agent consumes queued input only at step boundaries; a message sent
+    just as the turn is finishing stays queued. This watchdog waits for the
+    turn to end (local *task* done, then the session deregistered), and if
+    the entry was never consumed, falls back to normal persistence and tells
+    the client with input_not_processed. Idempotency comes from the
+    pre-generated message_id PK — racing the forward_events persist of the
+    same message is safe either way.
+    """
+    try:
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                pass  # the turn died; fall through to the session wait
+        # The session is deregistered when _handle_message unwinds.
+        while True:
+            if entry.consumed:
+                return
+            if manager.get_session(conversation_id) is None:
+                break
+            await asyncio.sleep(0.2)
+        if entry.consumed:
+            return
+        await _persist_orphan_injection(conversation_id, entry)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _log.warning(
+            "Injection watchdog failed for %s message_id=%s",
+            conversation_id, entry.message_id, exc_info=True,
+        )
+
+
+async def _persist_orphan_injection(conversation_id: str, entry) -> None:
+    """Best-effort persistence of an unconsumed injection, then notify the
+    client with input_not_processed."""
+    from api.database import AsyncSessionLocal
+    from api.models.conversation import Conversation
+    from api.paths import resolve_project_fs_path
+    from sqlalchemy import select
+
+    async with AsyncSessionLocal() as gdb:
+        result = await gdb.execute(
+            select(Conversation.project_id)
+            .where(Conversation.conversation_id == conversation_id)
+        )
+        project_id = result.scalar_one_or_none()
+        if project_id is None:
+            return
+        fs_path = await resolve_project_fs_path(str(project_id), gdb)
+        if not fs_path:
+            return
+        _, persist_err = await _prepare_and_persist_user_message(
+            gdb, conversation_id, str(project_id), str(fs_path),
+            entry.content, entry.attachments or [],
+            set_title=False, message_id=entry.message_id,
+        )
+    await manager.send(conversation_id, {
+        "type": "input_not_processed",
+        "message_id": entry.message_id,
+        "content": entry.content,
+        "message": "Agent finished before the message was processed." if persist_err is None else persist_err,
+    })
 
 
 # --- Attachment handling ----------------------------------------------------
@@ -701,99 +850,20 @@ async def _handle_message(
             })
 
             content = msg.get("content", "")
-
-            # the WS path must enforce the same bounds the REST
-            # layer does. An unlimited content (or attachment list) would let
-            # any logged-in user stuff messages.content (NVARCHAR(MAX)) and
-            # slow every subsequent history load.
-            if not isinstance(content, str) or len(content) > 200_000:
-                await _send_turn_error(
-                    ws, conversation_id,
-                    {"type": "error", "message": "Message content exceeds the 200,000 character limit"},
-                )
-                return
             attachments = msg.get("attachments") or []
-            if len(attachments) > 10:
+
+            # Persist user message immediately so it survives agent crashes.
+            # Validation + persistence share the helper used by in-flight
+            # injections — same bounds, same row lock, same idempotency.
+            persist_result, persist_err = await _prepare_and_persist_user_message(
+                db, conversation_id, project_id, fs_path, content, attachments
+            )
+            if persist_err:
                 await _send_turn_error(
-                    ws, conversation_id,
-                    {"type": "error", "message": "Message carries more than 10 attachments"},
+                    ws, conversation_id, {"type": "error", "message": persist_err}
                 )
                 return
-
-            # Validate + prepare user attachments (uploaded earlier via POST
-            # /api/media into the in-memory store). image_records /
-            # user_attachments are clean records persisted with the message;
-            # attachment_records carry derived content (inline_text /
-            # image_data / rel_path) for agent.run. Store entries stay alive
-            # for the duration of the turn so tools can re-read the bytes,
-            # and are dropped when the turn ends — nothing is written to disk.
-            from api.routers.media import get_upload
-            media_dir = Path(fs_path) / ".tmp" / "media" / conversation_id
-            attachment_records: list[dict] = []
-            user_attachments: list[dict] = []
-            image_records: list[dict] = []
-            for att in msg.get("attachments") or []:
-                path = _validate_attachment_url(att, project_id, conversation_id, media_dir)
-                if path is None:
-                    await _send_turn_error(ws, conversation_id, {"type": "error", "message": f"Invalid attachment: {att.get('url', '')}"})
-                    return
-                data = get_upload(conversation_id, path.name)
-                if data is None and not path.is_file():
-                    await _send_turn_error(ws, conversation_id, {"type": "error", "message": f"Attachment expired: {att.get('name', '')}"})
-                    return
-                prepared = await _prepare_attachment(att, path, conversation_id, data=data)
-                # .get() — attachment fields are client-supplied; a missing key
-                # must not KeyError the whole turn (user message would be lost
-                # before it is persisted).
-                record = {k: prepared.get(k, "") for k in ("id", "url", "name", "media_type", "size")}
-                if prepared.get("image_data"):
-                    attachment_records.append(prepared)
-                    image_records.append({**record, "alt": record["name"]})
-                else:
-                    attachment_records.append(prepared)
-                    if str(record["media_type"]).startswith("image/"):
-                        # Image file but too large for vision context — still shown in UI
-                        image_records.append({**record, "alt": record["name"]})
-                    else:
-                        user_attachments.append(record)
-
-            # Persist user message immediately so it survives agent crashes
-            from sqlalchemy import func
-            # Lock conversation row to serialize concurrent sequence number assignment
-            await db.execute(
-                select(Conversation.conversation_id)
-                .where(Conversation.conversation_id == conversation_id)
-                .with_for_update()
-            )
-            max_seq_result = await db.execute(
-                select(func.coalesce(func.max(DbMessage.sequence_num), 0))
-                .where(DbMessage.conversation_id == conversation_id)
-            )
-            next_seq = max_seq_result.scalar() + 1
-            user_msg_record = DbMessage(
-                conversation_id=conversation_id,
-                role="user",
-                content=content,
-                knowledge_refs=(
-                    json.dumps({"images": image_records, "attachments": user_attachments})
-                    if image_records or user_attachments else None
-                ),
-                sequence_num=next_seq,
-            )
-            db.add(user_msg_record)
-            # Auto-set conversation title from the first sentence of the first user message
-            if not conv.title and content:
-                import re as _re
-                from sqlalchemy import update as _update
-                first_line = content.split('\n', 1)[0].strip()
-                sentence_match = _re.split(r'[。.!！?？\n]', first_line, maxsplit=1)
-                title_text = (sentence_match[0].strip() if sentence_match else first_line)[:60] or content[:60]
-                await db.execute(
-                    _update(Conversation)
-                    .where(Conversation.conversation_id == conversation_id)
-                    .values(title=title_text)
-                )
-            await db.commit()
+            attachment_records = persist_result.attachment_records
 
             # Build session
             session = ConversationSession(
@@ -806,6 +876,11 @@ async def _handle_message(
 
             # Register session so conversation_ws can route user_selection_response messages
             manager.register_session(conversation_id, session)
+            # Drain messages buffered during the claim window (session not yet
+            # registered) into the injection queue — the agent consumes them
+            # at its first step boundary.
+            for pending in manager.drain_pending_injections(conversation_id):
+                await _enqueue_injected_message(conversation_id, session, pending)
             # Inject session into tool context so tools can call request_user_selection
             tool_context.session = session
 
@@ -865,9 +940,12 @@ async def _handle_message(
             # task_ids that received a terminal event (completed/failed/skipped)
             # this turn — the stale-task reconcile must never flip those rows.
             _terminal_task_ids: set[str] = set()
+            # task_ids deferred by an in-flight injection (task mode) — the
+            # reconcile must leave them pending for the agent's continuation.
+            _deferred_task_ids: set[str] = set()
 
             async def forward_events():
-                nonlocal _persist_guard, _terminal_task_ids
+                nonlocal _persist_guard, _terminal_task_ids, _deferred_task_ids
                 _text_buf: str = ""
                 _tool_calls_buf: list[dict] = []
                 _images_buf: list[dict] = []
@@ -952,6 +1030,7 @@ async def _handle_message(
                                         event_db, conversation_id, _text_buf, _tool_calls_buf, msg_id,
                                         images=_images_buf if _images_buf else None,
                                         files=_files_buf if _files_buf else None,
+                                        interrupted=event.data.get("stop_reason") == "interrupted",
                                     )
                                 )
                                 try:
@@ -967,6 +1046,41 @@ async def _handle_message(
                             _files_buf = []
                             session.current_streaming_text = ""
                             session.current_tool_calls = []
+                        elif event.type == "user_message_injected":
+                            # Persist the injected message BEFORE resolving the
+                            # ack — the agent only continues once the message is
+                            # durably stored. Shielded so a teardown cancel
+                            # cannot skip the persist (the message is already
+                            # part of the LLM history at that point).
+                            _inj_mid = event.data.get("message_id")
+                            _inj_content = event.data.get("content", "")
+                            _inj_result, _inj_err = await asyncio.shield(
+                                _prepare_and_persist_user_message(
+                                    event_db, conversation_id, project_id, fs_path,
+                                    _inj_content, event.data.get("attachments") or [],
+                                    set_title=False, message_id=_inj_mid,
+                                )
+                            )
+                            if _inj_err is not None:
+                                session.resolve_input_persisted(_inj_mid, False)
+                                await manager.send(conversation_id, {
+                                    "type": "input_rejected",
+                                    "message_id": _inj_mid,
+                                    "content": _inj_content,
+                                    "message": _inj_err,
+                                })
+                            else:
+                                session.resolve_input_persisted(
+                                    _inj_mid, True, _inj_result.attachment_records
+                                )
+                                await manager.send(conversation_id, {
+                                    "type": "user_message_injected",
+                                    "message_id": _inj_mid,
+                                    "content": _inj_content,
+                                    "sequence_num": _inj_result.sequence_num,
+                                })
+                        elif event.type == "agentic_loop_completed":
+                            _deferred_task_ids.update(event.data.get("deferred_task_ids") or [])
                         elif event.type == "task_plan_created":
                             await _persist_tasks(
                                 event_db, conversation_id, event.data.get("tasks", [])
@@ -1126,6 +1240,10 @@ async def _handle_message(
                 )
                 if _terminal_task_ids:
                     _sweep = _sweep.where(_AgentTaskM.task_id.notin_(_terminal_task_ids))
+                if _deferred_task_ids:
+                    # Deferred by an in-flight injection — kept pending for the
+                    # agent's continuation instead of being swept to failed.
+                    _sweep = _sweep.where(_AgentTaskM.task_id.notin_(_deferred_task_ids))
                 _abort = session.is_aborted()
                 _stale = await event_db.execute(
                     _sweep.values(
@@ -1196,6 +1314,10 @@ async def _handle_message(
         # session registered forever and is_session_active() blocks every
         # future message on the conversation).
         manager.deregister_session(conversation_id)
+        # Buffered injections whose turn died before register_session (agent
+        # error during history load) — the next turn's drain self-heals and
+        # the UI already showed input_queued for them.
+        manager.discard_pending_injections(conversation_id)
         # In-memory uploads and correlation context first: a reconnecting
         # client can grab the turn claim the moment release_turn() runs, and
         # drop_uploads() would then wipe the uploads the new turn is
@@ -1462,10 +1584,153 @@ def _read_task_files_sync(conv_media_path: str) -> list[str]:
     return parts
 
 
+@dataclass
+class _PersistUserMessageResult:
+    """Outcome of persisting a user message: the DB sequence number plus the
+    prepared attachment records the agent needs to build LLM user content."""
+
+    sequence_num: int
+    message_id: str
+    image_records: list[dict]
+    user_attachments: list[dict]
+    attachment_records: list[dict]
+
+
+async def _prepare_and_persist_user_message(
+    db,
+    conversation_id: str,
+    project_id: str,
+    fs_path: str,
+    content: str,
+    attachments: list,
+    *,
+    set_title: bool = True,
+    message_id: str | None = None,
+) -> tuple[_PersistUserMessageResult | None, str | None]:
+    """Validate + persist a user message, returning (result, None) on success
+    or (None, error_message) on validation failure.
+
+    Shared by the normal turn path (_handle_message), the in-flight injection
+    path (forward_events) and the watchdog fallback, so every path enforces
+    the same bounds. The caller owns the DB session (must be writable); the
+    conversation row is locked to serialize sequence number assignment.
+
+    *message_id* is the caller-pre-generated primary key for the row. On
+    insert conflicts (watchdog racing forward_events on the same injection)
+    the existing row is treated as success — idempotent by construction.
+    """
+    if not isinstance(content, str) or len(content) > 200_000:
+        return None, "Message content exceeds the 200,000 character limit"
+    if len(attachments) > 10:
+        return None, "Message carries more than 10 attachments"
+
+    # Validate + prepare user attachments (uploaded earlier via POST
+    # /api/media into the in-memory store). image_records /
+    # user_attachments are clean records persisted with the message;
+    # attachment_records carry derived content (inline_text /
+    # image_data / rel_path) for agent.run. Store entries stay alive
+    # for the duration of the turn so tools can re-read the bytes,
+    # and are dropped when the turn ends — nothing is written to disk.
+    from api.routers.media import get_upload
+    from api.models.conversation import Conversation, Message as DbMessage
+    from sqlalchemy import func, select, update as _update
+    from sqlalchemy.exc import IntegrityError
+    import re as _re
+
+    media_dir = Path(fs_path) / ".tmp" / "media" / conversation_id
+    attachment_records: list[dict] = []
+    user_attachments: list[dict] = []
+    image_records: list[dict] = []
+    for att in attachments:
+        path = _validate_attachment_url(att, project_id, conversation_id, media_dir)
+        if path is None:
+            return None, f"Invalid attachment: {att.get('url', '')}"
+        data = get_upload(conversation_id, path.name)
+        if data is None and not path.is_file():
+            return None, f"Attachment expired: {att.get('name', '')}"
+        prepared = await _prepare_attachment(att, path, conversation_id, data=data)
+        # .get() — attachment fields are client-supplied; a missing key
+        # must not KeyError the whole turn (user message would be lost
+        # before it is persisted).
+        record = {k: prepared.get(k, "") for k in ("id", "url", "name", "media_type", "size")}
+        if prepared.get("image_data"):
+            attachment_records.append(prepared)
+            image_records.append({**record, "alt": record["name"]})
+        else:
+            attachment_records.append(prepared)
+            if str(record["media_type"]).startswith("image/"):
+                # Image file but too large for vision context — still shown in UI
+                image_records.append({**record, "alt": record["name"]})
+            else:
+                user_attachments.append(record)
+
+    # Lock conversation row to serialize concurrent sequence number assignment
+    conv_result = await db.execute(
+        select(Conversation)
+        .where(Conversation.conversation_id == conversation_id)
+        .with_for_update()
+    )
+    conv = conv_result.scalar_one_or_none()
+    if conv is None:
+        await db.rollback()
+        return None, "Conversation not found"
+    max_seq_result = await db.execute(
+        select(func.coalesce(func.max(DbMessage.sequence_num), 0))
+        .where(DbMessage.conversation_id == conversation_id)
+    )
+    next_seq = max_seq_result.scalar() + 1
+    if message_id is None:
+        message_id = str(_uuid_mod.uuid4())
+    user_msg_record = DbMessage(
+        message_id=message_id,
+        conversation_id=conversation_id,
+        role="user",
+        content=content,
+        knowledge_refs=(
+            json.dumps({"images": image_records, "attachments": user_attachments})
+            if image_records or user_attachments else None
+        ),
+        sequence_num=next_seq,
+    )
+    db.add(user_msg_record)
+    # Auto-set conversation title from the first sentence of the first user message
+    if set_title and not conv.title and content:
+        first_line = content.split('\n', 1)[0].strip()
+        sentence_match = _re.split(r'[。.!！?？\n]', first_line, maxsplit=1)
+        title_text = (sentence_match[0].strip() if sentence_match else first_line)[:60] or content[:60]
+        await db.execute(
+            _update(Conversation)
+            .where(Conversation.conversation_id == conversation_id)
+            .values(title=title_text)
+        )
+    try:
+        await db.commit()
+    except IntegrityError:
+        # Same message_id persisted by a racing path (watchdog vs
+        # forward_events) — the row already exists, treat as success.
+        await db.rollback()
+        existing = await db.execute(
+            select(DbMessage.sequence_num)
+            .where(DbMessage.message_id == message_id)
+        )
+        seq = existing.scalar_one_or_none()
+        if seq is None:
+            await db.rollback()
+            return None, "Message could not be persisted"
+        next_seq = seq
+    return _PersistUserMessageResult(
+        sequence_num=next_seq,
+        message_id=message_id,
+        image_records=image_records,
+        user_attachments=user_attachments,
+        attachment_records=attachment_records,
+    ), None
+
+
 async def _persist_assistant_message(
     db, conversation_id: str, content: str, tool_calls: list[dict],
     message_id: str | None = None, images: list[dict] | None = None,
-    files: list[dict] | None = None,
+    files: list[dict] | None = None, *, interrupted: bool = False,
 ) -> None:
     """Save an assistant message to DB after stream_end."""
     import json as _json
@@ -1489,6 +1754,10 @@ async def _persist_assistant_message(
         refs["images"] = images
     if files:
         refs["attachments"] = files
+    if interrupted:
+        # Partial output cut short by an in-flight user injection — the
+        # frontend renders this as a distinct "interrupted" message.
+        refs["interrupted"] = True
     knowledge_refs_json = _json.dumps(refs) if refs else None
     msg = DbMessage(
         message_id=message_id or str(_uuid.uuid4()),

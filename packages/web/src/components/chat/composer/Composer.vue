@@ -58,12 +58,13 @@
       >
         <Square :size="14" />
       </button>
+      <!-- Send stays enabled while streaming: the message is queued and
+           injected at the agent's next step boundary, never interrupting it. -->
       <button
-        v-else
         class="submit-btn"
         :disabled="isEmpty || hasPending"
         @click="submit"
-        :title="hasPending ? '附件上传中…' : '发送 (Enter)'"
+        :title="hasPending ? '附件上传中…' : isStreaming ? '发送 (Enter) — 将加入当前执行' : '发送 (Enter)'"
       >
         <Send :size="14" />
       </button>
@@ -335,7 +336,10 @@ function selectConfig(configId: string) {
 }
 
 function submit() {
-  if (props.isStreaming || !view || hasPending.value) return
+  // Streaming no longer blocks sending — the parent routes the message as
+  // an in-flight injection (queued, not interrupting). Only an empty
+  // editor or pending uploads guard submission.
+  if (!view || hasPending.value) return
   const content = view.state.doc.toString().trim()
   const ready = attachments.value
     .filter(a => a.status === 'ready' && a.record)

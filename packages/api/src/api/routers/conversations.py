@@ -62,6 +62,7 @@ def serialize_message(m: DbMessage) -> dict:
         "tool_calls": tool_calls,
         "images": refs and refs.get("images") or None,
         "attachments": refs and refs.get("attachments") or None,
+        "interrupted": bool(refs and refs.get("interrupted")),
         "sequence_num": m.sequence_num,
         "created_at": m.created_at.isoformat(),
     }

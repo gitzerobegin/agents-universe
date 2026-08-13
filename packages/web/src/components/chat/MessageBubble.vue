@@ -5,6 +5,7 @@
       <span v-if="message.role === 'assistant'" class="message-avatar-dot" />
       <span class="message-role">{{ roleLabel }}</span>
       <span v-if="message.modelTier" class="model-tier-badge">{{ message.modelTier }}</span>
+      <span v-if="message.interrupted" class="interrupted-badge" title="输出被新消息中断">已中断</span>
       <!-- new Date(ts).toISOString() threw RangeError on invalid/
       missing timestamps (locally recovered messages can lack one) and broke
       the whole message tree. relativeTime already guards null/invalid. -->

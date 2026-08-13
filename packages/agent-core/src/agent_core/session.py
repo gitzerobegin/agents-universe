@@ -14,6 +14,28 @@ class SessionEvent:
     data: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class UserInputEntry:
+    """A user message queued for in-flight injection at the next step boundary.
+
+    The API handler creates one per message received while the agent is
+    running, pre-generating ``message_id`` (which doubles as the future DB
+    row's primary key). The agent consumes it at a step boundary; the handler
+    persists it via the ``user_message_injected`` event and resolves
+    ``persisted`` so the agent can continue only once the message is durably
+    stored.
+    """
+
+    message_id: str
+    content: str
+    attachments: list[dict]
+    agent_id: str | None = None
+    config_id: str | None = None
+    attachment_records: list[dict] | None = None
+    persisted: asyncio.Future[bool] | None = None
+    consumed: bool = False
+
+
 class ConversationSession:
     """Tracks state for one conversation turn (or agentic loop run)."""
 
@@ -36,6 +58,9 @@ class ConversationSession:
         self.abort_event = asyncio.Event()
         self._current_message_id: str = str(uuid.uuid4())
         self._pending_prompts: dict[str, asyncio.Future[str]] = {}
+        self._user_input_queue: asyncio.Queue[UserInputEntry] = asyncio.Queue(maxsize=20)
+        # message_id → entry, kept in sync with the queue for O(1) resolution
+        self._pending_input_by_id: dict[str, UserInputEntry] = {}
 
         # Live streaming snapshot for WS reconnect sync.
         # Updated by forward_events; read by the WS handler when a new
@@ -273,3 +298,52 @@ class ConversationSession:
 
     def abort(self) -> None:
         self.abort_event.set()
+
+    # --- In-flight user input injection ------------------------------------
+
+    def enqueue_user_input(self, entry: UserInputEntry) -> bool:
+        """Queue a user message for the agent to consume at its next step
+        boundary. Returns False when the queue is full."""
+        try:
+            self._user_input_queue.put_nowait(entry)
+            self._pending_input_by_id[entry.message_id] = entry
+            return True
+        except asyncio.QueueFull:
+            return False
+
+    def dequeue_user_input(self) -> UserInputEntry | None:
+        """Pop the next pending user message without blocking — the agent
+        polls at step boundaries, never blocks the main loop on this.
+
+        The entry stays registered by message_id so the handler can still
+        resolve its persistence Future after the agent consumed it (the
+        user_message_injected event is processed asynchronously).
+        """
+        try:
+            return self._user_input_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+
+    def has_pending_user_input(self) -> bool:
+        return not self._user_input_queue.empty()
+
+    def resolve_input_persisted(
+        self,
+        message_id: str,
+        ok: bool,
+        attachment_records: list[dict] | None = None,
+    ) -> None:
+        """Resolve the persistence Future for an injected message.
+
+        Called by the WS handler after the message was written to the DB (or
+        rejected). ``attachment_records`` carries the prepared attachment
+        records (inline_text/image_data) the agent needs to build the LLM
+        user content.
+        """
+        entry = self._pending_input_by_id.pop(message_id, None)
+        if entry is not None:
+            if attachment_records is not None:
+                entry.attachment_records = attachment_records
+            if entry.persisted is not None and not entry.persisted.done():
+                entry.persisted.set_result(ok)
+

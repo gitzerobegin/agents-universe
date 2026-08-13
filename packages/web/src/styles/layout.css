@@ -2643,6 +2643,18 @@
   box-shadow: 0 0 6px rgba(107, 159, 255, 0.08);
 }
 
+/* Interrupted-badge on partial assistant output cut by an injection */
+.interrupted-badge {
+  font-size: 9.5px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(255, 196, 87, 0.08);
+  color: #e8a93d;
+  letter-spacing: 0.02em;
+  border: 1px solid rgba(255, 196, 87, 0.2);
+}
+
 /* Message images */
 .message-images {
   display: grid;

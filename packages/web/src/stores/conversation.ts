@@ -37,6 +37,14 @@ export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
   })
 }
 
+/** An optimistic user message awaiting its server-side confirmation. */
+interface PendingInjection {
+  optimisticId: string
+  content: string
+  /** Backfilled by input_queued (null in the claim-window buffer path). */
+  serverId: string | null
+}
+
 /** Per-conversation streaming / runtime state. */
 interface ConversationRuntime {
   messages: Message[]
@@ -56,6 +64,7 @@ interface ConversationRuntime {
   currentModelTier: string | null
   currentModelName: string | null
   pendingPrompts: SelectionPrompt[]
+  pendingInjected: PendingInjection[]
 }
 
 function createRuntime(): ConversationRuntime {
@@ -77,6 +86,7 @@ function createRuntime(): ConversationRuntime {
     currentModelTier: null,
     currentModelName: null,
     pendingPrompts: [],
+    pendingInjected: [],
   }
 }
 
@@ -320,6 +330,7 @@ export const useConversationStore = defineStore('conversation', () => {
           id: img.id || img.url,
         })) : undefined,
         attachments: m.attachments?.length ? m.attachments : undefined,
+        interrupted: m.interrupted || undefined,
         timestamp: new Date(m.created_at).getTime(),
       }))
 
@@ -419,7 +430,7 @@ export const useConversationStore = defineStore('conversation', () => {
     _updateStreamingFlag(id, false)
   }
 
-  function pushStreamingMessage(messageId: string, content?: string, isError = false, targetId?: string) {
+  function pushStreamingMessage(messageId: string, content?: string, isError = false, targetId?: string, opts?: { interrupted?: boolean }) {
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
     // A main-stream stream_end must not wipe parallel task streams: capture
@@ -429,24 +440,31 @@ export const useConversationStore = defineStore('conversation', () => {
       id: messageId || `assistant-${Date.now()}`,
       role: 'assistant',
       content: content ?? rt.streamingContent,
-      // the snapshot must not carry tools still in
-      // running/preparing — this message is final (stream ended), and a
-      // forever-spinning tool chip would render beside it. Normalize them
-      // to error, mirroring _applyDraft's recovery semantics.
+      // The snapshot must not carry tools still in running/preparing — this
+      // message is final (stream ended), and a forever-spinning tool chip
+      // would render beside it. An interrupted snapshot normalizes them to
+      // 'interrupted' (the user's injection cut the step); a plain stream_end
+      // to 'error', mirroring _applyDraft's recovery semantics.
       toolCalls: rt.activeToolCalls.length > 0
-        ? rt.activeToolCalls.map((tc) => ({
-            ...tc,
-            status: (tc.status === 'running' || tc.status === 'preparing') ? 'error' as const : tc.status,
-            output: (tc.status === 'running' || tc.status === 'preparing')
-              ? { error: '工具调用未正常结束' }
-              : tc.output,
-          }))
+        ? rt.activeToolCalls.map((tc) => {
+            const active = tc.status === 'running' || tc.status === 'preparing'
+            if (!active) return tc
+            if (opts?.interrupted) {
+              return { ...tc, status: 'interrupted' as const }
+            }
+            return {
+              ...tc,
+              status: 'error' as const,
+              output: { error: '工具调用未正常结束' },
+            }
+          })
         : undefined,
       images: rt.streamingImages.length > 0 ? [...rt.streamingImages] : undefined,
       attachments: rt.streamingFiles.length > 0 ? [...rt.streamingFiles] : undefined,
       modelTier: rt.currentModelTier ?? undefined,
       modelName: rt.currentModelName ?? undefined,
       isError: isError || undefined,
+      interrupted: opts?.interrupted || undefined,
       timestamp: Date.now(),
     }
     rt.messages.push(msg)
@@ -459,12 +477,23 @@ export const useConversationStore = defineStore('conversation', () => {
       rt.streamingStartTime = null
       _updateStreamingFlag(id, true)
       _clearDraft(id)
+    } else if (opts?.interrupted) {
+      // Interrupted snapshot: clear snapshotted content but keep the
+      // streaming/thinking flags alive - the agent continues with the
+      // injected instruction at the next step boundary.
+      rt.streamingContent = ''
+      rt.activeToolCalls = []
+      rt.streamingImages = []
+      rt.streamingFiles = []
+      rt.streamingStartTime = null
+      _updateStreamingFlag(id, true)
+      _clearDraft(id)
     } else {
       clearStreamingState(id)
     }
   }
 
-  function finalizeStreaming(messageId: string, taskId?: string, targetId?: string) {
+  function finalizeStreaming(messageId: string, taskId?: string, targetId?: string, opts?: { interrupted?: boolean }) {
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
     if (taskId) {
@@ -478,7 +507,7 @@ export const useConversationStore = defineStore('conversation', () => {
       }
       return
     }
-    pushStreamingMessage(messageId, undefined, false, id)
+    pushStreamingMessage(messageId, undefined, false, id, opts)
   }
 
   function failStreaming(messageId: string, errorMessage: string, targetId?: string) {
@@ -523,6 +552,69 @@ export const useConversationStore = defineStore('conversation', () => {
   function addStreamingImages(images: ImageRecord[], targetId?: string) {
     const rt = ensureRuntime(targetId ?? activeId.value!)
     rt.streamingImages.push(...images)
+  }
+
+  // ── In-flight injection (user keeps typing while the agent runs) ──
+
+  function registerInjectedMessage(optimisticId: string, content: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    rt.pendingInjected.push({ optimisticId, content, serverId: null })
+  }
+
+  function unregisterInjectedMessage(optimisticId: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    rt.pendingInjected = rt.pendingInjected.filter((p) => p.optimisticId !== optimisticId)
+  }
+
+  function markInputQueued(serverId: string | null, content: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    const pending = rt.pendingInjected.find((p) => p.serverId === null && p.content === content)
+    if (pending) pending.serverId = serverId
+  }
+
+  function confirmInjected(serverId: string, content: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    const pending = rt.pendingInjected.find(
+      (p) => (p.serverId !== null && p.serverId === serverId) || (p.serverId === null && p.content === content),
+    )
+    if (!pending) return
+    // Replace the optimistic id with the server id and move the message to
+    // the END of the list — after the interrupted snapshot, before the
+    // continuing stream (the DB sequence matches: snapshot → injected user
+    // message → next assistant stream).
+    const idx = rt.messages.findIndex((m) => m.id === pending.optimisticId)
+    if (idx >= 0) {
+      const msg = rt.messages[idx]
+      msg.id = serverId
+      rt.messages.splice(idx, 1)
+      rt.messages.push(msg)
+    }
+    rt.pendingInjected = rt.pendingInjected.filter((p) => p !== pending)
+  }
+
+  function rejectInjected(content: string, message: string, targetId?: string) {
+    // input_rejected / input_not_processed: the message is settled without
+    // the agent consuming it. Clear the pending entry and attach the
+    // server's notice to the optimistic message — a user's words must never
+    // vanish silently.
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    const pending = rt.pendingInjected.find((p) => p.content === content)
+    if (!pending) return
+    const idx = rt.messages.findIndex((m) => m.id === pending.optimisticId)
+    if (idx >= 0) {
+      rt.messages[idx].content = `${rt.messages[idx].content}\n\n> ${message}`
+    }
+    rt.pendingInjected = rt.pendingInjected.filter((p) => p !== pending)
   }
 
   function addStreamingFiles(files: AttachmentRecord[], targetId?: string) {
@@ -723,6 +815,11 @@ export const useConversationStore = defineStore('conversation', () => {
     taskStreamingText,
     addStreamingImages,
     addStreamingFiles,
+    registerInjectedMessage,
+    unregisterInjectedMessage,
+    markInputQueued,
+    confirmInjected,
+    rejectInjected,
     setTokens,
     setContextUsage,
     setTasks,

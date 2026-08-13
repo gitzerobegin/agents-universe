@@ -289,6 +289,7 @@ export function useWebSocket(conversationId: Ref<string | null>) {
       case 'stream_end': {
         const messageId = msg.message_id as string | undefined
         const taskId = msg.task_id as string | undefined
+        const interrupted = (msg.stop_reason as string) === 'interrupted'
         if (messageId && messageId === entry.terminalMessageId) {
           entry.terminalMessageId = null
           break
@@ -297,12 +298,37 @@ export function useWebSocket(conversationId: Ref<string | null>) {
           // Task stream end: route to per-task finalize
           conv.finalizeStreaming(messageId ?? `task-${Date.now()}`, taskId, convId)
         } else if (conv.hasStreamingContent(convId)) {
-          conv.finalizeStreaming(messageId ?? `assistant-${Date.now()}`, undefined, convId)
+          // interrupted: snapshot the partial output as an "interrupted"
+          // message (the agent keeps going with the injected instruction).
+          conv.finalizeStreaming(messageId ?? `assistant-${Date.now()}`, undefined, convId, { interrupted })
+        } else if (interrupted) {
+          // Empty interrupted snapshot (injection consumed at the first step
+          // boundary — nothing had streamed yet). The agent is still running;
+          // do not stop the streaming flag, no partial content to snapshot.
+          break
         } else {
           conv.stopStreaming(convId)
         }
         break
       }
+      case 'input_queued':
+        // Injection accepted into the queue — backfill the optimistic
+        // message's server id (null in the claim-window buffer path).
+        conv.markInputQueued((msg.message_id as string | null) ?? null, (msg.content as string) ?? '', convId)
+        break
+      case 'user_message_injected':
+        // The message was persisted AND consumed by the agent — replace the
+        // optimistic id and move it after the interrupted snapshot.
+        conv.confirmInjected((msg.message_id as string) ?? '', (msg.content as string) ?? '', convId)
+        break
+      case 'input_rejected':
+      case 'input_not_processed':
+        // Settled without the agent consuming it (validation failure, or the
+        // turn ended first) — attach the server's notice to the message.
+        // Unlike 'error', the streaming state is NOT cleared: the turn may
+        // still be running.
+        conv.rejectInjected((msg.content as string) ?? '', (msg.message as string) ?? 'Message was not processed.', convId)
+        break
       case 'token_update':
         conv.setTokens(msg.used as number, msg.budget as number, convId)
         break

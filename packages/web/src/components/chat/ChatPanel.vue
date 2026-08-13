@@ -183,6 +183,10 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
   const fileAttachments = attachments.filter(a => !a.media_type.startsWith('image/'))
 
   const optimisticId = `user-${Date.now()}`
+  // The agent is still running: this message is an in-flight injection —
+  // track it for the input_queued / user_message_injected confirmation
+  // flow (checked BEFORE startThinking sets the flag below).
+  const isInjection = convStore.isStreaming || convStore.isThinking
   convStore.addMessage({
     id: optimisticId,
     role: 'user',
@@ -192,6 +196,9 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
     timestamp: Date.now(),
   })
   convStore.startThinking()
+  if (isInjection) {
+    convStore.registerInjectedMessage(optimisticId, payload.content)
+  }
 
   const sent = send({
     type: 'message',
@@ -205,6 +212,7 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
     // it in the list, or the wsStatus retry path pushes a duplicate of the
     // same content . The composer draft already stays for retry.
     convStore.removeMessage(optimisticId)
+    if (isInjection) convStore.unregisterInjectedMessage(optimisticId)
     convStore.stopThinking()
     convStore.addMessage({
       id: `err-${Date.now()}`,
