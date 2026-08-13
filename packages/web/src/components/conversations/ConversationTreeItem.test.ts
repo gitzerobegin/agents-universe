@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import ConversationTreeItem from './ConversationTreeItem.vue'
-import type { ConversationItem } from '@/types'
+import type { ConversationItem, AgentTask } from '@/types'
 
 function makeConv(over: Partial<ConversationItem> = {}): ConversationItem {
   return {
@@ -105,5 +105,69 @@ describe('ConversationTreeItem', () => {
     expect(item.classes()).toContain('active')
     expect(item.classes()).toContain('streaming')
     expect(wrapper.find('.conv-tree-pulse').exists()).toBe(true)
+  })
+
+  it('emits toggle-expand on chevron click without selecting', async () => {
+    const wrapper = mount(ConversationTreeItem, {
+      props: {
+        conversation: makeConv(),
+        isActive: false,
+        isExpanded: false,
+        isStreaming: false,
+        tasks: [],
+      },
+    })
+    await wrapper.find('.conv-tree-chevron').trigger('click')
+    expect(wrapper.emitted('toggle-expand')).toHaveLength(1)
+    expect(wrapper.emitted('select')).toBeUndefined()
+  })
+
+  it('renders task path when expanded with tasks', () => {
+    const tasks: AgentTask[] = [
+      { id: 't1', title: '调研需求', status: 'completed' },
+      { id: 't2', title: '编写代码', status: 'running', currentStep: '写测试', nextStep: '跑测试' },
+    ]
+    const wrapper = mount(ConversationTreeItem, {
+      props: {
+        conversation: makeConv(),
+        isActive: false,
+        isExpanded: true,
+        isStreaming: false,
+        tasks,
+      },
+    })
+    const items = wrapper.findAll('.task-tree-item')
+    expect(items).toHaveLength(2)
+    expect(items[0].text()).toContain('调研需求')
+    expect(items[1].text()).toContain('写测试')
+  })
+
+  it('shows empty placeholder when expanded without tasks', () => {
+    const wrapper = mount(ConversationTreeItem, {
+      props: {
+        conversation: makeConv(),
+        isActive: false,
+        isExpanded: true,
+        isStreaming: false,
+        tasks: [],
+      },
+    })
+    const empty = wrapper.find('.conv-tree-tasks-empty')
+    expect(empty.exists()).toBe(true)
+    expect(empty.text()).toBe('暂无任务规划')
+  })
+
+  it('hides task path when collapsed even with tasks', () => {
+    const wrapper = mount(ConversationTreeItem, {
+      props: {
+        conversation: makeConv(),
+        isActive: false,
+        isExpanded: false,
+        isStreaming: false,
+        tasks: [{ id: 't1', title: '调研需求', status: 'pending' }],
+      },
+    })
+    expect(wrapper.find('.conv-tree-tasks').exists()).toBe(false)
+    expect(wrapper.find('.task-tree-item').exists()).toBe(false)
   })
 })

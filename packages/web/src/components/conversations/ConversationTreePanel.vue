@@ -15,7 +15,7 @@
         :is-active="convStore.conversationId === conv.conversation_id"
         :is-expanded="expandedIds.has(conv.conversation_id)"
         :is-streaming="!!convStore.streamingIds[conv.conversation_id] || !!conv.is_running"
-        :tasks="taskCache.get(conv.conversation_id) ?? []"
+        :tasks="tasksFor(conv)"
         @select="selectConversation(conv)"
         @toggle-expand="toggleExpand(conv.conversation_id)"
         @delete="deleteConversation(conv.conversation_id)"
@@ -88,17 +88,29 @@ async function toggleExpand(id: string) {
     return
   }
   expandedIds.add(id)
-  if (!taskCache.has(id)) {
-    try {
-      const tasks = await conversationsApi.getTasks(id)
-      taskCache.set(id, mapDbTasks(tasks))
-      // Limit cache size
-      if (taskCache.size > 50) {
-        const firstKey = taskCache.keys().next().value
-        if (firstKey) taskCache.delete(firstKey)
-      }
-    } catch { /* ignore */ }
+  await ensureTasks(id)
+}
+
+/** 懒加载会话任务到 taskCache；force 时无视已有缓存重新拉取。 */
+async function ensureTasks(id: string, opts: { force?: boolean } = {}) {
+  if (taskCache.has(id) && !opts.force) return
+  try {
+    const tasks = await conversationsApi.getTasks(id)
+    taskCache.set(id, mapDbTasks(tasks))
+    // Limit cache size
+    if (taskCache.size > 50) {
+      const firstKey = taskCache.keys().next().value
+      if (firstKey) taskCache.delete(firstKey)
+    }
+  } catch { /* ignore */ }
+}
+
+/** 活动会话流式期间用 store 实时任务（WS 已更新状态），其余用 DB 快照缓存。 */
+function tasksFor(conv: ConversationItem): AgentTask[] {
+  if (conv.conversation_id === convStore.conversationId && convStore.tasks.length > 0) {
+    return convStore.tasks
   }
+  return taskCache.get(conv.conversation_id) ?? []
 }
 
 async function deleteConversation(id: string) {
@@ -106,6 +118,8 @@ async function deleteConversation(id: string) {
   try {
     await conversationsApi.delete(id)
     conversations.value = conversations.value.filter((c) => c.conversation_id !== id)
+    expandedIds.delete(id)
+    taskCache.delete(id)
     // Tear down the client-side session for the deleted conversation: close
     // its WS connection (background connections stay open on switch — a
     // deleted conversation must not keep one alive) and drop its runtime
@@ -128,6 +142,32 @@ const streamingKeyCount = computed(() => Object.keys(convStore.streamingIds).len
 watch(streamingKeyCount, (n, old) => {
   if (n > old) load()
 })
+
+// 当前会话默认展开并预取任务缓存；活动会话切换时展开新的那个。
+watch(
+  () => convStore.conversationId,
+  (id) => {
+    if (!id) return
+    expandedIds.add(id)
+    ensureTasks(id)
+  },
+  { immediate: true },
+)
+
+// 活动会话一轮流式结束后 store 运行时任务被清空（回落到 DB 快照）——
+// 此时强制重拉，让展开区显示 turn 结束后的最终进度。id 守卫防止
+// 切换会话时旧 id 的"结束"误触发。
+watch(
+  [
+    () => convStore.conversationId,
+    () => (convStore.conversationId ? !!convStore.streamingIds[convStore.conversationId] : false),
+  ],
+  ([id, streaming], [prevId, prevStreaming]) => {
+    if (id && prevId === id && prevStreaming && !streaming) {
+      ensureTasks(id, { force: true })
+    }
+  },
+)
 
 onMounted(() => {
   pollTimer = setInterval(load, 5_000)
