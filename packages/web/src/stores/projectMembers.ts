@@ -36,8 +36,13 @@ export const useProjectMembersStore = defineStore('projectMembers', () => {
   }
 
   async function remove(projectId: string, userId: string) {
+    const seq = loadSeq
     await removeProjectMember(projectId, userId)
-    members.value = members.value.filter((m) => m.user_id !== userId)
+    // Same seq guard as add(): a project switch mid-remove must not filter
+    // the same user_id out of the freshly loaded list of the new project.
+    if (seq === loadSeq) {
+      members.value = members.value.filter((m) => m.user_id !== userId)
+    }
   }
 
   function reset() {

@@ -23,4 +23,5 @@ class ProjectMember(Base):
     )
     user_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     added_by: Mapped[str] = mapped_column(String(100), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    # nullable matches migration x6i9l7h0i568 (column created nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=_now_utc)

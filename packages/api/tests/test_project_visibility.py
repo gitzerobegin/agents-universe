@@ -255,3 +255,44 @@ async def test_access_helpers(db, make_project):
     assert await has_project_access(db, private_p, "other-user") is True
     assert await is_project_manager(db, private_p, "test-user") is True
     assert await has_project_access(db, private_p, "test-user") is True
+
+
+async def test_ws_access_check_after_removal(client, make_project, as_user):
+    """_check_project_access — the WS per-message gate — must fail closed once
+    a member is removed (covers in-flight injections and user_selection_response
+    secret saves, which never reach _handle_message's per-turn check)."""
+    from api.websocket.handlers import _check_project_access
+
+    project = await make_project(slug="vis-ws-gate", created_by="test-user")
+    await _make_private(client, project, with_user="other-user")
+    pid = project.project_id
+
+    async with as_user("other-user"):
+        conv = await client.post(f"/api/projects/{pid}/conversations", json={})
+        conv_id = conv.json()["conversation_id"]
+        # Member: full access via the WS gate.
+        assert await _check_project_access(conv_id, "other-user") is True
+
+    # Creator removes the member — the gate must deny their next WS message.
+    await client.delete(f"/api/projects/{pid}/members/other-user")
+    assert await _check_project_access(conv_id, "other-user") is False
+    # An unknown conversation fails closed (the WS only ever calls the gate
+    # with the socket owner's own conversation id).
+    assert await _check_project_access("no-such-conversation", "other-user") is False
+
+
+async def test_ws_access_check_public_open(client, make_project, as_user):
+    """Public projects: any logged-in user with their own conversation passes
+    the WS gate."""
+    from api.websocket.handlers import _check_project_access
+
+    project = await make_project(slug="vis-ws-public", created_by="test-user")
+    conv = await client.post(f"/api/projects/{project.project_id}/conversations", json={})
+    conv_id = conv.json()["conversation_id"]
+    assert await _check_project_access(conv_id, "test-user") is True
+
+    # Another user creates their own conversation on the public project.
+    async with as_user("random-user"):
+        conv2 = await client.post(f"/api/projects/{project.project_id}/conversations", json={})
+        conv2_id = conv2.json()["conversation_id"]
+        assert await _check_project_access(conv2_id, "random-user") is True

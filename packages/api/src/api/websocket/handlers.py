@@ -22,6 +22,37 @@ _log = logging.getLogger("agents_universe.ws")
 router = APIRouter()
 
 
+async def _check_project_access(conversation_id: str, user_id: str) -> bool:
+    """Whether user_id may still interact with the conversation's project.
+
+    Private projects require creator/whitelisted-member status. Used by the
+    WS main loop for paths _handle_message's per-turn check never reaches
+    (in-flight injections, user_selection_response secret saves): a socket
+    opened before access was revoked must not keep writing project data.
+    """
+    from api.database import AsyncSessionLocal
+    from api.dependencies.auth import has_project_access
+    from api.models.conversation import Conversation
+    from api.models.project import Project
+    from sqlalchemy import select
+
+    async with AsyncSessionLocal() as db:
+        row = (
+            await db.execute(
+                select(Conversation, Project)
+                .join(Project, Project.project_id == Conversation.project_id)
+                .where(
+                    Conversation.conversation_id == conversation_id,
+                    Conversation.user_id == user_id,
+                )
+            )
+        ).first()
+        if not row:
+            return False
+        _, project = row
+        return await has_project_access(db, project, user_id)
+
+
 @router.websocket("/ws/conversations/{conversation_id}")
 async def conversation_ws(conversation_id: str, ws: WebSocket):
     """WebSocket endpoint for a conversation.
@@ -69,31 +100,41 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
 
     # Authorize the conversation before registering the socket.  In particular,
     # do not let an unauthorized client replace the connection/abort event for
-    # a conversation key it does not own.
+    # a conversation key it does not own. Also re-check project visibility at
+    # connect: a member removed from a private project must not reconnect into
+    # the socket (the per-message check below backstops sockets that were
+    # already open when access was revoked).
     from api.database import AsyncSessionLocal
+    from api.dependencies.auth import has_project_access
     from api.models.conversation import Conversation
     from api.models.project import Project
     from sqlalchemy import select
 
     async with AsyncSessionLocal() as db:
-        result = await db.execute(
-            select(Conversation.conversation_id)
-            .join(Project, Project.project_id == Conversation.project_id)
-            .where(
-                Conversation.conversation_id == conversation_id,
-                Conversation.user_id == user_id,
-                Conversation.status == "active",
-                Project.is_active == True,  # noqa: E712
+        row = (
+            await db.execute(
+                select(Conversation, Project)
+                .join(Project, Project.project_id == Conversation.project_id)
+                .where(
+                    Conversation.conversation_id == conversation_id,
+                    Conversation.user_id == user_id,
+                    Conversation.status == "active",
+                    Project.is_active == True,  # noqa: E712
+                )
             )
-        )
-        authorized = result.scalar_one_or_none() is not None
+        ).first()
+        denied_reason: str | None = None
+        if row:
+            _, project = row
+            if not await has_project_access(db, project, user_id):
+                denied_reason = "该项目为私有项目，您没有访问权限"
 
-    if not authorized:
+    if row is None or denied_reason:
         # Accept only long enough to return a protocol-level error; manager.connect
         # must never run on this path, so abort/selection messages cannot affect the
         # owner's active connection.
         await ws.accept()
-        await ws.send_json({"type": "error", "message": "Conversation not found"})
+        await ws.send_json({"type": "error", "message": denied_reason or "Conversation not found"})
         await ws.close(code=4403)
         return
 
@@ -141,6 +182,19 @@ async def conversation_ws(conversation_id: str, ws: WebSocket):
             if msg.get("type") == "abort":
                 manager.signal_abort(conversation_id)
                 continue
+
+            # Re-check access on every message that touches project state.
+            # The connect-time check covers socket opening and _handle_message
+            # covers new turns — but in-flight injections and
+            # user_selection_response (secret saves included) never reach
+            # _handle_message, so a socket opened before a project flipped
+            # private (or a member was removed) would keep writing project
+            # data. Fail closed on the next interaction. ping/abort stay
+            # reachable so a cut-off socket can still end its running turn.
+            if msg.get("type") in ("message", "user_selection_response"):
+                if not await _check_project_access(conversation_id, user_id):
+                    await ws.send_json({"type": "error", "message": "该项目为私有项目，您没有访问权限"})
+                    continue
 
             if msg.get("type") == "user_selection_response":
                 prompt_id = msg.get("prompt_id") or msg.get("request_id", "")
