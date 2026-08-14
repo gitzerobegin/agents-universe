@@ -47,7 +47,7 @@ The `kong` tool auto-resolves the base URL from `KONG_BASE_URL_{ENV}` in the pro
 
 - Missing token for the environment → the `kong` tool auto-prompts via a secure input dialog; the token is encrypted and saved as a project secret (`kong:{env}`), never passing through the LLM, usable by any project member via the tool.
 - Missing Kong base URL → tell the user to set `KONG_BASE_URL_DEV` / `KONG_BASE_URL_UAT` / `KONG_BASE_URL_INT` in the project's `environment/environment` config block.
-- Non-2xx response → preserve the original `status` and `body`; do not guess at the meaning.
+- Non-2xx response → preserve the original `status` and `body`; do not guess at the meaning. 404/405/400 during data setup → trigger the agent's API Failure Recovery (refresh spec from `api-map.md` `Page:`, update knowledge, retry).
 - Wrong base/path concatenation → first check whether the relative path in knowledge starts with `/`, then check the Kong Gateway table in environment knowledge.
 
 ## Credentials

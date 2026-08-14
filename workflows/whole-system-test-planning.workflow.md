@@ -56,7 +56,7 @@ The QA agent's default workflow for whole-system test plan requests. Produces a 
 ## 6. Step 5 — Login and Account Strategy (Credential Collection)
 
 1. Check the user key vault first: `secret_vault(operation="list")` for `qa:login:username` and `qa:login:password`. Project-shared keys have no agent-side list tool; their absence surfaces at runtime via `shell(env_refs=...)` returning `missing_service_keys`, or ask the user directly.
-2. **Ask the user to choose the storage scope first**: `user_confirm(kind="selection")` with options «个人密钥 / 跨项目 (user key vault)» and «项目共享密钥 / 当前项目 (project secrets)». Explain that project-shared secrets are visible to other project members (values stay encrypted, but members can resolve them).
+2. **Default to personal scope** (`save_to_user_tokens=true`). Only prompt for scope via `user_confirm(kind="selection")` if the user explicitly requests project-shared credentials or if the task involves setting up credentials for a team.
 3. Collect one credential at a time according to the chosen scope:
    - Personal: `user_confirm(secret=true, service_key="qa:login:username", save_to_user_tokens=true)`, then the same for `qa:login:password` (`secret_vault save` is the equivalent alternative).
    - Project-shared: same but `save_to_project_secrets=true`, optionally with an `environment` qualifier (e.g. `uat`).

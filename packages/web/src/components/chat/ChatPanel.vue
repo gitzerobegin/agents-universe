@@ -65,6 +65,7 @@
       :conversation-id="props.conversationId"
       @submit="handleSubmit"
       @abort="handleAbort"
+      @new-conversation="emit('new-conversation')"
     />
   </div>
 </template>
@@ -90,6 +91,8 @@ const props = defineProps<{
   conversationId: string
   agentSlug?: string
 }>()
+
+const emit = defineEmits<{ 'new-conversation': [] }>()
 
 const convStore = useConversationStore()
 const agentStore = useAgentStore()

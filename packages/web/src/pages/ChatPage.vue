@@ -4,6 +4,7 @@
       v-if="conversationId"
       :conversation-id="conversationId"
       :agent-slug="agentSlug ?? undefined"
+      @new-conversation="handleNewConversation"
     />
     <div v-else class="chat-empty">
       <div v-if="loading" class="thinking-indicator">
@@ -209,6 +210,13 @@ watch(projectId, () => {
   convStore.reset()
   loadLatestConversation()
 })
+
+function handleNewConversation() {
+  closeAllConnections()
+  convStore.reset()
+  invalidateLatestConversation()
+  pendingNew = true
+}
 
 async function startChat() {
   // The user commits to a new conversation — a later agent re-resolution

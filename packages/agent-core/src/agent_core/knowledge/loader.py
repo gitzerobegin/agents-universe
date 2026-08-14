@@ -27,6 +27,14 @@ MAX_FILE_SIZE = 512 * 1024  # 512 KB per file
 
 _CROSS_REF_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
+
+def _is_log_role(content: str) -> bool:
+    try:
+        return frontmatter.loads(content).metadata.get("knowledge_role") == "log"
+    except Exception:
+        return False
+
+
 CATEGORY_PRIORITY = ["domain", "technical", "skills", "system"]
 
 _log = logging.getLogger("agent_core.knowledge")
@@ -233,6 +241,8 @@ def refresh_dynamic_entry(
 
 def update_context_file(result: KnowledgeContextResult, slug: str, new_content: str) -> None:
     """Update a single file in an already-loaded context."""
+    if _is_log_role(new_content):
+        return
     if slug in result.dynamically_loaded:
         result.dynamically_loaded[slug] = new_content
     else:
@@ -329,6 +339,8 @@ async def _load_primary_from_disk(
             meta = post.metadata
             if meta.get("knowledge_level") == "detail":
                 continue
+            if meta.get("knowledge_role") == "log":
+                continue
             items.append((md_path, content, meta, post.content))
         return items, overflow_scans
 
@@ -341,6 +353,8 @@ async def _load_primary_from_disk(
             post = None
         meta = post.metadata if post is not None else {}
         body = post.content if post is not None else head
+        if meta.get("knowledge_role") == "log":
+            continue
         slug = str(md_path.relative_to(knowledge_dir).with_suffix("")).replace("\\", "/")
         category = meta.get("category") or slug.split("/")[0]
         if knowledge_filter and not _matches_filter(slug, category, knowledge_filter):

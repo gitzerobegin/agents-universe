@@ -6,14 +6,15 @@ echo "[entrypoint] Running database migrations..."
 alembic upgrade head
 
 # Serve the web UI with nginx (non-root; runtime dirs under /tmp/nginx).
-# Recreate the writable dirs at startup and make them world-writable: some
-# runtimes mount /tmp as an empty tmpfs (wiping what the image baked in) and
-# the container may run as a uid other than appuser. With these dirs owned by
-# whoever runs this script and mode 0777, nginx (same uid) can always write.
+# Strategy: try to remove stale dirs from a previous run (may fail on /tmp
+# sticky bit if owned by a different UID), then recreate. The Dockerfile
+# pre-creates these dirs as 0777 so even if rm fails and mkdir is a no-op,
+# the baked-in permissions allow any UID to write.
 echo "[entrypoint] Starting nginx..."
+rm -rf /tmp/nginx 2>/dev/null || true
 mkdir -p /tmp/nginx/body /tmp/nginx/proxy /tmp/nginx/fastcgi \
          /tmp/nginx/uwsgi /tmp/nginx/scgi
-chmod -R 0777 /tmp/nginx
+chmod -R 0777 /tmp/nginx 2>/dev/null || true
 nginx
 for _ in $(seq 1 30); do
     [ -f /tmp/nginx/nginx.pid ] && break

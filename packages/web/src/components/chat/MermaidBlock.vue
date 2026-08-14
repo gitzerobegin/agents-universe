@@ -24,7 +24,7 @@
   </Teleport>
 </template>
 
-<script>
+<script lang="ts">
 // mermaid.render's id must be unique across the whole document. A counter
 // inside <script setup> is per-instance: two diagrams mounted in the same
 // millisecond would collide on the same id and clobber each other's

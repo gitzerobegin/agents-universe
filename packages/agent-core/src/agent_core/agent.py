@@ -1095,15 +1095,17 @@ class Agent:
                         await session.emit("image_output", message_id=message_id, images=result["images"])
 
                     if result.get("files"):
-                        await session.emit("file_output", message_id=message_id, files=result["files"])
+                        _deliverable = [f for f in result["files"] if isinstance(f, dict) and f.get("url")]
+                        if _deliverable:
+                            await session.emit("file_output", message_id=message_id, files=_deliverable)
 
                     if tool_name == "knowledge_rw" and self._project_context:
                         op = args.get("operation")
                         if op == "write" and not result.get("error"):
-                            from .knowledge.loader import update_context_file
+                            from .knowledge.loader import update_context_file, _is_log_role
                             slug = args.get("slug", "")
                             content = args.get("content", "")
-                            if slug and content:
+                            if slug and content and not _is_log_role(content):
                                 update_context_file(self._project_context, slug, content)
                                 self._invalidate_static_cache()
                                 self._mark_prompt_dirty()
@@ -1763,15 +1765,17 @@ class Agent:
                     await session.emit("image_output", message_id=message_id, images=result["images"])
 
                 if result.get("files"):
-                    await session.emit("file_output", message_id=message_id, files=result["files"])
+                    _deliverable = [f for f in result["files"] if isinstance(f, dict) and f.get("url")]
+                    if _deliverable:
+                        await session.emit("file_output", message_id=message_id, files=_deliverable)
 
                 if tool_name == "knowledge_rw" and self._project_context:
                     op = args.get("operation")
                     if op == "write":
-                        from .knowledge.loader import update_context_file
+                        from .knowledge.loader import update_context_file, _is_log_role
                         slug = args.get("slug", "")
                         content = args.get("content", "")
-                        if slug and content:
+                        if slug and content and not _is_log_role(content):
                             update_context_file(self._project_context, slug, content)
                             self._invalidate_static_cache()
                             self._mark_prompt_dirty()

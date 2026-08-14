@@ -39,6 +39,9 @@
 
     <!-- Actions -->
     <div class="composer-toolbar">
+      <button class="composer-new-chat" type="button" title="新建对话" @click="emit('new-conversation')">
+        <Plus :size="16" />
+      </button>
       <button class="composer-attach" type="button" title="上传附件" @click="fileInput?.click()">
         <Paperclip :size="16" />
       </button>
@@ -74,7 +77,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch, reactive } from 'vue'
-import { Send, Square, Paperclip, FileText, X } from 'lucide-vue-next'
+import { Send, Square, Paperclip, FileText, X, Plus } from 'lucide-vue-next'
 import { EditorView, keymap } from '@codemirror/view'
 import { EditorState } from '@codemirror/state'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
@@ -115,6 +118,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   submit: [{ content: string; config_id?: string; attachments?: AttachmentRecord[] }]
   abort: []
+  'new-conversation': []
 }>()
 
 const agentStore = useAgentStore()

@@ -2746,7 +2746,8 @@
 }
 
 /* Composer attach button */
-.composer-attach {
+.composer-attach,
+.composer-new-chat {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2757,7 +2758,8 @@
   transition: color 0.15s, background 0.15s;
 }
 
-.composer-attach:hover {
+.composer-attach:hover,
+.composer-new-chat:hover {
   color: var(--text-primary);
   background: var(--bg-tertiary);
 }
