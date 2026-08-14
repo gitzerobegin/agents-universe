@@ -78,7 +78,7 @@ Before reading code, fetching external systems, or calling tools, check the proj
 1. `knowledge_rw(operation="list")` — see available knowledge files.
 2. Read the relevant knowledge files that may answer the question.
 3. Only if knowledge is absent, stale, or explicitly insufficient, fall back to code reading, Confluence/Jira fetch, or other external sources.
-4. After learning something new from an external source, write it back to knowledge so future requests are served from it.
+4. After learning something from an external source, apply the **Knowledge Write Eligibility** gate (`agents/skills/knowledge/knowledge-manager.md`). Write only cross-requirement reusable content (business rules, architecture, APIs, page maps, permissions, UI patterns, test patterns) — not task-specific findings.
 
 ## Skills to Read First
 

@@ -48,6 +48,42 @@ To initialize a project knowledge directory, use `filesystem(operation="create_d
 4. **Manual additions**: the user edits knowledge files directly
 5. **Guided acquisition**: structured interviews by the `project-customization-expert` agent, who asks the user questions and writes structured knowledge files from the answers
 
+## Knowledge Write Eligibility
+
+Before writing to any knowledge file, answer one question:
+
+**"Would an agent working on a completely different requirement for this project need this content?"**
+
+If yes — write it. If no — keep it in the current task context only; do not create or update a knowledge file.
+
+### Content that qualifies
+
+| Category | Examples |
+|----------|---------|
+| Business rules | Validation logic, state machine transitions, workflow constraints |
+| Architecture & system structure | Service boundaries, module relationships, deployment topology |
+| API contracts | Endpoints, request/response schemas, error codes, auth patterns |
+| Page & route map | URL routes, page entry points, feature-module mappings |
+| Permission & role model | Entitlement IDs, role capabilities, org-scope rules |
+| UI interaction patterns | Verified selectors, navigation patterns, form interactions |
+| Test patterns & strategies | Reusable test dimensions, data setup rules, regression risk areas |
+| Domain glossary | Terms, abbreviations, domain-specific meanings |
+| Data sources, models & pipelines | Table structures, metric definitions, pipeline schedules |
+| Integration catalog | Third-party API base URLs, endpoint catalog, auth types |
+
+### Content that does NOT qualify
+
+- A finding specific to one Jira card or requirement (e.g. "the button on QA-123's screen is broken")
+- A one-off debugging result that applies only to the current defect
+- Intermediate task state or progress notes
+- Execution evidence (test results, screenshots, log output)
+- Information that is likely to change before it would be reused
+
+### Updating existing files vs. creating new files
+
+- **Updating an established file** (adding a selector to `ui-patterns.md`, correcting a route in `page-map.md`, appending a new API endpoint to `api-map.md`): lightweight check — if the update fits the file's declared category above, proceed.
+- **Creating a new knowledge file**: apply the eligibility question strictly. A new file must clearly serve a named category above and be expected to be referenced in future sessions for different requirements.
+
 ## Update Rules
 
 Scoping reminder:

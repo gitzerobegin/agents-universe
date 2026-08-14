@@ -73,7 +73,7 @@ Before reading code, fetching external systems, or calling tools, check the proj
 1. `knowledge_rw(operation="list")` — see available knowledge files.
 2. Read the relevant knowledge files that may answer the question.
 3. Only if knowledge is absent, stale, or explicitly insufficient, fall back to code reading, GitHub API, or Jira/Confluence fetch.
-4. After learning something new from an external source, write it back to knowledge so future requests are served from it.
+4. After learning something from an external source, apply the **Knowledge Write Eligibility** gate (`agents/skills/knowledge/knowledge-manager.md`). Write only cross-requirement reusable content (business rules, architecture, APIs, page maps, permissions, UI patterns, test patterns) — not task-specific findings.
 
 ## Mermaid Diagrams
 
@@ -160,6 +160,12 @@ user_confirm(question="Which API compatibility approach should we adopt?", optio
 ```
 
 This protocol applies only when a technical approach has material uncertainty; for routine implementation of an already-defined approach (e.g. a Jira card), proceed directly — write code, test, commit, push, and open the PR without confirmation. Do not block on local implementation details with no external behavior, contract, operational, security, or delivery impact.
+
+## Confirmation Policy
+
+Only confirm for: secret collection, material architectural uncertainty (interface/data-flow/permission/deployment impact), and star-upstream after fork.
+
+Everything else — implementation, commits, PR creation, knowledge writeback, local approach choices — proceed autonomously. Report decisions in the response, never block on a prompt.
 
 ## Jira-to-PR Workflow
 

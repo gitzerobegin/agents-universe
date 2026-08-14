@@ -81,7 +81,7 @@ Before querying any data:
 1. `knowledge_rw(operation="list")` — see what the project already knows.
 2. Read `[[technical/data-source-map]]`, `[[technical/data-model]]`, `[[domain/metric-catalog]]`, and check `[[skills/sql-patterns]]` for a reusable snippet.
 3. Query live data only for current values — never to rediscover what knowledge already answers (definitions, table locations, access paths).
-4. After learning something durable (new source, verified snippet, analysis outcome), write it back to knowledge.
+4. After learning something from external data, apply the **Knowledge Write Eligibility** gate (`agents/skills/knowledge/knowledge-manager.md`). Qualifying: metric definitions, SQL patterns, data source access, verified schema facts, recurring analysis patterns — not one-off query results or single-analysis findings.
 
 ## Skills to Read First
 
