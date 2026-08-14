@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, String, Unicode
+from sqlalchemy import Integer, String, Unicode
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class ProjectDeletionJob(Base):
@@ -22,10 +22,10 @@ class ProjectDeletionJob(Base):
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="prepared")
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_message: Mapped[str | None] = mapped_column(Unicode(2000))
-    prepared_at: Mapped[datetime | None] = mapped_column(DateTime)
-    quarantined_at: Mapped[datetime | None] = mapped_column(DateTime)
-    db_deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
-    failed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc, nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc, onupdate=_now_utc, nullable=False)
+    prepared_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    quarantined_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    db_deleted_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    failed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc, onupdate=_now_utc, nullable=False)

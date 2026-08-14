@@ -4,11 +4,11 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, Unicode, UnicodeText
+from sqlalchemy import Boolean, Float, ForeignKey, Index, Integer, String, Text, Unicode, UnicodeText
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 def _load_json_list(value: str | None) -> list:
@@ -39,9 +39,9 @@ class KnowledgeMetadata(Base):
     cross_references: Mapped[str | None] = mapped_column(String(2000)) # JSON slug array
     content_hash: Mapped[str | None] = mapped_column(String(64))
     word_count: Mapped[int] = mapped_column(Integer, default=0)
-    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     version: Mapped[int] = mapped_column(Integer, default=1)
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False)
     # Hierarchy fields
@@ -87,7 +87,7 @@ class KnowledgeVersion(Base):
     content: Mapped[str] = mapped_column(UnicodeText, nullable=False)
     changed_by: Mapped[str | None] = mapped_column(Unicode(100))
     change_summary: Mapped[str | None] = mapped_column(Unicode(500))
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
 
     knowledge: Mapped["KnowledgeMetadata"] = relationship(back_populates="versions")
 
@@ -103,4 +103,4 @@ class KnowledgeLoadEvent(Base):
     event_type: Mapped[str] = mapped_column(String(20), nullable=False)  # "load" | "unload"
     reason: Mapped[str | None] = mapped_column(String(50))  # "agent_request" | "task_end"
     turn_number: Mapped[int] = mapped_column(Integer, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)

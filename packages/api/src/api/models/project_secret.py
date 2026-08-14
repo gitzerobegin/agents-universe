@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Unicode, UniqueConstraint
+from sqlalchemy import ForeignKey, String, Unicode, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class ProjectSecret(Base):
@@ -30,5 +30,5 @@ class ProjectSecret(Base):
     created_by: Mapped[str] = mapped_column(String(100), nullable=False)
     updated_by: Mapped[str | None] = mapped_column(String(100))
     is_active: Mapped[bool] = mapped_column(default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)

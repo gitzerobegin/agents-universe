@@ -322,10 +322,15 @@ class MemoryRWTool(Tool):
                 oq = json.loads(row.open_questions) if row.open_questions else []
             except (json.JSONDecodeError, TypeError):
                 oq = []
-            # SQL Server returns datetime (has isoformat); SQLite returns the
-            # stored string — keep both serializable.
+            # Normalize to UTC ISO: raw SQL bypasses the ORM's UTC-aware
+            # datetime type, so naive values must be re-stamped (SQLite
+            # returns the stored string, SQL Server a naive datetime).
             created = row.created_at
-            if created is not None and not isinstance(created, str):
+            if created is not None:
+                if isinstance(created, str):
+                    created = datetime.fromisoformat(created)
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
                 created = created.isoformat()
             episodes.append({
                 "episode_id": row.episode_id,

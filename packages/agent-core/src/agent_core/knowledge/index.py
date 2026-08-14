@@ -420,9 +420,8 @@ async def _recalculate_inbound_links(
 
         # Recompute full score using scorer (uses cached content when available)
         days = 0.0
-        if km.updated_at:
-            updated = km.updated_at if km.updated_at.tzinfo else km.updated_at.replace(tzinfo=timezone.utc)
-            days = (datetime.now(timezone.utc) - updated).total_seconds() / 86400
+        if km.updated_at:  # UTC-aware via api.models UTCDateTime
+            days = (datetime.now(timezone.utc) - km.updated_at).total_seconds() / 86400
         cached_content = content_cache.get(km.fs_path) if content_cache else None
         result = compute_completeness(km.fs_path, days, inbound.get(km.slug, 0), content=cached_content)
         km.completeness_score = result.final_score

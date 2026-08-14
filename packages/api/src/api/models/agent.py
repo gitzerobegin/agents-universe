@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Unicode, UnicodeText
+from sqlalchemy import Boolean, ForeignKey, String, Unicode, UnicodeText
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class Agent(Base):
@@ -31,4 +31,4 @@ class Agent(Base):
     workflows: Mapped[str | None] = mapped_column(Unicode(2000))  # JSON array
     tools: Mapped[str | None] = mapped_column(String(1000))   # JSON array
     is_system: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)

@@ -8,11 +8,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
-from ._compat import now_utc as _now_utc
+from ._compat import UTCDateTime, now_utc as _now_utc
 
 
 class ProjectMember(Base):
@@ -24,4 +24,4 @@ class ProjectMember(Base):
     user_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     added_by: Mapped[str] = mapped_column(String(100), nullable=False)
     # nullable matches migration x6i9l7h0i568 (column created nullable=True)
-    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=_now_utc)
+    created_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=_now_utc)

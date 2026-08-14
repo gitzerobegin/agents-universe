@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, Unicode, UnicodeText
+from sqlalchemy import ForeignKey, Index, Integer, String, Text, Unicode, UnicodeText
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class Conversation(Base):
@@ -21,8 +21,8 @@ class Conversation(Base):
     status: Mapped[str] = mapped_column(String(50), default="active")
     token_budget: Mapped[int] = mapped_column(Integer, default=128000)
     tokens_used: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
     messages: Mapped[list["Message"]] = relationship(back_populates="conversation", order_by="Message.sequence_num", cascade="all, delete-orphan")
     tasks: Mapped[list["AgentTask"]] = relationship(back_populates="conversation", cascade="all, delete-orphan")
@@ -47,7 +47,7 @@ class Message(Base):
     knowledge_refs: Mapped[str | None] = mapped_column(UnicodeText)  # JSON
     token_count: Mapped[int | None] = mapped_column(Integer)
     sequence_num: Mapped[int] = mapped_column(Integer, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
 
     conversation: Mapped["Conversation"] = relationship(back_populates="messages")
 
@@ -71,9 +71,9 @@ class AgentTask(Base):
     next_step: Mapped[str | None] = mapped_column(Unicode(500))
     progress_completed: Mapped[int | None] = mapped_column(Integer)
     progress_total: Mapped[int | None] = mapped_column(Integer)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
 
     conversation: Mapped["Conversation"] = relationship(back_populates="tasks")
     subtasks: Mapped[list["AgentTask"]] = relationship(

@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Unicode, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, String, Unicode, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class Project(Base):
@@ -24,7 +24,7 @@ class Project(Base):
     category: Mapped[str] = mapped_column(
         Unicode(50), nullable=False, default="software", server_default="software"
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
     created_by: Mapped[str | None] = mapped_column(String(100))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # "public" — anyone can access; "private" — creator + project_members only

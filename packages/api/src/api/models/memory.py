@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Unicode, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, String, Unicode, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class PersonalMemory(Base):
@@ -19,8 +19,8 @@ class PersonalMemory(Base):
     content: Mapped[str] = mapped_column(Unicode(4000), nullable=False)
     tags: Mapped[str | None] = mapped_column(Unicode(500))       # JSON string array
     created_by: Mapped[str] = mapped_column(String(50), default="user")  # "user" | "agent:{slug}"
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
@@ -39,4 +39,4 @@ class EpisodicMemory(Base):
     key_findings: Mapped[str | None] = mapped_column(Unicode(2000))   # JSON string array
     open_questions: Mapped[str | None] = mapped_column(Unicode(2000)) # JSON string array
     generated_by: Mapped[str | None] = mapped_column(String(100))
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)

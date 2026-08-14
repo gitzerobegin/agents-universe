@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, UnicodeText, UniqueConstraint
+from sqlalchemy import ForeignKey, Integer, String, UnicodeText, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class TaskEvent(Base):
@@ -24,6 +24,6 @@ class TaskEvent(Base):
     event_type: Mapped[str] = mapped_column(String(80), nullable=False)
     task_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     payload: Mapped[str] = mapped_column(UnicodeText, nullable=False, default="{}")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc, nullable=False)
 
     conversation: Mapped["Conversation"] = relationship(back_populates="task_events")

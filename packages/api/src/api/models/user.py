@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, String, Unicode, UniqueConstraint
+from sqlalchemy import String, Unicode, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class UserToken(Base):
@@ -26,8 +26,8 @@ class UserToken(Base):
     key_hint: Mapped[str | None] = mapped_column(String(10))
     base_url: Mapped[str | None] = mapped_column(String(500))
     model_id: Mapped[str | None] = mapped_column(String(200))
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class UserApiKey(Base):
@@ -43,8 +43,8 @@ class UserApiKey(Base):
     encrypted_value: Mapped[str] = mapped_column(String(4000), nullable=False)
     key_hint: Mapped[str | None] = mapped_column(String(10))
     base_url: Mapped[str | None] = mapped_column(String(500))
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class UserTierModel(Base):
@@ -61,8 +61,8 @@ class UserTierModel(Base):
     tier: Mapped[str] = mapped_column(String(50), nullable=False)   # now holds provider name
     provider: Mapped[str] = mapped_column(String(50), nullable=False)
     model_id: Mapped[str] = mapped_column(String(200), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
 
 class UserModelConfig(Base):
@@ -78,5 +78,5 @@ class UserModelConfig(Base):
     base_url: Mapped[str | None] = mapped_column(String(500))
     url_mode: Mapped[str] = mapped_column(String(20), default="base_url", server_default="base_url")
     sort_order: Mapped[int] = mapped_column(default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)

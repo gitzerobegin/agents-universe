@@ -12,6 +12,7 @@ from uuid import uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.models._compat import now_utc
 from api.models.agent import Agent
 from api.models.conversation import AgentTask, Conversation, Message
 from api.models.knowledge import KnowledgeLoadEvent, KnowledgeMetadata, KnowledgeVersion
@@ -91,7 +92,7 @@ def _purge(path: Path) -> None:
 
 
 def _now() -> datetime:
-    return datetime.utcnow()
+    return now_utc()
 
 
 async def _check_delete(db: AsyncSession, project: Project) -> None:

@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, Unicode, UnicodeText
+from sqlalchemy import ForeignKey, Integer, String, Text, Unicode, UnicodeText
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
-from ._compat import new_uuid as _new_uuid, now_utc as _now_utc
+from ._compat import UTCDateTime, new_uuid as _new_uuid, now_utc as _now_utc
 
 
 class AutomationScript(Base):
@@ -20,8 +20,8 @@ class AutomationScript(Base):
     script_type: Mapped[str] = mapped_column(String(50), default="python")  # workflow|python|bash|playwright
     content: Mapped[str] = mapped_column(UnicodeText, nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(100))
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
-    updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
     runs: Mapped[list["ScriptRun"]] = relationship(back_populates="script")
 
@@ -36,8 +36,8 @@ class ScriptRun(Base):
     exit_code: Mapped[int | None] = mapped_column(Integer)
     stdout_log: Mapped[str | None] = mapped_column(UnicodeText)
     stderr_log: Mapped[str | None] = mapped_column(UnicodeText)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_now_utc)
 
     script: Mapped["AutomationScript"] = relationship(back_populates="runs")
