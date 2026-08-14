@@ -19,4 +19,10 @@ export const projectsApi = {
       method: 'DELETE',
       body: JSON.stringify({ confirmation }),
     }, 204),
+
+  updateProjectVisibility: (projectId: string, visibility: 'public' | 'private') =>
+    apiFetch<Project>(`/api/projects/${projectId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ visibility }),
+    }),
 }

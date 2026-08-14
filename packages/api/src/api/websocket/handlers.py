@@ -623,7 +623,7 @@ async def _handle_message(
     try:
         async with AsyncSessionLocal() as db:
             result = await db.execute(
-                select(Conversation)
+                select(Conversation, Project)
                 .join(Project, Project.project_id == Conversation.project_id)
                 .where(
                     Conversation.conversation_id == conversation_id,
@@ -632,9 +632,17 @@ async def _handle_message(
                     Project.is_active == True,  # noqa: E712
                 )
             )
-            conv = result.scalar_one_or_none()
-            if not conv:
+            row = result.first()
+            if not row:
                 await _send_turn_error(ws, conversation_id, {"type": "error", "message": "Conversation not found"})
+                return
+            conv, project = row
+
+            # Access check runs per turn: flipping a project to private blocks
+            # the next send even on an already-open socket.
+            from api.dependencies.auth import has_project_access
+            if not await has_project_access(db, project, user_id):
+                await _send_turn_error(ws, conversation_id, {"type": "error", "message": "该项目为私有项目，您没有访问权限"})
                 return
 
             project_id = str(conv.project_id)

@@ -41,6 +41,14 @@
             <span class="picker-item-name">{{ project.display_name }}</span>
             <span v-if="project.category_label" class="picker-category-tag">{{ project.category_label }}</span>
             <button
+              v-if="project.can_manage"
+              class="picker-settings-btn"
+              title="项目设置（访问权限与成员）"
+              @click.stop="settingsProject = project"
+            >
+              <Settings :size="14" />
+            </button>
+            <button
               class="picker-star"
               :class="{ favorited: favoritesStore.isProjectFavorited(project.project_id) }"
               title="收藏到侧边栏"
@@ -105,12 +113,19 @@
     @close="deletingProject = null"
     @deleted="onProjectDeleted"
   />
+
+  <ProjectSettingsDialog
+    v-if="settingsProject"
+    :project="settingsProject"
+    @close="settingsProject = null"
+    @changed="projectStore.refreshProjects()"
+  />
 </template>
 
 <script setup lang="ts">
 import { ref, computed, nextTick, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { Folder, FolderHeart, Star, Search, Plus, X, Trash2 } from 'lucide-vue-next'
+import { Folder, FolderHeart, Star, Search, Plus, X, Trash2, Settings } from 'lucide-vue-next'
 import { useProjectStore } from '@/stores/project'
 import { useFavoritesStore } from '@/stores/favorites'
 import { useAgentStore } from '@/stores/agent'
@@ -118,6 +133,7 @@ import { projectsApi } from '@/api/projects'
 import type { Project, ProjectCategory } from '@/types'
 import { CUSTOMIZATION_EXPERT_SLUG } from '@/utils/onboarding'
 import DeleteProjectDialog from './DeleteProjectDialog.vue'
+import ProjectSettingsDialog from './ProjectSettingsDialog.vue'
 import CategoryPicker from './CategoryPicker.vue'
 
 const emit = defineEmits<{ close: [] }>()
@@ -134,6 +150,7 @@ const creating = ref(false)
 const createError = ref('')
 const createInput = ref<HTMLInputElement | null>(null)
 const deletingProject = ref<Project | null>(null)
+const settingsProject = ref<Project | null>(null)
 const categories = ref<ProjectCategory[]>([])
 const newCategory = ref('software')
 

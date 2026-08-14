@@ -16,6 +16,10 @@ function makeProject(id: string): Project {
     fs_path: null,
     can_delete: true,
     category: 'default',
+    created_by: 'u-1',
+    visibility: 'public',
+    is_owner: true,
+    can_manage: true,
   }
 }
 

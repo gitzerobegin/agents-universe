@@ -18,6 +18,7 @@ from api.models.knowledge import KnowledgeLoadEvent, KnowledgeMetadata, Knowledg
 from api.models.memory import EpisodicMemory, PersonalMemory
 from api.models.project import Project
 from api.models.project_deletion_job import ProjectDeletionJob
+from api.models.project_member import ProjectMember
 from api.models.project_secret import ProjectSecret
 from api.models.script import AutomationScript, ScriptRun
 from api.models.task_event import TaskEvent
@@ -234,6 +235,7 @@ async def delete_project(db: AsyncSession, project_id: str, owner_id: str, confi
             await db.execute(delete(ScriptRun).where(ScriptRun.script_id.in_(scripts)))
             await db.execute(delete(AutomationScript).where(AutomationScript.project_id == project_id))
             await db.execute(delete(ProjectSecret).where(ProjectSecret.project_id == project_id))
+            await db.execute(delete(ProjectMember).where(ProjectMember.project_id == project_id))
             await db.execute(delete(Agent).where(Agent.project_id == project_id))
             await db.execute(delete(Project).where(Project.project_id == project_id))
             await db.execute(update(ProjectDeletionJob).where(ProjectDeletionJob.job_id == job_id).values(

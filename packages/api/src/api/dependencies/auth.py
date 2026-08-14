@@ -16,6 +16,7 @@ from api.config import get_settings
 from api.database import get_db
 from api.models.conversation import Conversation
 from api.models.project import Project
+from api.models.project_member import ProjectMember
 from api.services.redis_client import (
     get_redis,
     get_session,
@@ -64,12 +65,38 @@ async def get_current_user(
     return UserInfo(user_id=data["user_id"], display_name=data.get("display_name"))
 
 
+_PRIVATE_DENIED = {
+    "code": "PROJECT_PRIVATE",
+    "message": "该项目为私有项目，您没有访问权限",
+}
+
+
+async def is_project_manager(db: AsyncSession, project: Project, user_id: str) -> bool:
+    """True when user_id is the project creator or a whitelisted member."""
+    if project.created_by is not None and project.created_by == user_id:
+        return True
+    row = await db.execute(
+        select(ProjectMember.project_id).where(
+            ProjectMember.project_id == project.project_id,
+            ProjectMember.user_id == user_id,
+        )
+    )
+    return row.scalar_one_or_none() is not None
+
+
+async def has_project_access(db: AsyncSession, project: Project, user_id: str) -> bool:
+    """Public projects are open to everyone; private ones need creator/member."""
+    if project.visibility != "private":
+        return True
+    return await is_project_manager(db, project, user_id)
+
+
 async def authorize_project(
     project_id: str,
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ) -> Project:
-    """Return an active project, or 404. Projects are shared across all users."""
+    """Return an active project the current user may access, or 404/403."""
     _log.info(
         "authorize_project: project_id=%s, user=%s",
         project_id, current_user.user_id,
@@ -87,6 +114,12 @@ async def authorize_project(
             project_id,
         )
         raise HTTPException(status_code=404, detail="Project not found")
+    if not await has_project_access(db, project, current_user.user_id):
+        _log.warning(
+            "authorize_project DENIED: project_id=%s private for user=%s",
+            project_id, current_user.user_id,
+        )
+        raise HTTPException(status_code=403, detail=_PRIVATE_DENIED)
     _log.info(
         "authorize_project OK: project_id=%s, slug=%s, created_by=%s",
         project_id, project.slug, project.created_by,
@@ -99,9 +132,9 @@ async def authorize_conversation(
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ) -> Conversation:
-    """Return a conversation owned by the current user in an active project, or 404."""
+    """Return a conversation owned by the current user in an active, accessible project, or 404."""
     result = await db.execute(
-        select(Conversation)
+        select(Conversation, Project)
         .join(Project, Project.project_id == Conversation.project_id)
         .where(
             Conversation.conversation_id == conversation_id,
@@ -110,7 +143,10 @@ async def authorize_conversation(
             Project.is_active == True,  # noqa: E712
         )
     )
-    conversation = result.scalar_one_or_none()
-    if not conversation:
+    row = result.first()
+    if not row:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    conversation, project = row
+    if not await has_project_access(db, project, current_user.user_id):
+        raise HTTPException(status_code=403, detail=_PRIVATE_DENIED)
     return conversation

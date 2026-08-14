@@ -52,6 +52,10 @@ function makeProject(over: Partial<Project> = {}): Project {
     can_delete: true,
     category: 'data-analysis',
     category_label: '数据分析',
+    created_by: 'u-1',
+    visibility: 'public',
+    is_owner: true,
+    can_manage: true,
     ...over,
   }
 }

@@ -87,9 +87,19 @@ async def db():
 async def make_project(db):
     """Create a Project row + its workspace dirs; returns the Project."""
 
-    async def _make(slug: str | None = None) -> Project:
+    async def _make(
+        slug: str | None = None,
+        *,
+        created_by: str = "test-user",
+        visibility: str = "public",
+    ) -> Project:
         slug = slug or f"p-{uuid.uuid4().hex[:8]}"
-        project = Project(slug=slug, display_name=slug, created_by="test-user")
+        project = Project(
+            slug=slug,
+            display_name=slug,
+            created_by=created_by,
+            visibility=visibility,
+        )
         db.add(project)
         await db.commit()
         await db.refresh(project)
@@ -100,3 +110,27 @@ async def make_project(db):
         return project
 
     return _make
+
+
+@pytest.fixture
+def as_user():
+    """Simulate another logged-in user via dependency override.
+
+    Auth bypass env vars are read at import time, so per-test user switches
+    must override get_current_user directly rather than mutating env.
+    """
+    from contextlib import asynccontextmanager
+
+    from api.dependencies.auth import UserInfo, get_current_user
+
+    @asynccontextmanager
+    async def _as(user_id: str):
+        app.dependency_overrides[get_current_user] = lambda: UserInfo(
+            user_id=user_id, display_name=user_id
+        )
+        try:
+            yield
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
+
+    return _as

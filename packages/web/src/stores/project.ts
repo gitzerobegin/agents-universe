@@ -62,6 +62,15 @@ export const useProjectStore = defineStore('project', () => {
     projects.value.push(project)
   }
 
+  /** 用最新数据替换同 id 项目(可见性切换后立即生效,无需等列表刷新) */
+  function patchProject(project: Project) {
+    const idx = projects.value.findIndex(p => p.project_id === project.project_id)
+    if (idx >= 0) projects.value[idx] = project
+    if (currentProject.value?.project_id === project.project_id) {
+      currentProject.value = project
+    }
+  }
+
   function removeProject(projectId: string): boolean {
     const existed = projects.value.some(project => project.project_id === projectId)
     projects.value = projects.value.filter(project => project.project_id !== projectId)
@@ -112,6 +121,7 @@ export const useProjectStore = defineStore('project', () => {
     setProjects,
     refreshProjects,
     addProject,
+    patchProject,
     removeProject,
     clearProject,
     clearDeletedProject,

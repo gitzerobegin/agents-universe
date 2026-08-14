@@ -6,18 +6,20 @@ import logging
 import re
 import shutil
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
 _log = logging.getLogger("agents_universe.projects")
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.database import get_db
 from api.dependencies.auth import UserInfo, authorize_project, get_current_user
 from api.models.project import Project
+from api.models.project_member import ProjectMember
 from api.paths import KNOWLEDGE_TEMPLATE_DIR, PROJECTS_ROOT, PACKAGE_ROOT
 from api.project_categories import DEFAULT_CATEGORY, get_categories, get_category, get_template_slugs
 
@@ -37,6 +39,25 @@ class ProjectCreateBody(BaseModel):
 
 class ProjectDeleteBody(BaseModel):
     confirmation: str
+
+
+class ProjectPatchBody(BaseModel):
+    visibility: Literal["public", "private"]
+
+
+async def _member_project_ids(
+    db: AsyncSession, user_id: str, project_ids: list[str]
+) -> set[str]:
+    """Project ids this user is whitelisted on (single query, no N+1)."""
+    if not project_ids:
+        return set()
+    rows = await db.execute(
+        select(ProjectMember.project_id).where(
+            ProjectMember.user_id == user_id,
+            ProjectMember.project_id.in_(project_ids),
+        )
+    )
+    return {str(pid) for pid in rows.scalars().all()}
 
 
 def _error(exc) -> HTTPException:
@@ -68,10 +89,12 @@ def _serialize_project(
     user_id: str,
     child_ids: set[str] | None = None,
     parent_slug: str | None = None,
+    member_project_ids: set[str] | None = None,
 ) -> dict:
     # child_ids is precomputed once for the whole listing instead of
     # one subquery per project (N+1).
     category = project.category or DEFAULT_CATEGORY
+    is_owner = project.created_by is not None and project.created_by == user_id
     return {
         "project_id": str(project.project_id),
         "slug": project.slug,
@@ -80,10 +103,16 @@ def _serialize_project(
         "category": category,
         "category_label": (get_category(category) or {}).get("label", category),
         "parent_id": str(project.parent_id) if project.parent_id else None,
-        "can_delete": project.created_by is not None
-            and project.created_by == user_id
+        "can_delete": is_owner
             and (child_ids is None or project.project_id not in child_ids),
         "fs_path": str(_project_fs_path(project, parent_slug)),
+        "created_by": project.created_by,
+        "visibility": project.visibility,
+        "is_owner": is_owner,
+        "can_manage": is_owner or (
+            member_project_ids is not None
+            and project.project_id in member_project_ids
+        ),
     }
 
 
@@ -264,14 +293,30 @@ async def list_projects(
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
-    """List all active projects (shared across all users)."""
+    """List active projects visible to the user.
+
+    Public projects are visible to everyone; private ones only to their
+    creator and whitelisted members (hidden from the list entirely).
+    """
     _log.info(
         "list_projects called by user=%s (%s)",
         current_user.user_id, current_user.display_name,
     )
+    member_subq = (
+        select(ProjectMember.project_id)
+        .where(ProjectMember.user_id == current_user.user_id)
+        .scalar_subquery()
+    )
     result = await db.execute(
         select(Project)
-        .where(Project.is_active == True)  # noqa: E712
+        .where(
+            Project.is_active == True,  # noqa: E712
+            or_(
+                Project.visibility != "private",
+                Project.created_by == current_user.user_id,
+                Project.project_id.in_(member_subq),
+            ),
+        )
         .order_by(Project.created_at.asc())
     )
     projects = result.scalars().all()
@@ -279,6 +324,9 @@ async def list_projects(
         "list_projects returning %d projects: %s",
         len(projects),
         [(p.slug, p.created_by, p.is_active) for p in projects],
+    )
+    member_ids = await _member_project_ids(
+        db, current_user.user_id, [str(p.project_id) for p in projects]
     )
     # Precompute parent membership once (N+1 → 1 extra query).
     child_rows = await db.execute(
@@ -300,7 +348,8 @@ async def list_projects(
         parent_slugs = {str(pid): slug for pid, slug in parent_rows.all()}
     return [
         _serialize_project(
-            p, current_user.user_id, child_ids, parent_slugs.get(str(p.parent_id))
+            p, current_user.user_id, child_ids,
+            parent_slugs.get(str(p.parent_id)), member_ids,
         )
         for p in projects
     ]
@@ -342,7 +391,47 @@ async def get_project(
             select(Project.slug).where(Project.project_id == project.parent_id)
         )
         parent_slug = parent_row.scalar_one_or_none()
-    return _serialize_project(project, current_user.user_id, parent_slug=parent_slug)
+    member_ids = await _member_project_ids(
+        db, current_user.user_id, [project.project_id]
+    )
+    return _serialize_project(
+        project, current_user.user_id,
+        parent_slug=parent_slug, member_project_ids=member_ids,
+    )
+
+
+@router.patch("/{project_id}")
+async def update_project_visibility(
+    project_id: str,
+    body: ProjectPatchBody,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserInfo = Depends(get_current_user),
+):
+    """Toggle project public/private. Creator-only — members manage the
+    whitelist, not the visibility itself."""
+    result = await db.execute(
+        select(Project).where(
+            Project.project_id == project_id,
+            Project.is_active == True,  # noqa: E712
+        )
+    )
+    project = result.scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.created_by is None or project.created_by != current_user.user_id:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "PROJECT_NOT_OWNER", "message": "只有项目创建者可以修改项目可见性"},
+        )
+    project.visibility = body.visibility
+    await db.commit()
+    await db.refresh(project)
+    member_ids = await _member_project_ids(
+        db, current_user.user_id, [project.project_id]
+    )
+    return _serialize_project(
+        project, current_user.user_id, member_project_ids=member_ids
+    )
 
 
 @router.get("/{project_id}/mcp-servers")

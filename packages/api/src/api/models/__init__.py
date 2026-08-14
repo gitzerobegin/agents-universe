@@ -6,6 +6,7 @@ from .knowledge import KnowledgeLoadEvent, KnowledgeMetadata, KnowledgeVersion
 from .memory import EpisodicMemory, PersonalMemory
 from .project import Project
 from .project_deletion_job import ProjectDeletionJob
+from .project_member import ProjectMember
 from .project_secret import ProjectSecret
 from .task_event import TaskEvent
 from .script import AutomationScript, ScriptRun
@@ -15,7 +16,7 @@ __all__ = [
     "Base",
     "UserToken", "UserApiKey", "UserTierModel", "UserModelConfig",
     "Project", "ProjectDeletionJob",
-    "ProjectSecret",
+    "ProjectSecret", "ProjectMember",
     "TaskEvent",
     "Agent",
     "Conversation", "Message", "AgentTask",

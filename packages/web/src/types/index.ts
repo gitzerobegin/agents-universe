@@ -17,6 +17,16 @@ export interface Project {
   can_delete: boolean
   category: string
   category_label?: string
+  created_by: string | null
+  visibility: 'public' | 'private'
+  is_owner: boolean
+  can_manage: boolean
+}
+
+export interface ProjectMember {
+  user_id: string
+  added_by: string | null
+  created_at: string | null
 }
 
 export interface ProjectCategory {

@@ -27,6 +27,10 @@ class Project(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now_utc)
     created_by: Mapped[str | None] = mapped_column(String(100))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # "public" — anyone can access; "private" — creator + project_members only
+    visibility: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="public", server_default="public"
+    )
 
     children: Mapped[list["Project"]] = relationship(back_populates="parent")
     parent: Mapped["Project | None"] = relationship(back_populates="children", remote_side=[project_id])
