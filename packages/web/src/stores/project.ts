@@ -14,12 +14,19 @@ export const useProjectStore = defineStore('project', () => {
     currentProject.value = project
 
     if (project) {
-      localStorage.setItem(STORAGE_KEY, project.project_id)
+      try {
+        localStorage.setItem(STORAGE_KEY, project.project_id)
+      } catch { /* storage unavailable — selection survives in memory only */ }
     } else {
-      localStorage.removeItem(STORAGE_KEY)
+      try { localStorage.removeItem(STORAGE_KEY) } catch { /* ignore */ }
     }
 
     if (changed && project !== null) {
+      // Close live WS connections too: an open socket from the previous
+      // project's conversation would keep rebuilding the reset runtime from
+      // streamed events (messages pile up unseen). Dynamic import avoids the
+      // project → websocket → conversation → project cycle.
+      import('@/composables/useWebSocket').then(({ closeAllConnections }) => closeAllConnections())
       import('./conversation').then(({ useConversationStore }) => useConversationStore().reset())
       import('./knowledge').then(({ useKnowledgeStore }) => useKnowledgeStore().reset())
       import('./memory').then(({ useMemoryStore }) => useMemoryStore().reset())
@@ -69,6 +76,10 @@ export const useProjectStore = defineStore('project', () => {
     try {
       localStorage.removeItem(STORAGE_KEY)
     } catch { /* ignore storage failures */ }
+    // Close the deleted project's live WS connections like setCurrentProject
+    // does: an open socket would keep rebuilding the reset runtime from
+    // streamed events (messages pile up unseen) and hold a connection slot.
+    import('@/composables/useWebSocket').then(({ closeAllConnections }) => closeAllConnections())
     const [{ useConversationStore }, { useKnowledgeStore }, { useMemoryStore }, { useProjectSecretsStore }] = await Promise.all([
       import('./conversation'),
       import('./knowledge'),

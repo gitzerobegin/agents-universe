@@ -20,6 +20,7 @@
     <div v-if="isExpanded && tasks.length" class="conv-tree-tasks">
       <TaskTreeItem v-for="task in tasks" :key="task.id" :task="task" />
     </div>
+    <div v-else-if="isExpanded" class="conv-tree-tasks-empty">暂无任务规划</div>
   </div>
 </template>
 
@@ -69,5 +70,12 @@ const emit = defineEmits<{
   color: #4fc3f7;
   font-size: 11px;
   font-weight: 500;
+}
+
+.conv-tree-tasks-empty {
+  margin-left: 1.4rem;
+  padding: 0.15rem 0 0.35rem;
+  font-size: 0.72rem;
+  color: var(--color-text-muted);
 }
 </style>

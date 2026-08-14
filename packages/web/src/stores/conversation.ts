@@ -4,6 +4,7 @@ import type {
   Message,
   ToolCallRecord,
   ImageRecord,
+  AttachmentRecord,
   SelectionPrompt,
   AgentTask,
   ContextUsage,
@@ -26,6 +27,7 @@ export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
       status: (raw.status as AgentTask['status']) ?? 'pending',
       modelTier: raw.estimated_complexity ?? undefined,
       summary: raw.result_summary ?? undefined,
+      error: raw.error_message ?? undefined,
       currentStep: raw.current_step ?? undefined,
       nextStep: raw.next_step ?? undefined,
       progressCompleted: raw.progress_completed ?? undefined,
@@ -33,6 +35,14 @@ export function mapDbTasks(tasks: DbTask[]): AgentTask[] {
       dependsOn: raw.depends_on ?? undefined,
     }
   })
+}
+
+/** An optimistic user message awaiting its server-side confirmation. */
+interface PendingInjection {
+  optimisticId: string
+  content: string
+  /** Backfilled by input_queued (null in the claim-window buffer path). */
+  serverId: string | null
 }
 
 /** Per-conversation streaming / runtime state. */
@@ -50,9 +60,16 @@ interface ConversationRuntime {
   loadedKnowledge: string[]
   activeToolCalls: ToolCallRecord[]
   streamingImages: ImageRecord[]
+  streamingFiles: AttachmentRecord[]
   currentModelTier: string | null
   currentModelName: string | null
   pendingPrompts: SelectionPrompt[]
+  pendingInjected: PendingInjection[]
+  /** True between the user's Stop and the next turn's first content event:
+   *  abortStreaming snapshotted the error tool cards into an abort message,
+   *  so a later empty stream_end snapshot is a duplicate and must be skipped.
+   *  Real tool failures never set this — their final message must be pushed. */
+  abortSnapshotted: boolean
 }
 
 function createRuntime(): ConversationRuntime {
@@ -70,15 +87,20 @@ function createRuntime(): ConversationRuntime {
     loadedKnowledge: [],
     activeToolCalls: [],
     streamingImages: [],
+    streamingFiles: [],
     currentModelTier: null,
     currentModelName: null,
     pendingPrompts: [],
+    pendingInjected: [],
+    abortSnapshotted: false,
   }
 }
 
 export const useConversationStore = defineStore('conversation', () => {
   const activeId = ref<string | null>(null)
   const runtimes = new Map<string, ConversationRuntime>()
+  // Throttle clock for appendDelta's draft persistence (see appendDelta).
+  let _lastDraftSaveTs = 0
   const pendingOnboardingMessage = ref<string | null>(null)
 
   /** Track which conversations are streaming (for sidebar indicator).
@@ -124,6 +146,7 @@ export const useConversationStore = defineStore('conversation', () => {
   const messages = computed(() => activeRuntime.value?.messages ?? [])
   const streamingContent = computed(() => activeRuntime.value?.streamingContent ?? '')
   const isThinking = computed(() => activeRuntime.value?.isThinking ?? false)
+  const pendingInjected = computed(() => activeRuntime.value?.pendingInjected ?? [])
   const isStreaming = computed(() => activeRuntime.value?.isStreaming ?? false)
   const streamingStartTime = computed(() => activeRuntime.value?.streamingStartTime ?? null)
   const tokensUsed = computed(() => activeRuntime.value?.tokensUsed ?? 0)
@@ -143,6 +166,10 @@ export const useConversationStore = defineStore('conversation', () => {
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
     rt.isThinking = true
+    // New content arrived — a previous turn's abort snapshot is stale.
+    rt.abortSnapshotted = false
+    // The turn is provably alive — any draft-recovery note is stale.
+    _dropStaleRecovery(id)
     _updateStreamingFlag(id, true)
   }
 
@@ -167,7 +194,12 @@ export const useConversationStore = defineStore('conversation', () => {
     // already carry their own copies (pushStreamingMessage snapshots).
     rt.activeToolCalls = []
     rt.streamingImages = []
+    rt.streamingFiles = []
     rt.tasks = []
+    // Per-task text buffers are streaming state too — without this an
+    // aborted text-only task left them counted by hasStreamingContent and
+    // the turn could never leave the "running" state.
+    rt.streamingByTask = {}
     _updateStreamingFlag(id, false)
   }
 
@@ -181,6 +213,13 @@ export const useConversationStore = defineStore('conversation', () => {
     _saveConversationId(id)
     // Ensure runtime exists but don't reset existing state
     ensureRuntime(id)
+    // The knowledge panel's "loaded this turn" chips describe the PREVIOUS
+    // conversation once it switches away — knowledge_loaded events only
+    // update it for the active conversation, so the stale list would linger
+    // against the new session. Clear it here; the next turn's events refill
+    // it. Dynamic import avoids a store cycle (dynamic import is what
+    // project.ts uses for the same reason).
+    import('./knowledge').then(({ useKnowledgeStore }) => useKnowledgeStore().setLoadedThisTurn([]))
   }
 
   function _saveConversationId(id: string) {
@@ -197,12 +236,13 @@ export const useConversationStore = defineStore('conversation', () => {
     if (!id) return
     const rt = runtimes.get(id)
     if (!rt) return
-    if (!rt.activeToolCalls.length && !rt.streamingContent && !rt.streamingImages.length) return
+    if (!rt.activeToolCalls.length && !rt.streamingContent && !rt.streamingImages.length && !rt.streamingFiles.length) return
     try {
       localStorage.setItem(`agents-universe:draft:${id}`, JSON.stringify({
         activeToolCalls: rt.activeToolCalls,
         streamingContent: rt.streamingContent,
         streamingImages: rt.streamingImages,
+        streamingFiles: rt.streamingFiles,
         tasks: rt.tasks,
         savedAt: Date.now(),
       }))
@@ -215,6 +255,21 @@ export const useConversationStore = defineStore('conversation', () => {
     try { localStorage.removeItem(`agents-universe:draft:${id}`) } catch { /* ignore */ }
   }
 
+  function _dropStaleRecovery(targetId: string) {
+    // A live turn resumed (new thinking, fresh delta, completed snapshot, or
+    // a non-empty sync) — any `recovered-` message is a false "interrupted"
+    // note from a page reload that raced the server: the turn never died.
+    // Drop the note only, NOT the draft: the draft is the recovery record
+    // for a genuinely interrupted execution, and a live turn must not erase
+    // it — if the turn later really dies (e.g. crash after the last tool
+    // event), the user's partial output would become unrecoverable. Drafts
+    // are cleared on their terminal paths (clearStreamingState,
+    // pushStreamingMessage's completion branches, removeRuntime).
+    const rt = runtimes.get(targetId)
+    if (!rt || !rt.messages.some((m) => m.id.startsWith('recovered-'))) return
+    rt.messages = rt.messages.filter((m) => !m.id.startsWith('recovered-'))
+  }
+
   function _applyDraft(targetId: string) {
     if (!targetId) return
     const rt = ensureRuntime(targetId)
@@ -225,6 +280,7 @@ export const useConversationStore = defineStore('conversation', () => {
         activeToolCalls: ToolCallRecord[]
         streamingContent: string
         streamingImages: ImageRecord[]
+        streamingFiles: AttachmentRecord[]
         tasks: AgentTask[]
         savedAt: number
       }
@@ -252,6 +308,7 @@ export const useConversationStore = defineStore('conversation', () => {
             : tc.output,
         })),
         images: draft.streamingImages?.length ? draft.streamingImages : undefined,
+        attachments: draft.streamingFiles?.length ? draft.streamingFiles : undefined,
         isError: true,
         timestamp: draft.savedAt,
       }
@@ -312,21 +369,33 @@ export const useConversationStore = defineStore('conversation', () => {
           id: img.id || img.url,
         })) : undefined,
         attachments: m.attachments?.length ? m.attachments : undefined,
+        interrupted: m.interrupted || undefined,
         timestamp: new Date(m.created_at).getTime(),
       }))
 
     // Do not let a delayed history request erase the optimistic user message or
     // the in-flight assistant response for this same conversation.
     if (rt.isThinking || rt.isStreaming) {
+      // The turn is still live — a previous abort snapshot is stale (same
+      // semantics as appendDelta/startThinking).
+      rt.abortSnapshotted = false
       const persisted = new Set(history.map((message) => message.id))
       // the server may have persisted the optimistic user
       // message under a server-generated id, so an id-only filter would keep
       // the local copy next to the persisted one — same role + same content
-      // counts as the same message within this short in-flight window.
+      // counts as the same message, but only when the persisted copy is not
+      // older than the local one (an earlier identical question from history
+      // must not swallow the in-flight injection).
       rt.messages = [...history, ...rt.messages.filter((message) => {
         if (persisted.has(message.id)) return false
+        if (message.id.startsWith('recovered-')) return false
         if (message.role === 'user'
-            && history.some((h) => h.role === 'user' && h.content === message.content)) {
+            && history.some((h) => h.role === 'user' && h.content === message.content
+                            && h.timestamp >= message.timestamp)) {
+          // Mirror the non-streaming branch: drop the stale pending entry
+          // too, or confirmInjected's content-fallback match could latch
+          // onto it for a later, genuinely-new injection of the same text.
+          unregisterInjectedMessage(message.id, id)
           return false
         }
         return true
@@ -344,11 +413,76 @@ export const useConversationStore = defineStore('conversation', () => {
     // for an interrupted execution — semantically the LAST message, so they
     // belong at the tail, not the top (prepending moved them above the whole
     // history on a second reconnect).
-    const localRecovered = rt.messages.filter((m) => m.id.startsWith('recovered-'))
-    rt.messages = history
-    rt.messages = [...rt.messages, ...localRecovered]
-    // Append any in-progress execution that was interrupted before DB persist
-    if (id) _applyDraft(id)
+    const hadLocal = rt.messages.length > 0
+    const oldMessages = rt.messages
+    const localRecovered = oldMessages.filter((m) => m.id.startsWith('recovered-'))
+    // An unconsumed injection (pendingInjected) has no DB row yet — replacing
+    // the list outright would drop its optimistic message and the later
+    // user_message_injected confirm would no-op: the user's just-sent
+    // instruction vanishes from the UI while the agent still executes it.
+    const pendingIds = new Set(rt.pendingInjected.map((p) => p.optimisticId))
+    // Same dedup rule as the streaming branch above: the server may have
+    // persisted an injection while the socket was down (the confirm events
+    // were dropped with the connection and are never replayed), so the
+    // optimistic copy would sit next to its own persisted row on every
+    // reload forever, and confirmInjected's content-fallback match could
+    // latch onto the stale entry. Drop copies whose role+content already
+    // exist in history at an equal-or-newer timestamp, unregistering their
+    // pending entries; a genuinely unconsumed injection has no history row
+    // and is preserved.
+    const pendingOptimistic = oldMessages.filter((m) => {
+      if (!pendingIds.has(m.id)) return false
+      if (m.role === 'user'
+          && history.some((h) => h.role === 'user' && h.content === m.content
+                          && h.timestamp >= m.timestamp)) {
+        unregisterInjectedMessage(m.id, id)
+        return false
+      }
+      return true
+    })
+    rt.messages = [...history, ...localRecovered, ...pendingOptimistic]
+    // Reconnect race: the history GET's DB snapshot can predate the turn's
+    // final stream_end — the server pushes the final message to the client
+    // BEFORE its DB commit, so a message pushed while the GET was in flight
+    // is in neither history nor localRecovered/pendingOptimistic. Keep those
+    // stragglers (anything at-or-after the last history row) instead of
+    // dropping the just-finished answer. The timestamp guard also keeps the
+    // compression path safe: rows replaced by compression are always older
+    // than the summary line.
+    const keptIds = new Set([
+      ...history.map((m) => m.id),
+      ...localRecovered.map((m) => m.id),
+      ...pendingOptimistic.map((m) => m.id),
+    ])
+    const lastTs = history.length ? history[history.length - 1].timestamp : 0
+    for (const m of oldMessages) {
+      if (keptIds.has(m.id)) continue
+      if (m.timestamp >= lastTs) rt.messages.push(m)
+    }
+    // History replaced — a previous turn's abort snapshot is stale.
+    rt.abortSnapshotted = false
+    // Append any in-progress execution that was interrupted before DB persist.
+    // Only when the local list was empty (fresh page load) AND the draft is
+    // newer than the last persisted message. A turn that finished while
+    // offline has its output persisted, so its stale draft must not be
+    // resurrected as a fake "interrupted" recovery message — the old gate
+    // ("any interrupted message in history") could not see the offline
+    // finish, and a single old interrupted message wrongly blocked every
+    // later recovery. A final interrupted snapshot also skips recovery
+    // (already shown).
+    if (id && !hadLocal) {
+      let draftSavedAt = 0
+      try {
+        const raw = localStorage.getItem(`agents-universe:draft:${id}`)
+        if (raw) draftSavedAt = (JSON.parse(raw) as { savedAt?: number }).savedAt ?? 0
+      } catch { /* ignore */ }
+      const lastMsg = history[history.length - 1]
+      // timestamp is the map's already-parsed created_at (ms)
+      const lastTs = lastMsg ? lastMsg.timestamp : 0
+      if (draftSavedAt > lastTs && !lastMsg?.interrupted) {
+        _applyDraft(id)
+      }
+    }
   }
 
   function addMessage(msg: Message, targetId?: string) {
@@ -370,16 +504,30 @@ export const useConversationStore = defineStore('conversation', () => {
     if (!delta) return
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
+    // Streaming deltas prove the turn is alive — drop any stale recovery note.
+    _dropStaleRecovery(id)
     if (taskId) {
       rt.streamingByTask[taskId] = (rt.streamingByTask[taskId] ?? '') + delta
     } else {
       rt.streamingContent += delta
     }
+    // New content arrived — a previous turn's abort snapshot is stale.
+    rt.abortSnapshotted = false
     rt.isStreaming = true
     if (!rt.streamingStartTime) {
       rt.streamingStartTime = Date.now()
     }
     _updateStreamingFlag(id, true)
+    // Persist a draft so a pure-text turn interrupted by a refresh can be
+    // recovered — _saveDraft otherwise only runs on tool events and a
+    // text-only reply would have no recovery record (the server persists
+    // assistant messages only at stream_end). Throttled: deltas arrive per
+    // frame and a localStorage write per frame would jank the page.
+    const now = Date.now()
+    if (now - _lastDraftSaveTs >= 500) {
+      _lastDraftSaveTs = now
+      _saveDraft(id)
+    }
   }
 
   function taskStreamingText(taskId: string, targetId?: string): string {
@@ -398,6 +546,7 @@ export const useConversationStore = defineStore('conversation', () => {
     rt.streamingStartTime = null
     rt.activeToolCalls = []
     rt.streamingImages = []
+    rt.streamingFiles = []
     // completed tasks must not leak into the next turn's
     // TaskPlanCard. The reconnect path (preserveDraft) is safe: _applyDraft
     // restores tasks from the draft right after this runs.
@@ -410,36 +559,80 @@ export const useConversationStore = defineStore('conversation', () => {
     _updateStreamingFlag(id, false)
   }
 
-  function pushStreamingMessage(messageId: string, content?: string, isError = false, targetId?: string) {
+  function pushStreamingMessage(messageId: string, content?: string, isError = false, targetId?: string, opts?: { interrupted?: boolean }) {
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
     // A main-stream stream_end must not wipe parallel task streams: capture
-    // the flag BEFORE clearStreamingState clears streamingByTask .
+    // the flag BEFORE clearStreamingState clears streamingByTask. A task
+    // still alive counts even before its first text — it may be sitting on
+    // an in-flight tool call (activeToolCalls carries taskId) while the
+    // main thread finishes first.
     const hasParallelTasks = Object.keys(rt.streamingByTask).length > 0
+      || rt.activeToolCalls.some((tc) => tc.taskId && (tc.status === 'running' || tc.status === 'preparing'))
     const msg: Message = {
-      id: messageId || `assistant-${Date.now()}`,
+      id: messageId || `assistant-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       role: 'assistant',
       content: content ?? rt.streamingContent,
-      // the snapshot must not carry tools still in
-      // running/preparing — this message is final (stream ended), and a
-      // forever-spinning tool chip would render beside it. Normalize them
-      // to error, mirroring _applyDraft's recovery semantics.
+      // The snapshot must not carry tools still in running/preparing — this
+      // message is final (stream ended), and a forever-spinning tool chip
+      // would render beside it. An interrupted snapshot normalizes them to
+      // 'interrupted' (the user's injection cut the step); a plain stream_end
+      // to 'error', mirroring _applyDraft's recovery semantics.
       toolCalls: rt.activeToolCalls.length > 0
-        ? rt.activeToolCalls.map((tc) => ({
-            ...tc,
-            status: (tc.status === 'running' || tc.status === 'preparing') ? 'error' as const : tc.status,
-            output: (tc.status === 'running' || tc.status === 'preparing')
-              ? { error: '工具调用未正常结束' }
-              : tc.output,
-          }))
+        ? rt.activeToolCalls.map((tc) => {
+            const active = tc.status === 'running' || tc.status === 'preparing'
+            if (!active) return tc
+            if (opts?.interrupted) {
+              return { ...tc, status: 'interrupted' as const }
+            }
+            return {
+              ...tc,
+              status: 'error' as const,
+              output: { error: '工具调用未正常结束' },
+            }
+          })
         : undefined,
       images: rt.streamingImages.length > 0 ? [...rt.streamingImages] : undefined,
+      attachments: rt.streamingFiles.length > 0 ? [...rt.streamingFiles] : undefined,
       modelTier: rt.currentModelTier ?? undefined,
       modelName: rt.currentModelName ?? undefined,
       isError: isError || undefined,
+      interrupted: opts?.interrupted || undefined,
       timestamp: Date.now(),
     }
+    // After an abort, the abort message already snapshotted the stop reason
+    // and the error tool cards; when the server's final stream_end lands
+    // there is nothing left to render. Skip the push instead of creating a
+    // duplicate empty bubble — but never skip a message that carries text,
+    // completed tool cards (real final state the abort never showed),
+    // images/files, an error, or an interrupted snapshot. Real tool
+    // failures are NOT duplicates: their error cards are the turn's only
+    // output, so the skip is limited to aborts (abortSnapshotted) and to
+    // snapshots with no tool cards at all.
+    const noText = !(content ?? rt.streamingContent)
+    const noFreshTools = rt.activeToolCalls.every((tc) => tc.status === 'error' || tc.status === 'interrupted')
+    const emptySnapshot = noText && noFreshTools
+      && rt.streamingImages.length === 0 && rt.streamingFiles.length === 0
+    if (emptySnapshot && !isError && !opts?.interrupted
+        && (rt.activeToolCalls.length === 0 || rt.abortSnapshotted)) {
+      if (hasParallelTasks) {
+        rt.streamingContent = ''
+        rt.isThinking = false
+        rt.streamingStartTime = null
+        _updateStreamingFlag(id, true)
+        // Parallel tasks still stream — the turn is provably alive, so a
+        // recovery note (from a reload that raced this turn) is stale.
+        _dropStaleRecovery(id)
+        _clearDraft(id)
+      } else {
+        clearStreamingState(id)
+      }
+      return
+    }
     rt.messages.push(msg)
+    // The turn completed — a draft-recovery note from a reload that raced
+    // this turn is stale and would render beside the real final message.
+    _dropStaleRecovery(id)
     if (hasParallelTasks) {
       // Tasks still streaming: reset only the main-stream state, keep the
       // per-task buffers and running tool calls alive for their own
@@ -449,12 +642,45 @@ export const useConversationStore = defineStore('conversation', () => {
       rt.streamingStartTime = null
       _updateStreamingFlag(id, true)
       _clearDraft(id)
+    } else if (opts?.interrupted) {
+      // Interrupted snapshot: clear snapshotted content but keep the
+      // streaming/thinking flags alive - the agent continues with the
+      // injected instruction at the next step boundary.
+      rt.streamingContent = ''
+      rt.activeToolCalls = []
+      rt.streamingImages = []
+      rt.streamingFiles = []
+      rt.streamingStartTime = null
+      _updateStreamingFlag(id, true)
+      _clearDraft(id)
     } else {
       clearStreamingState(id)
     }
   }
 
-  function finalizeStreaming(messageId: string, taskId?: string, targetId?: string) {
+  function _finalizeTurnIfIdle(id: string) {
+    // Turn wind-down, last straw: when every task is terminal and nothing
+    // streams (no per-task buffer, no main text, no live tool call), any
+    // residual images/files that landed AFTER the main snapshot (task-run
+    // output) are folded into one final message — stopStreaming() would
+    // silently drop them. Then stop the streaming indicator. Without this,
+    // a task round with an in-flight injection can end with done/error tool
+    // cards in activeToolCalls and no further events: isStreaming stays true
+    // forever (spinning Stop button, "running" pulse) and the next turn
+    // snapshots the finished task's cards into a fresh message.
+    const rt = getRuntime(id)
+    if (!rt) return
+    const planActive = rt.tasks.some((t) => t.status === 'pending' || t.status === 'running')
+    const liveTool = rt.activeToolCalls.some((tc) => tc.status === 'running' || tc.status === 'preparing')
+    if (Object.keys(rt.streamingByTask).length > 0 || rt.streamingContent
+        || planActive || liveTool) return
+    if (rt.streamingImages.length > 0 || rt.streamingFiles.length > 0) {
+      pushStreamingMessage(`final-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, undefined, false, id)
+    }
+    stopStreaming(id)
+  }
+
+  function finalizeStreaming(messageId: string, taskId?: string, targetId?: string, opts?: { interrupted?: boolean }) {
     const id = targetId ?? activeId.value!
     const rt = ensureRuntime(id)
     if (taskId) {
@@ -462,13 +688,16 @@ export const useConversationStore = defineStore('conversation', () => {
       // visible inside the TaskPlanCard; we don't push it as a standalone
       // message (it belongs to the task, not the main conversation thread).
       delete rt.streamingByTask[taskId]
-      // If nothing else is streaming, stop the streaming indicator
-      if (Object.keys(rt.streamingByTask).length === 0 && !rt.streamingContent) {
-        stopStreaming(id)
-      }
+      // stopStreaming() would wipe a live tool call or unconsumed
+      // image/file output from the finished task without a message snapshot
+      // (task-run images/attachments vanish from the UI) — only wind down
+      // when the whole turn is idle (also covers the mid-run-injection
+      // sequence where the interrupted snapshot cleared activeToolCalls
+      // before the remaining tasks' events arrive).
+      _finalizeTurnIfIdle(id)
       return
     }
-    pushStreamingMessage(messageId, undefined, false, id)
+    pushStreamingMessage(messageId, undefined, false, id, opts)
   }
 
   function failStreaming(messageId: string, errorMessage: string, targetId?: string) {
@@ -480,11 +709,11 @@ export const useConversationStore = defineStore('conversation', () => {
         tc.status = 'error'
       }
     }
-    if (rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0) {
+    if (rt.streamingContent || Object.keys(rt.streamingByTask).length > 0 || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0 || rt.streamingFiles.length > 0) {
       pushStreamingMessage(messageId, rt.streamingContent || errorMessage, true, id)
     } else {
       rt.messages.push({
-        id: messageId || `err-${Date.now()}`,
+        id: messageId || `err-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         role: 'assistant',
         content: errorMessage,
         isError: true,
@@ -503,8 +732,20 @@ export const useConversationStore = defineStore('conversation', () => {
         tc.status = 'error'
       }
     }
-    if (rt.streamingContent || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0) {
-      pushStreamingMessage(`abort-${Date.now()}`, rt.streamingContent || reason, true, id)
+    if (rt.streamingContent || Object.keys(rt.streamingByTask).length > 0 || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0 || rt.streamingFiles.length > 0) {
+      // A second Stop before the server's abort_ack arrives has nothing new
+      // to snapshot — the first abort message already holds this turn's
+      // state (the error cards were marked above on both calls).
+      if (rt.abortSnapshotted) return
+      // Mark that the abort message below IS the snapshot of this turn —
+      // the server's final stream_end carries the same error cards and must
+      // be skipped as a duplicate (see the emptySnapshot check).
+      rt.abortSnapshotted = true
+      // Task text lives in streamingByTask, not the main thread — fold it
+      // into the snapshot or it (and the task cards) vanish on Stop.
+      const taskText = Object.values(rt.streamingByTask).filter(Boolean)
+      const snapshot = [rt.streamingContent || reason, ...taskText].filter(Boolean).join('\n\n')
+      pushStreamingMessage(`abort-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, snapshot, true, id)
     } else {
       stopStreaming(id)
     }
@@ -513,6 +754,74 @@ export const useConversationStore = defineStore('conversation', () => {
   function addStreamingImages(images: ImageRecord[], targetId?: string) {
     const rt = ensureRuntime(targetId ?? activeId.value!)
     rt.streamingImages.push(...images)
+  }
+
+  // ── In-flight injection (user keeps typing while the agent runs) ──
+
+  function registerInjectedMessage(optimisticId: string, content: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    rt.pendingInjected.push({ optimisticId, content, serverId: null })
+  }
+
+  function unregisterInjectedMessage(optimisticId: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    rt.pendingInjected = rt.pendingInjected.filter((p) => p.optimisticId !== optimisticId)
+  }
+
+  function markInputQueued(serverId: string | null, content: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    const pending = rt.pendingInjected.find((p) => p.serverId === null && p.content === content)
+    if (pending) pending.serverId = serverId
+  }
+
+  function confirmInjected(serverId: string, content: string, targetId?: string) {
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    const pending = rt.pendingInjected.find(
+      (p) => (p.serverId !== null && p.serverId === serverId) || (p.serverId === null && p.content === content),
+    )
+    if (!pending) return
+    // Replace the optimistic id with the server id and move the message to
+    // the END of the list — after the interrupted snapshot, before the
+    // continuing stream (the DB sequence matches: snapshot → injected user
+    // message → next assistant stream).
+    const idx = rt.messages.findIndex((m) => m.id === pending.optimisticId)
+    if (idx >= 0) {
+      const msg = rt.messages[idx]
+      msg.id = serverId
+      rt.messages.splice(idx, 1)
+      rt.messages.push(msg)
+    }
+    rt.pendingInjected = rt.pendingInjected.filter((p) => p !== pending)
+  }
+
+  function rejectInjected(content: string, message: string, targetId?: string) {
+    // input_rejected / input_not_processed: the message is settled without
+    // the agent consuming it. Clear the pending entry and attach the
+    // server's notice to the optimistic message — a user's words must never
+    // vanish silently.
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = ensureRuntime(id)
+    const pending = rt.pendingInjected.find((p) => p.content === content)
+    if (!pending) return
+    const idx = rt.messages.findIndex((m) => m.id === pending.optimisticId)
+    if (idx >= 0) {
+      rt.messages[idx].content = `${rt.messages[idx].content}\n\n> ${message}`
+    }
+    rt.pendingInjected = rt.pendingInjected.filter((p) => p !== pending)
+  }
+
+  function addStreamingFiles(files: AttachmentRecord[], targetId?: string) {
+    const rt = ensureRuntime(targetId ?? activeId.value!)
+    rt.streamingFiles.push(...files)
   }
 
   function setTokens(used: number, budget: number, targetId?: string) {
@@ -539,11 +848,29 @@ export const useConversationStore = defineStore('conversation', () => {
     if (idx >= 0) {
       rt.tasks[idx] = { ...rt.tasks[idx], ...updates }
     }
+    // The task's stream_end can arrive BEFORE its task_completed (the agent
+    // emits them in that order) — at that point planActive was still true,
+    // so finalizeStreaming did not wind down. The last task becoming
+    // terminal is the turn's true end: re-check idle now.
+    _finalizeTurnIfIdle(targetId ?? activeId.value!)
   }
 
   function setLoadedKnowledge(slugs: string[], targetId?: string) {
     const rt = ensureRuntime(targetId ?? activeId.value!)
     rt.loadedKnowledge = slugs
+  }
+
+  function rejectAllPendingInjected(message: string, targetId?: string) {
+    // Turn-level failure (WS 'error'): every injection still awaiting
+    // confirmation was never consumed by the agent — settle them all with the
+    // failure notice instead of leaving the entries pending forever.
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = runtimes.get(id)
+    if (!rt) return
+    for (const pending of [...rt.pendingInjected]) {
+      rejectInjected(pending.content, message, id)
+    }
   }
 
   function addToolCall(call: ToolCallRecord, targetId?: string) {
@@ -622,11 +949,21 @@ export const useConversationStore = defineStore('conversation', () => {
     }
   }
 
+  function clearPendingPrompts(targetId?: string) {
+    // Session-death signal (abort_ack): the agent task was cancelled, so any
+    // prompt awaiting user input can never be answered — drop them all
+    // instead of leaving stale dialogs that would reply into a dead session.
+    const id = targetId ?? activeId.value
+    if (!id) return
+    const rt = runtimes.get(id)
+    if (rt) rt.pendingPrompts = []
+  }
+
   // ── Query helpers for WS dispatch ──────────────────────────────────
 
   function hasStreamingContent(targetId: string): boolean {
     const rt = runtimes.get(targetId)
-    return !!rt && (!!rt.streamingContent || Object.keys(rt.streamingByTask).length > 0 || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0)
+    return !!rt && (!!rt.streamingContent || Object.keys(rt.streamingByTask).length > 0 || rt.activeToolCalls.length > 0 || rt.streamingImages.length > 0 || rt.streamingFiles.length > 0)
   }
 
   function getActiveToolCalls(targetId: string): ToolCallRecord[] {
@@ -642,17 +979,33 @@ export const useConversationStore = defineStore('conversation', () => {
       rt.streamingContent = sync.streamingContent
       rt.isStreaming = true
       rt.isThinking = false
+      // Live content resumed — a previous abort snapshot is stale.
+      rt.abortSnapshotted = false
       if (!rt.streamingStartTime) {
         rt.streamingStartTime = Date.now()
       }
     }
     if (sync.toolCalls?.length && !rt.activeToolCalls.length) {
       rt.activeToolCalls = sync.toolCalls
+      // Mirror addToolCall: the chat panel's streaming UI is gated on
+      // isStreaming — a mid-tool-call reconnect would otherwise show no
+      // in-progress indicator until the next stream_delta (or forever, if
+      // the tool produces no further text).
+      rt.isStreaming = true
+      rt.isThinking = false
+      // Tool calls are live — a previous abort snapshot is stale.
+      rt.abortSnapshotted = false
+      if (!rt.streamingStartTime) {
+        rt.streamingStartTime = Date.now()
+      }
     }
     // Empty sync (reconnect after the turn already finished server-side)
     // must NOT re-arm the streaming flag — nothing would ever clear it and
     // the conversation would show "running" forever in the tree.
     if (sync.streamingContent || sync.toolCalls?.length) {
+      // Non-empty sync proves the server turn is alive — any recovery note
+      // injected by a history fetch that raced the sync is a false alarm.
+      _dropStaleRecovery(targetId)
       _updateStreamingFlag(targetId, true)
     }
   }
@@ -689,6 +1042,7 @@ export const useConversationStore = defineStore('conversation', () => {
     currentModelTier,
     currentModelName,
     pendingPrompts,
+    pendingInjected,
     pendingOnboardingMessage,
     streamingIds,
     startThinking,
@@ -707,6 +1061,13 @@ export const useConversationStore = defineStore('conversation', () => {
     finalizeStreaming,
     taskStreamingText,
     addStreamingImages,
+    addStreamingFiles,
+    registerInjectedMessage,
+    unregisterInjectedMessage,
+    markInputQueued,
+    confirmInjected,
+    rejectInjected,
+    rejectAllPendingInjected,
     setTokens,
     setContextUsage,
     setTasks,
@@ -718,6 +1079,7 @@ export const useConversationStore = defineStore('conversation', () => {
     setModelInfo,
     addPendingPrompt,
     resolvePrompt,
+    clearPendingPrompts,
     hasStreamingContent,
     getActiveToolCalls,
     applySync,

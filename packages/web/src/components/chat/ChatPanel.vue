@@ -182,7 +182,14 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
     .map(a => ({ id: a.id, url: a.url, alt: a.name }))
   const fileAttachments = attachments.filter(a => !a.media_type.startsWith('image/'))
 
-  const optimisticId = `user-${Date.now()}`
+  // Two submits within the same millisecond would collide on the id and make
+  // the rollback/confirmation target the wrong message — random suffix keeps
+  // each optimistic message unique.
+  const optimisticId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  // The agent is still running: this message is an in-flight injection —
+  // track it for the input_queued / user_message_injected confirmation
+  // flow (checked BEFORE startThinking sets the flag below).
+  const isInjection = convStore.isStreaming || convStore.isThinking
   convStore.addMessage({
     id: optimisticId,
     role: 'user',
@@ -192,6 +199,9 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
     timestamp: Date.now(),
   })
   convStore.startThinking()
+  if (isInjection) {
+    convStore.registerInjectedMessage(optimisticId, payload.content)
+  }
 
   const sent = send({
     type: 'message',
@@ -205,9 +215,14 @@ function handleSubmit(payload: { content: string; config_id?: string; attachment
     // it in the list, or the wsStatus retry path pushes a duplicate of the
     // same content . The composer draft already stays for retry.
     convStore.removeMessage(optimisticId)
-    convStore.stopThinking()
+    if (isInjection) convStore.unregisterInjectedMessage(optimisticId)
+    // Only clear the thinking flag this send raised — for an injection it
+    // belongs to the still-running turn (isInjection was read BEFORE
+    // startThinking), and stopThinking would wipe that turn's indicator
+    // for the rest of its execution.
+    if (!isInjection) convStore.stopThinking()
     convStore.addMessage({
-      id: `err-${Date.now()}`,
+      id: `err-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       role: 'assistant',
       content: 'WebSocket 未连接，无法发送消息。请刷新页面重试。',
       isError: true,
@@ -236,7 +251,7 @@ function handleAbort() {
     // server — it keeps running. Don't fabricate a stopped state locally;
     // the reconnect flow restores the true state from the server.
     convStore.addMessage({
-      id: `abort-failed-${Date.now()}`,
+      id: `abort-failed-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       role: 'assistant',
       content: '连接已断开，无法停止执行。重新连接后将恢复服务器上的最新状态。',
       isError: true,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -93,24 +94,26 @@ async def run_script(
     db: AsyncSession = Depends(get_db),
     current_user: UserInfo = Depends(get_current_user),
 ):
-    result = await db.execute(select(AutomationScript).where(AutomationScript.script_id == script_id))
-    script = result.scalar_one_or_none()
-    if not script:
-        raise HTTPException(status_code=404, detail="Script not found")
-    # The route has no project_id; derive it from the script before authorizing.
-    project = await authorize_project(str(script.project_id), db, current_user)
-
-    # Concurrency gate: wait for a free slot rather than refuse — a 429 on a
-    # full gate would fail concurrent multi-user runs. sem.acquire() is
-    # atomic by itself; no probe+lock dance needed.
+    # Acquire the slot BEFORE any DB work: the request-scoped session checks
+    # out a pool connection on its first query, and queued waiters holding
+    # checked-out connections can exhaust the shared pool (size 10 / overflow
+    # 20) for every other endpoint while up to 3 long scripts run. Waiting
+    # happens on the semaphore alone, no connection pinned.
     sem = _script_slot_guard()
     await sem.acquire()
-
-    # commit()/resolve_project_fs_path can throw after acquire() but before
-    # the task exists — release() is only wired to the task's done_callback,
-    # so an error here leaks a slot permanently (3 leaks = every later request
-    # blocks forever). Release on the failure path.
+    run = None
     try:
+        result = await db.execute(select(AutomationScript).where(AutomationScript.script_id == script_id))
+        script = result.scalar_one_or_none()
+        if not script:
+            raise HTTPException(status_code=404, detail="Script not found")
+        # The route has no project_id; derive it from the script before authorizing.
+        project = await authorize_project(str(script.project_id), db, current_user)
+
+        # commit()/resolve_project_fs_path can throw after acquire() but before
+        # the task exists — release() is only wired to the task's done_callback,
+        # so an error here leaks a slot permanently (3 leaks = every later request
+        # blocks forever). Release on the failure path.
         run = ScriptRun(
             script_id=script.script_id,
             triggered_by=current_user.user_id,
@@ -127,6 +130,24 @@ async def run_script(
         from api.paths import resolve_project_fs_path
         project_fs = await resolve_project_fs_path(str(script.project_id), db)
     except BaseException:
+        # run may not exist yet (404 / authorize failure) — only mark failed
+        # when a row was committed; a leftover pending row would block
+        # project deletion forever (PROJECT_HAS_RUNNING_WORK).
+        if run is not None:
+            # run_id is captured BEFORE the rollback: rollback expires every
+            # ORM instance, and touching their attributes afterwards raises
+            # MissingGreenlet under the async driver.
+            run_id = str(run.run_id)
+            try:
+                await db.rollback()
+                run.status = "failed"
+                run.stderr_log = "Failed to resolve the project workspace"
+                run.exit_code = -1
+                run.completed_at = datetime.now(timezone.utc)
+                await db.commit()
+            except Exception:
+                # Best-effort only — never mask the original error.
+                logging.getLogger("agents_universe.scripts").exception("Could not mark script run %s as failed", run_id)
         sem.release()
         raise
 

@@ -34,6 +34,17 @@ _MAX_IMAGE_BYTES = 7_000_000
 # on images and on api_request/web_fetch responses.
 _MAX_TEXT_CHARS = 1_000_000
 
+# MIME type → media-filename extension. Splitting "image/svg+xml" on "/"
+# would yield "svg+xml", whose '+' fails the media filename whitelist and
+# the saved image 404s forever; unknown types fall back to png.
+_MIME_EXT = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/svg+xml": "svg",
+}
+
 from .base import Tool, ToolContext
 from ._mcp_catalog import load_mcp_servers, sanitize_slug
 
@@ -314,30 +325,34 @@ class McpServerSession:
     async def _connect_sse(self, url: str) -> None:
         from mcp.client.sse import sse_client
         from mcp import ClientSession
+        import httpx2
+        from mcp.shared._httpx_utils import MCP_DEFAULT_TIMEOUT, MCP_DEFAULT_SSE_READ_TIMEOUT
 
         self._transport_used = "sse"
         # same redirect policy as streamable_http — pre-validate the
-        # chain, then connect without auto-following. Use the returned
-        # (cross-origin-stripped) headers, not self._headers.
+        # chain, then connect without auto-following (the SDK's default
+        # client follows redirects and would forward credentials to any
+        # new origin). Use the returned (cross-origin-stripped) headers.
         url, connect_headers = await self._resolve_final_url(url)
-        # sse_client uses create_mcp_http_client internally (correct timeouts,
-        # follow_redirects).  When ssl_verify is disabled, inject a custom
-        # factory so the same setting applies to SSE connections.
-        kwargs: dict[str, Any] = {"headers": connect_headers}
-        if not self._ssl_verify:
-            import httpx2
-            from mcp.shared._httpx_utils import MCP_DEFAULT_TIMEOUT, MCP_DEFAULT_SSE_READ_TIMEOUT
+        # sse_client calls the factory with headers/auth/timeout keywords —
+        # accept (and honor) all three. verify/ssl_verify applies on every
+        # path, not only when verification is disabled.
+        def _factory(
+            headers: dict[str, str] | None = None,
+            timeout: httpx2.Timeout | None = None,
+            auth: httpx2.Auth | None = None,
+        ) -> httpx2.AsyncClient:
+            # SDK 总会塞进自己的 5s 连接超时——慢握手服务器会被掐断，一律用
+            # 显式超时（与 streamable_http 路径一致）。
+            return httpx2.AsyncClient(
+                headers=headers or connect_headers,
+                follow_redirects=False,
+                timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+                auth=auth,
+                verify=self._ssl_verify,
+            )
 
-            def _factory() -> httpx2.AsyncClient:
-                return httpx2.AsyncClient(
-                    headers=connect_headers,
-                    follow_redirects=False,
-                    timeout=httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
-                    verify=False,
-                )
-            kwargs["httpx_client_factory"] = _factory
-
-        async with sse_client(url, **kwargs) as (read, write):
+        async with sse_client(url, headers=connect_headers, httpx_client_factory=_factory) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 self._session = session
@@ -630,7 +645,9 @@ class McpProxyTool(Tool):
         """Ask the user to allow/deny the tool call. Returns True if allowed."""
         session = getattr(context, "session", None)
         if session is None:
-            return True  # No session (e.g. test) -- allow by default.
+            # Fail closed: with no interactive session there is nobody to ask,
+            # and a destructive MCP call must not proceed on a silent default.
+            return False
 
         prompt_id = str(uuid.uuid4())
         # Build a short summary of params for the prompt.
@@ -705,7 +722,10 @@ class McpProxyTool(Tool):
         try:
             data = getattr(block, "data", "")
             mime_type = getattr(block, "mime_type", "image/png")
-            ext = mime_type.split("/")[-1].split(";")[0] or "png"
+            # Explicit MIME → extension map: splitting "image/svg+xml" on "/"
+            # yields "svg+xml", whose '+' fails the media filename whitelist
+            # and the saved image 404s forever. Unknown types fall back to png.
+            ext = _MIME_EXT.get(mime_type.split(";")[0].strip().lower(), "png")
 
             # Byte-level cap BEFORE decoding: a huge or malicious image block
             # must not exhaust memory or project disk (mirrors the 5MB cap in

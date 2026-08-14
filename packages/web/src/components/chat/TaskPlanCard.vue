@@ -16,7 +16,7 @@
         :class="'task-plan-' + task.status"
       >
         <div class="task-plan-item-header">
-          <span class="task-plan-status-icon" :class="'task-status-' + task.status">{{ statusIcon(task.status) }}</span>
+          <span class="task-status-icon" :class="'status-' + task.status" />
           <span class="task-plan-item-title">{{ task.title }}</span>
           <span v-if="task.modelTier" class="task-plan-tier">{{ task.modelTier }}</span>
         </div>
@@ -80,16 +80,5 @@ function waitingFor(task: AgentTask): string {
     .map(depId => props.tasks.find(t => t.id === depId)?.title)
     .filter(Boolean)
   return titles.join(', ')
-}
-
-function statusIcon(status: AgentTask['status']): string {
-  switch (status) {
-    case 'pending': return '○'
-    case 'running': return '⟳'
-    case 'completed': return '✓'
-    case 'failed': return '✗'
-    case 'skipped': return '⏭'
-    default: return '○'
-  }
 }
 </script>

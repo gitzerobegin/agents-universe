@@ -110,6 +110,8 @@ export interface Message {
   modelTier?: string
   modelName?: string
   isError?: boolean
+  /** Partial assistant output cut short by an in-flight user injection. */
+  interrupted?: boolean
   timestamp: number
 }
 
@@ -168,6 +170,7 @@ export interface DbMessage {
   }>
   images?: ImageRecord[] | null
   attachments?: AttachmentRecord[] | null
+  interrupted?: boolean
   created_at: string
 }
 

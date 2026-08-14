@@ -14,6 +14,28 @@ class SessionEvent:
     data: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class UserInputEntry:
+    """A user message queued for in-flight injection at the next step boundary.
+
+    The API handler creates one per message received while the agent is
+    running, pre-generating ``message_id`` (which doubles as the future DB
+    row's primary key). The agent consumes it at a step boundary; the handler
+    persists it via the ``user_message_injected`` event and resolves
+    ``persisted`` so the agent can continue only once the message is durably
+    stored.
+    """
+
+    message_id: str
+    content: str
+    attachments: list[dict]
+    agent_id: str | None = None
+    config_id: str | None = None
+    attachment_records: list[dict] | None = None
+    persisted: asyncio.Future[bool] | None = None
+    consumed: bool = False
+
+
 class ConversationSession:
     """Tracks state for one conversation turn (or agentic loop run)."""
 
@@ -36,6 +58,9 @@ class ConversationSession:
         self.abort_event = asyncio.Event()
         self._current_message_id: str = str(uuid.uuid4())
         self._pending_prompts: dict[str, asyncio.Future[str]] = {}
+        self._user_input_queue: asyncio.Queue[UserInputEntry] = asyncio.Queue(maxsize=20)
+        # message_id → entry, kept in sync with the queue for O(1) resolution
+        self._pending_input_by_id: dict[str, UserInputEntry] = {}
 
         # Live streaming snapshot for WS reconnect sync.
         # Updated by forward_events; read by the WS handler when a new
@@ -118,8 +143,18 @@ class ConversationSession:
         # forward_events() can exit cleanly. The stream content is kept: the
         # final stream_end tells the handler to persist the assistant message
         # and the stream_delta events carry its text — dropping either would
-        # silently lose the whole reply from history. Other event types
-        # (progress/tool updates) are dropped; they are UI-only.
+        # silently lose the whole reply from history. Terminal task events
+        # (task_completed/task_failed/task_skipped) are kept too: they are the
+        # only source of a task row's final status, and dropping them would
+        # leave the row at pending/running for the handler's stale-task
+        # reconcile to mark failed. user_message_injected is the ONLY writer of
+        # an injected user message's DB row (the handler consumes the input and
+        # waits for this event to persist it) — dropping it would erase the
+        # user's words from history and the LLM context. image_output/
+        # file_output are kept as well: the handler accumulates them into its
+        # buffers and persists them at stream_end, so dropping them loses the
+        # reply's attachments. Other event types (progress/tool updates) are
+        # dropped; they are UI-only.
         if self._event_queue.full():
             kept: list[SessionEvent] = []
             while not self._event_queue.empty():
@@ -127,7 +162,16 @@ class ConversationSession:
                     ev = self._event_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-                if ev is not None and ev.type in ("stream_delta", "stream_end"):
+                if ev is not None and ev.type in (
+                    "stream_delta",
+                    "stream_end",
+                    "task_completed",
+                    "task_failed",
+                    "task_skipped",
+                    "user_message_injected",
+                    "image_output",
+                    "file_output",
+                ):
                     kept.append(ev)
             # Leave one slot for the sentinel below so forward_events() can
             # still exit; the kept tail preserves the message text (newest
@@ -223,14 +267,27 @@ class ConversationSession:
             event_data["save_to_user_tokens"] = True
 
         await self.emit("user_selection_required", **event_data)
+        # Also wake on abort: once the session is aborted the UI has closed
+        # this prompt's path (emit can even fail with a full queue) and the
+        # tool would otherwise block the full 300 s timeout on a prompt
+        # nobody can ever answer.
+        abort_waiter = asyncio.create_task(self.abort_event.wait())
         try:
-            return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
-        except asyncio.TimeoutError:
+            done, _ = await asyncio.wait(
+                {asyncio.shield(fut), abort_waiter},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            abort_waiter.cancel()
+            self._pending_prompts.pop(prompt_id, None)
+        if not done:
             raise RuntimeError(
                 f"User selection timed out after {timeout:.0f} s for field '{field_key}'"
             )
-        finally:
-            self._pending_prompts.pop(prompt_id, None)
+        if abort_waiter in done:
+            raise RuntimeError("Session aborted while waiting for user input")
+        return fut.result()
 
     def resolve_user_selection(self, prompt_id: str, value: str) -> bool:
         """Resolve a pending user_confirm Future. Returns True if found.
@@ -263,3 +320,52 @@ class ConversationSession:
 
     def abort(self) -> None:
         self.abort_event.set()
+
+    # --- In-flight user input injection ------------------------------------
+
+    def enqueue_user_input(self, entry: UserInputEntry) -> bool:
+        """Queue a user message for the agent to consume at its next step
+        boundary. Returns False when the queue is full."""
+        try:
+            self._user_input_queue.put_nowait(entry)
+            self._pending_input_by_id[entry.message_id] = entry
+            return True
+        except asyncio.QueueFull:
+            return False
+
+    def dequeue_user_input(self) -> UserInputEntry | None:
+        """Pop the next pending user message without blocking — the agent
+        polls at step boundaries, never blocks the main loop on this.
+
+        The entry stays registered by message_id so the handler can still
+        resolve its persistence Future after the agent consumed it (the
+        user_message_injected event is processed asynchronously).
+        """
+        try:
+            return self._user_input_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+
+    def has_pending_user_input(self) -> bool:
+        return not self._user_input_queue.empty()
+
+    def resolve_input_persisted(
+        self,
+        message_id: str,
+        ok: bool,
+        attachment_records: list[dict] | None = None,
+    ) -> None:
+        """Resolve the persistence Future for an injected message.
+
+        Called by the WS handler after the message was written to the DB (or
+        rejected). ``attachment_records`` carries the prepared attachment
+        records (inline_text/image_data) the agent needs to build the LLM
+        user content.
+        """
+        entry = self._pending_input_by_id.pop(message_id, None)
+        if entry is not None:
+            if attachment_records is not None:
+                entry.attachment_records = attachment_records
+            if entry.persisted is not None and not entry.persisted.done():
+                entry.persisted.set_result(ok)
+

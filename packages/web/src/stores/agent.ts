@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { agentsApi } from '@/api/agents'
 import { modelConfigsApi } from '@/api/modelConfigs'
+import { closeAllConnections } from '@/composables/useWebSocket'
 import { useConversationStore } from '@/stores/conversation'
 import type { AgentInfo, ModelConfig } from '@/types'
 
@@ -23,14 +24,19 @@ export const useAgentStore = defineStore('agent', () => {
   function setCurrentAgent(agent: AgentInfo) {
     const changed = currentAgent.value?.slug !== agent.slug
     currentAgent.value = agent
-    localStorage.setItem(STORAGE_KEY, agent.slug)
+    try {
+      localStorage.setItem(STORAGE_KEY, agent.slug)
+    } catch { /* storage unavailable — selection survives in memory only */ }
     if (changed) {
       // Conversations are bound to (project, agent). Switching agents while
       // away from the chat page (or mid-stream) must not leave the previous
       // agent's conversation active — otherwise returning to the chat page
-      // shows the old agent's messages with no trigger to reload. ChatPage's
-      // agentSlug watcher then picks up (close connections + load latest)
-      // when mounted; reset() here covers every other path.
+      // shows the old agent's messages with no trigger to reload. Close the
+      // live WS connections AND clear the runtimes here (every route, not
+      // just ChatPage's mounted watcher): an open socket would otherwise keep
+      // rebuilding the reset runtime from streamed events — messages pile up
+      // in a conversation nobody is viewing while the agent runs unseen.
+      closeAllConnections()
       useConversationStore().reset()
     }
   }
@@ -41,11 +47,13 @@ export const useAgentStore = defineStore('agent', () => {
 
   function setSelectedConfigId(configId: string | null) {
     selectedConfigId.value = configId
-    if (configId) {
-      localStorage.setItem(STORAGE_KEY_CONFIG_ID, configId)
-    } else {
-      localStorage.removeItem(STORAGE_KEY_CONFIG_ID)
-    }
+    try {
+      if (configId) {
+        localStorage.setItem(STORAGE_KEY_CONFIG_ID, configId)
+      } else {
+        localStorage.removeItem(STORAGE_KEY_CONFIG_ID)
+      }
+    } catch { /* storage unavailable — selection survives in memory only */ }
   }
 
   // Monotonic guard: a slow response for an older scope must not overwrite the
@@ -63,7 +71,10 @@ export const useAgentStore = defineStore('agent', () => {
       currentAgent.value = null
     }
     if (agents.value.length > 0 && !currentAgent.value) {
-      const savedSlug = localStorage.getItem(STORAGE_KEY)
+      // Storage can throw (Safari private mode, disabled storage) — the saved
+      // selection is a convenience, never something worth breaking the load.
+      let savedSlug: string | null = null
+      try { savedSlug = localStorage.getItem(STORAGE_KEY) } catch { /* storage unavailable — fall back to the first agent */ }
       const saved = savedSlug
         ? agents.value.find(a => a.slug === savedSlug && !a.project_id) ?? agents.value.find(a => a.slug === savedSlug)
         : null
@@ -110,12 +121,13 @@ export const useAgentStore = defineStore('agent', () => {
     modelConfigsError.value = null
     try {
       modelConfigs.value = await agentsApi.getModelConfigs()
-      const savedConfigId = localStorage.getItem(STORAGE_KEY_CONFIG_ID)
+      let savedConfigId: string | null = null
+      try { savedConfigId = localStorage.getItem(STORAGE_KEY_CONFIG_ID) } catch { /* storage unavailable — no saved selection */ }
       if (savedConfigId && modelConfigs.value.some(c => c.config_id === savedConfigId)) {
         selectedConfigId.value = savedConfigId
       } else if (savedConfigId) {
         // The saved model config no longer exists; clear the stale cache entry.
-        localStorage.removeItem(STORAGE_KEY_CONFIG_ID)
+        try { localStorage.removeItem(STORAGE_KEY_CONFIG_ID) } catch { /* storage unavailable — stale entry stays */ }
       }
     } catch (e) {
       modelConfigsError.value = e instanceof Error ? e.message : String(e)

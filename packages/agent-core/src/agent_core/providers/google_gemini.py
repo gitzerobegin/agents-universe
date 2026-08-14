@@ -233,7 +233,19 @@ class GoogleGeminiProvider(LLMProvider):
         msg = Message(role="assistant", content="".join(text_parts), tool_calls=tool_calls or None)
         usage = response.usage_metadata
         raw_stop = str(candidate.finish_reason)
-        normalized = StopReason.TOOL_USE if tool_calls else StopReason.END_TURN
+        # finish_reason may be MAX_TOKENS (output limit hit) or SAFETY/
+        # RECITATION (content blocked) — masking it as a normal END_TURN
+        # would end the turn silently: no truncation warning, no refusal
+        # signal, the UI never learns the reply was cut off.
+        fr_name = str(getattr(candidate.finish_reason, "name", ""))
+        if tool_calls:
+            normalized = StopReason.TOOL_USE
+        elif fr_name == "MAX_TOKENS":
+            normalized = StopReason.MAX_TOKENS
+        elif fr_name in ("SAFETY", "RECITATION"):
+            normalized = StopReason.REFUSAL
+        else:
+            normalized = StopReason.END_TURN
         return CompletionResult(
             message=msg,
             usage={
@@ -267,6 +279,11 @@ class GoogleGeminiProvider(LLMProvider):
         tool_call_index = 0
         has_tool_calls = False
         last_usage = None
+        # Gemini streams a terminal chunk whose finish_reason reports why the
+        # generation ended (MAX_TOKENS on the output limit, SAFETY/RECITATION
+        # on a content block) — without it every cut-off reply would read as
+        # a normal end of turn.
+        last_finish_reason = None
         # Argument-key fingerprint per call index: nameless continuation
         # chunks are matched to the call they continue via key overlap
         # (see _continuation_target_index) instead of assuming the most
@@ -276,12 +293,14 @@ class GoogleGeminiProvider(LLMProvider):
             if not chunk.candidates:
                 continue
             candidate = chunk.candidates[0]
+            finish_reason = getattr(candidate, "finish_reason", None)
+            if finish_reason is not None:
+                last_finish_reason = finish_reason
             for part in candidate.content.parts:
                 if hasattr(part, "text") and part.text:
                     yield StreamChunk(delta=part.text)
                 elif hasattr(part, "function_call") and part.function_call:
                     fc = part.function_call
-                    has_tool_calls = True
                     name = (fc.name or "").strip()
                     args_json = json.dumps(dict(fc.args)) if fc.args else ""
                     if name:
@@ -295,6 +314,12 @@ class GoogleGeminiProvider(LLMProvider):
                                 "function": {"name": name, "arguments": args_json},
                             },
                         )
+                        # has_tool_calls must be set only when a delta was
+                        # actually emitted — a nameless function_call part at
+                        # index 0 (skipped below) is dropped as unparseable
+                        # and must not report finish_reason="tool_calls" with
+                        # nothing to consume.
+                        has_tool_calls = True
                         tool_call_index += 1
                     elif tool_call_index > 0:
                         # Continuation chunk: Gemini splits large arguments
@@ -324,7 +349,15 @@ class GoogleGeminiProvider(LLMProvider):
         if has_tool_calls:
             yield StreamChunk(finish_reason="tool_calls", stop_reason=StopReason.TOOL_USE, usage=usage_dict)
         else:
-            yield StreamChunk(finish_reason="stop", stop_reason=StopReason.END_TURN, usage=usage_dict)
+            # Surface the terminal chunk's finish_reason so the loop can warn
+            # about truncation / refusal instead of ending the turn silently.
+            fr_name = str(getattr(last_finish_reason, "name", ""))
+            if fr_name == "MAX_TOKENS":
+                yield StreamChunk(finish_reason="max_tokens", stop_reason=StopReason.MAX_TOKENS, usage=usage_dict)
+            elif fr_name in ("SAFETY", "RECITATION"):
+                yield StreamChunk(finish_reason="refusal", stop_reason=StopReason.REFUSAL, usage=usage_dict)
+            else:
+                yield StreamChunk(finish_reason="stop", stop_reason=StopReason.END_TURN, usage=usage_dict)
 
     async def embed(self, text: str) -> list[float]:
         self._ensure_configured()

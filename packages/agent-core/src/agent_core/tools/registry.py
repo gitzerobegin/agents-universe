@@ -7,6 +7,7 @@ from __future__ import annotations
 from .base import Tool, ToolContext
 
 # Core tools — always available
+from .deliver_file import DeliverFileTool
 from .filesystem import FilesystemTool
 from .knowledge_rw import KnowledgeRWTool
 from .memory_rw import MemoryRWTool
@@ -23,6 +24,7 @@ _CORE_TOOLS: list[type[Tool]] = [
     PlannerTool,
     SqlQueryTool,
     ShellTool,
+    DeliverFileTool,
 ]
 
 # Optional tools — imported lazily to avoid breaking on missing packages

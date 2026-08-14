@@ -76,25 +76,34 @@ def ensure_http_client(context: ToolContext, target_url: str = "") -> httpx.Asyn
 
     ssl_verify = context.ssl_verify
 
+    # Lazy resources live on the SHARED context (copy_for_task's owner
+    # reference): a task clone must reuse the session's client, or every
+    # parallel task opens its own connection pool that cleanup() never sees.
+    owner = getattr(context, "_shared", None) or context
+
     if bypass:
-        if context.http_client_no_proxy is not None:
-            return context.http_client_no_proxy
-        context.http_client_no_proxy = httpx.AsyncClient(
+        if owner.http_client_no_proxy is not None:
+            context.http_client_no_proxy = owner.http_client_no_proxy
+            return owner.http_client_no_proxy
+        owner.http_client_no_proxy = httpx.AsyncClient(
             verify=ssl_verify,
             timeout=_DEFAULT_TIMEOUT,
             trust_env=False,
             max_redirects=0,
         )
-        return context.http_client_no_proxy
+        context.http_client_no_proxy = owner.http_client_no_proxy
+        return owner.http_client_no_proxy
 
-    if context.http_client is not None:
-        return context.http_client
+    if owner.http_client is not None:
+        context.http_client = owner.http_client
+        return owner.http_client
 
     proxy = context.cfg("HTTPS_PROXY") or os.environ.get("https_proxy")
-    context.http_client = httpx.AsyncClient(
+    owner.http_client = httpx.AsyncClient(
         verify=ssl_verify,
         timeout=_DEFAULT_TIMEOUT,
         proxy=proxy,
         max_redirects=0,
     )
-    return context.http_client
+    context.http_client = owner.http_client
+    return owner.http_client

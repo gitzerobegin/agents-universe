@@ -300,3 +300,12 @@ async def test_load_history_rehydration_turn_cap(db, make_project):
         1 for m in history if isinstance(m.content, list) and any(p["type"] == "image" for p in m.content)
     )
     assert image_turns == _REHYDRATE_IMAGE_TURNS
+    # The vision budget must land on the NEWEST turns — the OLDEST turn
+    # (附件 0) degrades to a text ref while the last _REHYDRATE_IMAGE_TURNS
+    # turns hydrate.
+    oldest = history[0]
+    assert isinstance(oldest.content, list)
+    assert not any(p["type"] == "image" for p in oldest.content)
+    newest = history[-1]
+    assert isinstance(newest.content, list)
+    assert any(p["type"] == "image" for p in newest.content)

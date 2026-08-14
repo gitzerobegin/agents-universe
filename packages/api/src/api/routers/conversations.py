@@ -6,7 +6,7 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.database import get_db
@@ -62,6 +62,7 @@ def serialize_message(m: DbMessage) -> dict:
         "tool_calls": tool_calls,
         "images": refs and refs.get("images") or None,
         "attachments": refs and refs.get("attachments") or None,
+        "interrupted": bool(refs and refs.get("interrupted")),
         "sequence_num": m.sequence_num,
         "created_at": m.created_at.isoformat(),
     }
@@ -105,7 +106,14 @@ async def get_latest_conversation(
     conv = result.scalar_one_or_none()
     if not conv:
         return None
-    return {"conversation_id": str(conv.conversation_id)}
+    # Token figures ride along so a page reload restores the ContextMeter
+    # immediately — the client has no other cheap source (token_update
+    # events only fire while a run is active).
+    return {
+        "conversation_id": str(conv.conversation_id),
+        "tokens_used": conv.tokens_used,
+        "token_budget": conv.token_budget,
+    }
 
 
 @router.get("/projects/{project_id}/conversations")
@@ -228,8 +236,27 @@ async def delete_conversation(
     # policy as the compress endpoint.
     if ws_manager.is_turn_active(conversation_id):
         raise HTTPException(status_code=409, detail="Agent 正在运行，请等待完成后再删除。")
-    conversation.status = "deleted"
-    await db.flush()
+    # Guarded update — the is_turn_active check is advisory: a turn can claim
+    # the conversation between that check and this UPDATE. Only a
+    # status='active' row may be soft-deleted; if a turn re-activated it
+    # meanwhile, rowcount stays 0 and the delete refuses instead of racing
+    # the running turn.
+    result = await db.execute(
+        update(Conversation)
+        .where(
+            Conversation.conversation_id == conversation_id,
+            Conversation.status == "active",
+        )
+        .values(status="deleted")
+    )
+    if result.rowcount == 0:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Agent 正在运行，请等待完成后再删除。")
+    # Commit before the (slow) media rmtree: a turn claimed while the status
+    # change was still uncommitted would see status='active', run a full turn,
+    # and its reply would land in a conversation deleted moments later —
+    # visible to nobody but the tokens were spent.
+    await db.commit()
     # Best-effort disk cleanup: uploads and generated images for this
     # conversation live under {PROJECTS_ROOT}/{slug}/.tmp/media/{id}/ and were
     # never reclaimed on delete — soft-deleted conversations' media (privacy
@@ -247,6 +274,15 @@ async def delete_conversation(
     except Exception:
         # The conversation delete itself must never fail because disk
         # cleanup failed — media is best-effort only.
+        pass
+    # In-memory upload store too: the is_turn_active guard above guarantees no
+    # turn is consuming these bytes, so they are dead weight on the global
+    # upload quota until the TTL sweep — and privacy data of a deleted
+    # conversation should not linger in memory at all.
+    try:
+        from api.routers.media import drop_uploads
+        drop_uploads(conversation_id)
+    except Exception:
         pass
     return {"ok": True}
 
@@ -310,11 +346,33 @@ async def list_tasks(
     db: AsyncSession = Depends(get_db),
     conversation: Conversation = Depends(authorize_conversation),
 ):
-    result = await db.execute(
-        select(AgentTask)
-        .where(AgentTask.conversation_id == conversation_id)
-        .order_by(AgentTask.sequence_num)
+    # 只返回最新一次 plan 的任务。多次 plan_task 时旧 plan 的行会累积在
+    # agent_tasks 里（无 plan 版本列），task_plan_created 事件按 sequence
+    # 单调递增，取最后一条解析出任务 id 即可区分新旧 plan。无事件或载荷
+    # 损坏（如 _bounded_json 截断后的最小信封）时回退返回全部行。
+    latest = await db.execute(
+        select(TaskEvent)
+        .where(
+            TaskEvent.conversation_id == conversation_id,
+            TaskEvent.event_type == "task_plan_created",
+        )
+        .order_by(TaskEvent.sequence.desc())
+        .limit(1)
     )
+    evt = latest.scalar_one_or_none()
+    task_ids: list[str] | None = None
+    if evt is not None:
+        plan_tasks = _safe_payload(evt.payload).get("tasks")
+        if isinstance(plan_tasks, list):
+            task_ids = [
+                str(t.get("id"))
+                for t in plan_tasks
+                if isinstance(t, dict) and t.get("id")
+            ]
+    query = select(AgentTask).where(AgentTask.conversation_id == conversation_id)
+    if task_ids:
+        query = query.where(AgentTask.task_id.in_(task_ids))
+    result = await db.execute(query.order_by(AgentTask.sequence_num))
     tasks = result.scalars().all()
     return [
         {

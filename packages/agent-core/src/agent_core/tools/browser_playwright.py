@@ -47,18 +47,18 @@ class BrowserPlaywrightTool(Tool):
     name = "browser_playwright"
     prompt_hint = (
         "Use when you must interact with a live page — JS-heavy sites, clicks, form "
-        "fills, screenshots. For plain text retrieval prefer web_fetch; it is cheaper."
+        "fills, screenshots, file downloads. For plain text retrieval prefer web_fetch; it is cheaper."
     )
     description = (
         "Control a headless Chromium browser. Supports navigation, clicks, form fills, "
-        "screenshots, and JavaScript evaluation."
+        "screenshots, file downloads, and JavaScript evaluation."
     )
     parameters = {
         "type": "object",
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["goto", "click", "fill", "screenshot", "wait_for_selector", "evaluate", "get_text"],
+                "enum": ["goto", "click", "fill", "screenshot", "wait_for_selector", "evaluate", "get_text", "download"],
                 "description": "Browser operation to perform",
             },
             "url": {"type": "string", "description": "URL for goto operation"},
@@ -74,6 +74,11 @@ class BrowserPlaywrightTool(Tool):
     async def execute(self, params: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         operation = params["operation"]
 
+        # The page is a session-scoped resource (like the browser): read and
+        # write it through the shared context so a task clone reuses the
+        # session's page and cleanup() can close it.
+        owner = getattr(context, "_shared", None) or context
+
         # Initialize browser lazily, sharing the session lifecycle with other tools.
         try:
             browser = await context.ensure_browser()
@@ -82,7 +87,7 @@ class BrowserPlaywrightTool(Tool):
             return {"error": f"Failed to start browser ({type(e).__name__}): {msg}. Run: playwright install chromium"}
 
         # Get or create a page; recreate if previous page was closed or crashed
-        page = getattr(context, "_browser_page", None)
+        page = getattr(owner, "_browser_page", None)
         if page is not None:
             try:
                 await page.title()
@@ -92,12 +97,12 @@ class BrowserPlaywrightTool(Tool):
                 except Exception:
                     pass
                 page = None
-                context._browser_page = None
+                owner._browser_page = None
 
         if page is None:
             ignore_https = not getattr(context, "browser_ssl_verify", True)
             page = await browser.new_page(ignore_https_errors=ignore_https)
-            context._browser_page = page
+            owner._browser_page = page
             # SSRF interception is registered ONCE and stays for the
             # page's lifetime. It was first registered inside `goto` and unrouted
             # in finally — a later click (link navigation), form submit, or
@@ -176,7 +181,7 @@ class BrowserPlaywrightTool(Tool):
                             await page.close()
                         except Exception:
                             pass
-                        context._browser_page = None
+                        owner._browser_page = None
                         return {"error": f"URL blocked by SSRF protection: {e}"}
                 finally:
                     page.remove_listener("requestfailed", _on_request_failed)
@@ -244,10 +249,46 @@ class BrowserPlaywrightTool(Tool):
                 text = await page.inner_text(selector)
                 return {"text": text[:5000]}
 
+            elif operation == "download":
+                selector = params.get("selector", "")
+                if not selector:
+                    return {"error": "download requires a 'selector' for the element that triggers the download"}
+                timeout = _clamp_timeout(params.get("timeout", 30000))
+                media_path = Path(context.conversation_media_dir)
+                media_path.mkdir(parents=True, exist_ok=True)
+                try:
+                    async with page.expect_download(timeout=timeout) as download_info:
+                        await page.click(selector, timeout=timeout)
+                    download = await download_info.value
+                except Exception as e:
+                    return {"error": f"Download not captured: {e}"}
+                suggested = download.suggested_filename
+                suffix = sanitize_suffix(suggested)
+                dest = media_path / f"download_{uuid.uuid4().hex[:8]}{suffix}"
+                try:
+                    await download.save_as(str(dest))
+                except Exception as e:
+                    return {"error": f"Failed to save downloaded file: {e}"}
+                rel = f"/api/media/{context.project_id}/{context.conversation_id}/{dest.name}"
+                file_size = dest.stat().st_size
+                return {
+                    "success": True,
+                    "filename": suggested,
+                    "url": rel,
+                    "path": str(dest),
+                    "files": [{
+                        "id": dest.stem,
+                        "url": rel,
+                        "name": suggested[:255],
+                        "media_type": media_type_for(suggested),
+                        "size": file_size,
+                    }],
+                }
+
         except Exception as e:
             # If page crashed, clear reference so next call creates a fresh one
             if "Target closed" in str(e) or "crashed" in str(e).lower():
-                context._browser_page = None
+                owner._browser_page = None
             return {"error": str(e)}
 
         return {"error": f"Unknown operation: {operation}"}

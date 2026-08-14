@@ -104,7 +104,16 @@ async def index_directory(
     # Collect all parsed file data first for batch processing
     parsed_files: list[dict] = []
 
+    # A symlink inside the knowledge dir may point outside it (git clone or
+    # user file system) — resolve() follows links, so the containment check
+    # must run on the RESOLVED path or an external .md gets indexed with its
+    # full content (same rule as loader.py).
+    base_resolved = directory.resolve()
     for md_path in sorted(directory.rglob("*.md")):
+        try:
+            md_path.resolve().relative_to(base_resolved)
+        except (OSError, ValueError):
+            continue
         # The dot-check must look at the path RELATIVE to the knowledge dir —
         # md_path.parts is absolute, so any dot-prefixed ancestor of the
         # deployment path silently skipped every file (loader.py applies the
@@ -118,7 +127,9 @@ async def index_directory(
 
         stats["scanned"] += 1
         try:
-            content = md_path.read_text(encoding="utf-8")
+            # A UTF-8 BOM (VS Code/记事本 saves) would stick to the first
+            # frontmatter key (\ufefftitle) and break metadata parsing.
+            content = md_path.read_text(encoding="utf-8").lstrip("\ufeff")
             post = frontmatter.loads(content)
             meta = post.metadata
             body = post.content
@@ -445,7 +456,11 @@ async def reindex_one(
 
     parts = path.parts
     try:
-        k_idx = next(i for i, p in enumerate(parts) if p == "knowledge")
+        # The knowledge root is the LAST "knowledge" directory segment on the
+        # path — taking the first one mis-derives the slug when the deployment
+        # path itself contains a "knowledge" dir (e.g. /app/knowledge/{slug}/
+        # knowledge/foo.md would produce "{slug}/knowledge/foo").
+        k_idx = next(i for i in range(len(parts) - 1, -1, -1) if parts[i] == "knowledge")
         slug = "/".join(parts[k_idx + 1:]).replace("\\", "/").removesuffix(".md")
     except StopIteration:
         slug = path.stem

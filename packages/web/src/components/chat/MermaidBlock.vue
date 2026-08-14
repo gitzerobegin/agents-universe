@@ -24,6 +24,14 @@
   </Teleport>
 </template>
 
+<script>
+// mermaid.render's id must be unique across the whole document. A counter
+// inside <script setup> is per-instance: two diagrams mounted in the same
+// millisecond would collide on the same id and clobber each other's
+// temporary container (the error-path cleanup uses getElementById).
+let mermaidRenderSeq = 0
+</script>
+
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 
@@ -65,7 +73,7 @@ async function render() {
 
   renderCounter++
   const run = renderCounter
-  const id = `mermaid-${Date.now()}-${renderCounter}`
+  const id = `mermaid-${Date.now()}-${++mermaidRenderSeq}`
 
   try {
     const { default: mermaid } = await import('mermaid')

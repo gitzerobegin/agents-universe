@@ -363,6 +363,155 @@ async def test_absolute_path_to_sibling_rejected(sibling_projects):
     assert "error" in result
 
 
+async def test_empty_assignment_path_prefix_rejected(sibling_projects):
+    """`x=; cat $x/etc/hostname` expands to an absolute path at runtime —
+    the empty assignment must not grant "assigned" status (the shell tool
+    has no python audit-hook fallback; validate_command is its only gate)."""
+    proj_a, _, _ = sibling_projects
+    result = await shell_module.ShellTool().execute(
+        {"command": "x=; cat $x/etc/hostname"}, make_context(project_fs_path=str(proj_a))
+    )
+    assert "error" in result
+
+
+async def test_nonempty_assignment_path_prefix_allowed(sibling_projects):
+    """A non-empty assignment still validates as a path prefix."""
+    proj_a, _, _ = sibling_projects
+    result = await shell_module.ShellTool().execute(
+        {"command": "x=local.txt; cat $x"}, make_context(project_fs_path=str(proj_a))
+    )
+    assert result.get("exit_code") == 0, result
+    assert "local-data" in result["stdout"]
+
+
+async def test_env_interpreter_escape_rejected(sibling_projects):
+    """`env sh -c 'cat /etc/passwd'` passed the allowlist (env is a listed
+    command) while its arguments — an interpreter + arbitrary payload —
+    were validated as plain data tokens, then executed for real. env was
+    removed from the allowlist: `FOO=bar cmd` covers assignment use."""
+    proj_a, _, _ = sibling_projects
+    for cmd in (
+        "env sh -c 'cat /etc/passwd'",
+        "env bash -c 'cat /etc/passwd'",
+        "env -i sh -c 'cat /etc/passwd'",
+    ):
+        result = await shell_module.ShellTool().execute(
+            {"command": cmd}, make_context(project_fs_path=str(proj_a))
+        )
+        assert "error" in result, cmd
+
+
+async def test_var_prefix_still_allowed(sibling_projects):
+    """VAR=value prefixes (the env replacement) keep working."""
+    proj_a, _, _ = sibling_projects
+    result = await shell_module.ShellTool().execute(
+        {"command": "X=hello; echo $X"}, make_context(project_fs_path=str(proj_a))
+    )
+    assert result.get("exit_code") == 0, result
+    assert "hello" in result["stdout"]
+
+
+async def test_git_config_executable_key_write_rejected(sibling_projects):
+    """`git config key value` WRITES .git/config — executable keys fire on
+    LATER commands (core.fsmonitor runs on every status, including the
+    git_repo tool's checks). The write path must reject them like `git -c`
+    does. Inert keys (user.name, core.autocrlf) and read forms stay fine."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    for cmd in (
+        "git config core.fsmonitor 'cat /etc/passwd'",
+        "git config alias.x '!cat /etc/passwd'",
+        "git config credential.helper '!/tmp/evil'",
+        "git config filter.pwn.clean 'cat /etc/passwd'",
+    ):
+        result = await tool.execute({"command": cmd}, ctx)
+        assert "error" in result, f"{cmd!r} must be rejected, got {result}"
+    # Inert keys keep working
+    for cmd in (
+        "git config user.name 'First Last'",
+        "git config core.autocrlf true",
+    ):
+        result = await tool.execute({"command": cmd}, ctx)
+        assert "error" not in result, f"{cmd!r} must be allowed, got {result}"
+
+
+async def test_git_c_executable_key_relative_script_rejected(sibling_projects):
+    """`git -c core.pager=./evil.sh log` — the value is a RELATIVE script
+    path git resolves and executes against the repo root (the ./script
+    escape via a git trigger). Executable keys only accept bare command
+    names; any value with a path separator or a leading dot is rejected."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    for cmd in (
+        "git -c core.pager=./evil.sh log",
+        "git -c core.fsmonitor=scripts/watch.sh status",
+        "git -c filter.pwn.clean=./clean.sh checkout .",
+        "git -c credential.helper=./hook.sh fetch",
+    ):
+        result = await tool.execute({"command": cmd}, ctx)
+        assert "error" in result, f"{cmd!r} must be rejected, got {result}"
+    # Bare command names (resolved via PATH, not the repo) keep working
+    for cmd in (
+        "git -c core.pager=less log",
+        "git -c core.autocrlf=true status",
+        "git -c remote.origin.url=https://github.com/a/b.git status",
+    ):
+        result = await tool.execute({"command": cmd}, ctx)
+        assert "error" not in result, f"{cmd!r} must be allowed, got {result}"
+
+
+async def test_git_c_diff_external_rejected(sibling_projects):
+    """diff.external / diff.<driver>.command|textconv run the value with the
+    diffed FILES as arguments — `git config diff.external sh` makes git
+    execute old/new files as shell scripts on every diff. The family is
+    rejected outright (even a bare interpreter name is unsafe); inert
+    diff.renames stays allowed."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    for cmd in (
+        "git -c diff.external=./evil.sh diff",
+        "git config diff.external sh",
+        "git -c diff.pwn.command=cat diff",
+        "git config diff.pwn.textconv ./x",
+    ):
+        result = await tool.execute({"command": cmd}, ctx)
+        assert "error" in result, f"{cmd!r} must be rejected, got {result}"
+    for cmd in (
+        "git -c diff.renames=true status",
+        "git config diff.color true",
+    ):
+        result = await tool.execute({"command": cmd}, ctx)
+        assert "error" not in result, f"{cmd!r} must be allowed, got {result}"
+
+
+async def test_execution_env_assignment_rejected(sibling_projects):
+    """VAR=value prefixes skip the path checks (assignment, not a path), but
+    variables that change how commands are RESOLVED/EXECUTED let a command's
+    arguments become the code that runs: PATH=. python executes ./python,
+    GIT_EXTERNAL_DIFF='cat /etc/passwd' runs on every diff, LD_PRELOAD loads
+    any shared object. Reject them by name regardless of value."""
+    proj_a, _, _ = sibling_projects
+    tool = shell_module.ShellTool()
+    ctx = make_context(project_fs_path=str(proj_a))
+    for cmd in (
+        "PATH=. python -c 'import os; os.chmod(\"python\", 0o755)'",
+        "GIT_EXTERNAL_DIFF='cat /etc/passwd' git diff",
+        "LD_PRELOAD=./evil.so ls",
+        "GIT_DIR=/etc git status",
+        "BASH_ENV=./evil.sh ls",
+    ):
+        result = await tool.execute({"command": cmd}, ctx)
+        assert "error" in result, f"{cmd!r} must be rejected, got {result}"
+    # Legitimate assignments keep working (GIT_AUTHOR_* is inert identity)
+    result = await tool.execute(
+        {"command": "GIT_AUTHOR_NAME='Agent U' git commit -m x"}, ctx
+    )
+    assert "error" not in result, result
+
+
 # -- regression: normal in-project commands keep working ---------------------
 
 
@@ -613,7 +762,7 @@ async def test_new_commands_pass_allowlist(sibling_projects):
     for cmd in ("which python", "sed --version", "awk --version", "cut --version",
                 "tr --version", "printf 'hi'", "touch newfile", "stat local.txt",
                 "date", "basename local.txt", "dirname sub", "whoami", "uname",
-                "env", "printenv PATH", "test -f local.txt"):
+                "printenv PATH", "test -f local.txt"):
         result = await tool.execute({"command": cmd}, ctx)
         # "error" key only appears on rejection; exit_code may be non-zero
         # (e.g. sed --version not installed) but that's not an allowlist block.
@@ -718,3 +867,74 @@ async def test_compound_with_find_parens_allows_full_pipeline(sibling_projects):
     )
     result = await tool.execute({"command": cmd}, ctx)
     assert "not in allowlist" not in result.get("error", ""), result
+
+
+def test_strip_env_prefix():
+    tool = shell_module.ShellTool()
+    assert tool._strip_env_prefix("npm run build") == "npm run build"
+    assert tool._strip_env_prefix("NODE_ENV=production npm run build") == "npm run build"
+    assert tool._strip_env_prefix("A=1 B=2 npx tsc") == "npx tsc"
+    # A word that merely LOOKS like an assignment must not be stripped
+    assert tool._strip_env_prefix("echo A=1") == "echo A=1"
+
+
+def test_inject_npm_cache_env_recognizes_env_prefix(tmp_path):
+    """FOO=bar npm ... must be recognized as an npm command even though the
+    first token is an assignment. The cache-dir injection itself is
+    Linux-only (win32 keeps the user's own npm cache)."""
+    import re
+    import sys
+
+    tool = shell_module.ShellTool()
+    stripped = tool._strip_env_prefix("NODE_ENV=production npm run build")
+    assert re.match(r"^(npm|npx)\b", stripped)
+    if sys.platform != "win32":
+        command = tool._inject_npm_cache_env("NODE_ENV=production npm run build", str(tmp_path))
+        assert command.startswith("npm_config_cache=")
+        assert command.endswith("NODE_ENV=production npm run build")
+
+
+def test_ensure_node_deps_matches_env_prefixed_npm(tmp_path, monkeypatch):
+    """_ensure_node_deps must treat VAR=value npm as an npm command (previously
+    skipped the deps check, letting installs run against an unwritable cache)."""
+    tool = shell_module.ShellTool()
+    # Force a package.json to exist so the early-return branches don't fire
+    (tmp_path / "package.json").write_text("{}")
+    ctx = SimpleNamespace(project_fs_path=str(tmp_path))
+    result = tool._ensure_node_deps("NODE_ENV=test npm install", str(tmp_path), ctx)
+    # Either it proceeds (returns a follow-up command) or decides nothing is
+    # needed — but it must NOT early-return None because the prefix hid npm.
+    # npm install always needs deps machinery when a package.json exists.
+    assert result is not None
+
+
+def test_description_commands_all_in_allowlist():
+    """description/prompt_hint 宣称可用的命令必须真的被 _ALLOWED_CMDS 接受——
+    allowlist 移除命令时描述漏改，会让 LLM 按描述调用然后被拒（env 被移出
+    allowlist 但描述仍列出的同类 bug）。"""
+    import re
+
+    def _listing_segment(text: str) -> str:
+        # The comma-separated command listing starts after its header colon
+        # ("Allowed:" / "Allowed commands:") and ends at './gradlew' — prose
+        # on either side (intro, path rules, git subcommands, ...) is not
+        # part of the claim.
+        start = text.find(":")
+        end = text.rfind("./gradlew")
+        if start == -1 or end == -1 or end <= start:
+            return ""
+        return text[start + 1 : end + len("./gradlew")]
+
+    tool = shell_module.ShellTool()
+    # "python3?" in the pattern yields "python3" — the description lists the
+    # bare name; normalize trailing digits so both sides match.
+    allowed_names = {
+        re.sub(r"\d+$", "", n)
+        for n in re.findall(r"[a-z][a-z0-9]*", shell_module._ALLOWED_CMDS.pattern)
+    }
+    allowed_names |= {"mvnw", "gradlew"}  # _WRAPPER_COMMAND
+    for text in (tool.description, tool.prompt_hint):
+        for name in re.findall(r"[a-z][a-z0-9]*", _listing_segment(text)):
+            assert name in allowed_names, (
+                f"description/prompt_hint lists {name!r} but _ALLOWED_CMDS does not allow it"
+            )

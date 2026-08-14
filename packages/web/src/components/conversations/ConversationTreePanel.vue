@@ -15,7 +15,7 @@
         :is-active="convStore.conversationId === conv.conversation_id"
         :is-expanded="expandedIds.has(conv.conversation_id)"
         :is-streaming="!!convStore.streamingIds[conv.conversation_id] || !!conv.is_running"
-        :tasks="taskCache.get(conv.conversation_id) ?? []"
+        :tasks="tasksFor(conv)"
         @select="selectConversation(conv)"
         @toggle-expand="toggleExpand(conv.conversation_id)"
         @delete="deleteConversation(conv.conversation_id)"
@@ -66,6 +66,10 @@ async function load() {
 async function selectConversation(conv: ConversationItem) {
   if (convStore.conversationId === conv.conversation_id) return
   convStore.startConversation(conv.conversation_id)
+  // Switch the token meter to this conversation's figures — the list item
+  // already carries them and the previous conversation's runtime would
+  // otherwise keep showing stale usage.
+  convStore.setTokens(conv.tokens_used, conv.token_budget, conv.conversation_id)
   try {
     const [msgs, tasks] = await Promise.all([
       conversationsApi.getMessages(conv.conversation_id),
@@ -88,17 +92,29 @@ async function toggleExpand(id: string) {
     return
   }
   expandedIds.add(id)
-  if (!taskCache.has(id)) {
-    try {
-      const tasks = await conversationsApi.getTasks(id)
-      taskCache.set(id, mapDbTasks(tasks))
-      // Limit cache size
-      if (taskCache.size > 50) {
-        const firstKey = taskCache.keys().next().value
-        if (firstKey) taskCache.delete(firstKey)
-      }
-    } catch { /* ignore */ }
+  await ensureTasks(id)
+}
+
+/** 懒加载会话任务到 taskCache；force 时无视已有缓存重新拉取。 */
+async function ensureTasks(id: string, opts: { force?: boolean } = {}) {
+  if (taskCache.has(id) && !opts.force) return
+  try {
+    const tasks = await conversationsApi.getTasks(id)
+    taskCache.set(id, mapDbTasks(tasks))
+    // Limit cache size
+    if (taskCache.size > 50) {
+      const firstKey = taskCache.keys().next().value
+      if (firstKey) taskCache.delete(firstKey)
+    }
+  } catch { /* ignore */ }
+}
+
+/** 活动会话流式期间用 store 实时任务（WS 已更新状态），其余用 DB 快照缓存。 */
+function tasksFor(conv: ConversationItem): AgentTask[] {
+  if (conv.conversation_id === convStore.conversationId && convStore.tasks.length > 0) {
+    return convStore.tasks
   }
+  return taskCache.get(conv.conversation_id) ?? []
 }
 
 async function deleteConversation(id: string) {
@@ -106,6 +122,8 @@ async function deleteConversation(id: string) {
   try {
     await conversationsApi.delete(id)
     conversations.value = conversations.value.filter((c) => c.conversation_id !== id)
+    expandedIds.delete(id)
+    taskCache.delete(id)
     // Tear down the client-side session for the deleted conversation: close
     // its WS connection (background connections stay open on switch — a
     // deleted conversation must not keep one alive) and drop its runtime
@@ -128,6 +146,32 @@ const streamingKeyCount = computed(() => Object.keys(convStore.streamingIds).len
 watch(streamingKeyCount, (n, old) => {
   if (n > old) load()
 })
+
+// 当前会话默认展开并预取任务缓存；活动会话切换时展开新的那个。
+watch(
+  () => convStore.conversationId,
+  (id) => {
+    if (!id) return
+    expandedIds.add(id)
+    ensureTasks(id)
+  },
+  { immediate: true },
+)
+
+// 任意会话一轮流式结束后（不限于活动会话——后台会话的 turn 结束时
+// store 运行时任务被清空，回落到 DB 快照），强制重拉该会话的任务缓存；
+// 否则展开区永远显示上一次展开/上次轮询时的陈旧进度。streamingIds 的
+// 停止是 delete 键（见 _updateStreamingFlag），Object.keys 每次返回新
+// 数组引用，watch 无需 deep 也能拿到前后两组键做差集。
+watch(
+  () => Object.keys(convStore.streamingIds),
+  (now, prev) => {
+    const ended = prev?.filter((cid) => !now.includes(cid)) ?? []
+    for (const cid of ended) {
+      ensureTasks(cid, { force: true })
+    }
+  },
+)
 
 onMounted(() => {
   pollTimer = setInterval(load, 5_000)

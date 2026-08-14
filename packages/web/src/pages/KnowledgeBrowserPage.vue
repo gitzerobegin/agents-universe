@@ -40,7 +40,7 @@
         <div v-if="loading" class="knowledge-content-loading">加载中…</div>
         <template v-else-if="currentFile">
           <template v-if="!editing">
-            <div class="knowledge-content-body markdown-body" v-html="htmlContent" />
+            <div class="knowledge-content-body markdown-body" v-html="htmlContent" @click="handleKnowledgeLink" />
             <MermaidBlock
               v-for="(code, i) in mermaidBlocks"
               :key="i"
@@ -163,6 +163,23 @@ watch(selectedSlug, async (slug) => {
 function startEdit() {
   editContent.value = currentFile.value?.content ?? ''
   editing.value = true
+}
+
+function handleKnowledgeLink(e: MouseEvent) {
+  // [[slug]] cross-references render as <a class="knowledge-link"
+  // data-slug="..."> — without a handler the default anchor action jumps
+  // the page to the top. Navigate to the referenced file instead (same
+  // delegation as KnowledgeFileViewer).
+  const target = e.target as HTMLElement
+  if (target.tagName === 'A' && target.classList.contains('knowledge-link')) {
+    e.preventDefault()
+    const slug = target.getAttribute('data-slug')
+    if (slug) {
+      selectedSlug.value = slug
+      editing.value = false
+      editContent.value = ''
+    }
+  }
 }
 
 function cancelEdit() {

@@ -687,3 +687,28 @@ async def test_sync_branch_merges_new_main_commit(tmp_path):
     assert "origin/main" in result.get("merged", [])
     # main_update.txt should now be present in checkout
     assert (checkout / "main_update.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_push_rejects_invalid_target_repository(tmp_path):
+    """target_repository must be owner/name — anything else would point the
+    project token's credentials at an arbitrary repo on the host (the same
+    shape check clone enforces). No push may run."""
+    bare = _make_bare_remote(tmp_path)
+    _clone_from(bare, tmp_path / "ws" / "repos" / "repo")
+
+    workspace = tmp_path / "ws"
+    tool = GitRepoTool()
+    ctx = _make_context(str(workspace))
+
+    for bad in ("org/repo with space", "user@host/repo", "/abs/path", "org//repo", "org/repo/"):
+        result = await tool.execute(
+            {
+                "operation": "push",
+                "repository_path": "repos/repo",
+                "branch": "feature/INV-1",
+                "target_repository": bad,
+            },
+            ctx,
+        )
+        assert "error" in result and "Invalid target_repository" in result["error"], bad

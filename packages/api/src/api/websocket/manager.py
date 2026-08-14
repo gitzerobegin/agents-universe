@@ -37,6 +37,10 @@ class ConnectionManager:
         self._lock = asyncio.Lock()
         self._claimed_turns: set[str] = set()  # conversations with an in-flight turn claim
         self._turn_guard = asyncio.Lock()
+        # Messages received while a turn is claimed but before the session is
+        # registered (the history-load window) — drained into the session by
+        # _handle_message right after register_session.
+        self._pending_injections: dict[str, list[dict]] = {}
 
     async def claim_turn(self, conversation_id: str) -> bool:
         """Atomically claim a conversation for a new agent turn.
@@ -177,10 +181,48 @@ class ConnectionManager:
         if event:
             event.clear()
 
+    # --- In-flight injection buffering (claim window) ---
+
+    # Upper bound mirrors the session user-input queue (maxsize=20): the claim
+    # window is transient, but an unbounded buffer would let a fast sender
+    # grow process memory without limit (every other input path is capped).
+    _PENDING_INJECTION_LIMIT = 20
+
+    def enqueue_pending_injection(self, conversation_id: str, msg: dict) -> bool:
+        """Buffer a message received while the turn is claimed but its
+        session is not registered yet. Drained into the session by
+        _handle_message after register_session, so the agent consumes it at
+        its first step boundary. Returns False when the buffer is full —
+        the caller rejects the message with input_rejected."""
+        buf = self._pending_injections.setdefault(conversation_id, [])
+        if len(buf) >= self._PENDING_INJECTION_LIMIT:
+            return False
+        buf.append(msg)
+        return True
+
+    def drain_pending_injections(self, conversation_id: str) -> list[dict]:
+        """Return and clear the buffered messages for *conversation_id*."""
+        return self._pending_injections.pop(conversation_id, [])
+
+    def has_pending_injections(self, conversation_id: str) -> bool:
+        return bool(self._pending_injections.get(conversation_id))
+
+    def discard_pending_injections(self, conversation_id: str) -> None:
+        """Drop buffered messages whose turn died before the session was
+        registered. The next turn's drain self-heals (the UI already showed
+        input_queued, and the user can resend — the message never reached
+        the agent or the DB)."""
+        self._pending_injections.pop(conversation_id, None)
+
     # --- Session memory (ephemeral, in-memory only) ---
 
     def get_session_memories(self, conversation_id: str) -> list[dict]:
-        return self._session_memories.get(conversation_id, [])
+        # setdefault (not get): the returned list IS the manager's backing
+        # store — agent-core memory_rw appends to it in place, so a
+        # `get()`-returned orphan list would never persist to the manager
+        # and every recall/GET /memories/session across turns came back
+        # empty.
+        return self._session_memories.setdefault(conversation_id, [])
 
     def add_session_memory(self, conversation_id: str, note: str, timestamp: float) -> None:
         notes = self._session_memories.setdefault(conversation_id, [])

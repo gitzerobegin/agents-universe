@@ -261,9 +261,24 @@ async def compress_conversation(
     # boundary — rows whose content is already in the summary stay in the DB
     # (duplicated context) and the returned counts lie.
     kept_row_indices = set(msg_row[-len(recent_msgs):]) if recent_msgs else set()
+    # recent_msgs can be EMPTY after the split: a trailing assistant row with
+    # >= RECENT_TURNS_KEEP tool_calls and no final text expands to [assistant,
+    # t1..tN], and split_early_recent pops every all-tool recent message back
+    # into early. Without a fallback, boundary then lands on the LAST row's
+    # sequence_num and the DELETE removes the whole history — including the
+    # user's latest turn (a mid-plan Stop leaves exactly this shape). Keep at
+    # least the final row; never let manual compression empty a conversation.
+    if not kept_row_indices:
+        kept_row_indices = {len(rows) - 1}
     kept_count = len(kept_row_indices)
-    first_kept_row = min(kept_row_indices) if kept_row_indices else len(rows)
-    boundary = rows[first_kept_row - 1].sequence_num if first_kept_row > 0 else rows[-1].sequence_num
+    first_kept_row = min(kept_row_indices)
+    boundary = rows[first_kept_row - 1].sequence_num
+
+    # first_kept_row == 0 is unreachable (rows > RECENT_TURNS_KEEP and the
+    # kept suffix holds at most RECENT_TURNS_KEEP expanded messages) — kept
+    # as pure defense against a future constant change.
+    if first_kept_row == 0:
+        raise CompressionError(409, "会话太短，无需压缩。")
 
     early_text = format_early_history(early_msgs)
     if not early_text:
@@ -286,12 +301,23 @@ async def compress_conversation(
         raise CompressionError(502, "压缩失败，请重试。")
 
     # Persist under the conversation row lock (serializes sequence_num
-    # assignment, same pattern as websocket/handlers.py).
-    await db.execute(
-        select(Conversation.conversation_id)
-        .where(Conversation.conversation_id == conversation_id)
-        .with_for_update()
-    )
+    # assignment, same pattern as websocket/handlers.py). The status filter
+    # closes the delete race: a soft-deleted conversation still has its row,
+    # and rewriting history into an invisible, unrecoverable conversation
+    # would be pure data damage.
+    locked_conv = (
+        await db.execute(
+            select(Conversation.conversation_id)
+            .where(
+                Conversation.conversation_id == conversation_id,
+                Conversation.status == "active",
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if locked_conv is None:
+        await db.rollback()
+        raise CompressionError(404, "会话不存在或已删除。")
     await db.execute(
         sa_delete(DbMessage).where(
             DbMessage.conversation_id == conversation_id,

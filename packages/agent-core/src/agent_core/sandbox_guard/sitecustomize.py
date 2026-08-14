@@ -30,10 +30,13 @@ exactly that, so ``python -m pytest`` keeps working even on Windows).
 Residual risks (accepted, defense-in-depth only):
   - Non-Python commands spawned via ``subprocess`` from guarded Python are not
     covered in non-strict mode (strict mode, ``_AGENT_BLOCK_SUBPROCESS=1``,
-    denies the ``subprocess.Popen`` call itself, with a narrow fc-list/fc-cache
-    allowlist for matplotlib's font probing; ``import subprocess`` stays
-    allowed because matplotlib/pandas need it).
-  - ``os.posix_spawn``/``os.spawn*`` and fd-inherited operations are not hooked.
+    denies the ``subprocess.Popen`` call itself — and patches the audit-free
+    ``os.posix_spawn*`` plus rejects the ``os.spawn``/``os.fork`` audit events
+    — with a narrow fc-list/fc-cache allowlist for matplotlib's font probing;
+    ``import subprocess`` stays allowed because matplotlib/pandas need it).
+    ``os.fork``/``os.forkpty`` emit the same ``os.fork`` audit event and are
+    denied with the rest: a forked child would survive the parent's kill
+    (kill only reaches the direct child) and keep running unguarded.
   - ``os.stat``/``os.lstat``/``os.access``/``os.readlink`` emit NO audit events
     in CPython 3.12 (verified on Linux and Windows despite the docs table), so
     pure metadata/existence probing of outside paths is not blocked. File
@@ -104,6 +107,14 @@ if _project_root:
             p = _canon(xdg_cache)
             write.add(p)
             read.add(p)
+        # Playwright browser binaries installed via Docker (PLAYWRIGHT_BROWSERS_PATH
+        # is set as a Docker ENV). Playwright reads these to launch Chromium.
+        pw_browsers = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+        if pw_browsers:
+            try:
+                read.add(_canon(pw_browsers))
+            except OSError:
+                pass
         # This guard's own directory is prepended to PYTHONPATH; the import
         # machinery stats it on every post-hook import, so it must be readable.
         read.add(_canon(os.path.dirname(os.path.abspath(__file__))))
@@ -141,11 +152,35 @@ if _project_root:
     # import is accepted defense-in-depth risk (same tier as subprocess).
     _BLOCKED_IMPORTS = frozenset({"pty"})
     _STRICT = os.environ.get(_BLOCK_SUBPROCESS_ENV) == "1"
+    # Network policy for sandboxed Python (code_executor's SANDBOX_NETWORK
+    # config, see .env.example). Default "all": no interception — the agent
+    # needs full Playwright functionality (downloads, screen recording, ...).
+    # "localhost": only loopback connections (Playwright talks to its browser
+    # subprocess via WebSocket on a loopback port). "none": all sockets
+    # blocked — the old strict behavior that kept a sandboxed script from
+    # reaching Redis/MSSQL/API on the compose network.
+    _NETWORK_MODE = os.environ.get("_AGENT_NETWORK_MODE", "all")
+    _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "0.0.0.0"})
     # NOTE: strict mode deliberately does NOT block `import subprocess`.
     # matplotlib and pandas import it internally (font probing, IO helpers);
     # blocking the import broke both. The guard instead denies the Popen CALL
     # below — the actual escape path — and the tool's text-level regex already
     # blocks user code that names subprocess explicitly.
+
+    if _STRICT:
+        # os.posix_spawn/os.posix_spawnp emit NO audit event (verified in
+        # CPython 3.12) — they would bypass the Popen block below and run an
+        # unguarded child (cat /etc/passwd, any binary). Patch them at
+        # startup so the denial matches the Popen one; the os.spawn* family
+        # is covered by the "os.spawn" audit event in _dispatch.
+        def _deny_posix_spawn(*_args, **_kwargs):
+            raise PermissionError(
+                "[agent-guard] os.posix_spawn is blocked in the strict "
+                "sandbox; use the shell tool for external commands"
+            )
+        for _spawn_name in ("posix_spawn", "posix_spawnp"):
+            if hasattr(os, _spawn_name):
+                setattr(os, _spawn_name, _deny_posix_spawn)
 
     # Reentrancy guard: canonicalizing a path may itself trigger audited
     # syscalls (e.g. realpath's lstat on Linux). Those inner events must not
@@ -258,7 +293,7 @@ if _project_root:
                 _check("read", path, _READ_ROOTS)
             return
 
-        if event in ("os.system", "os.exec"):
+        if event in ("os.system", "os.exec", "os.spawn", "os.fork"):
             raise PermissionError(
                 f"[agent-guard] {event} is blocked in the agent sandbox; "
                 "use the shell tool instead"
@@ -285,18 +320,40 @@ if _project_root:
         if event in (
             "socket.socket", "socket.__new__", "socket.connect", "socket.getaddrinfo",
         ):
-            # No network access, enforced: a sandboxed script that connects to
-            # the deployment's Redis/MSSQL/API could read sessions or other
-            # secrets from inside the compose network. The socket constructor
-            # event is named socket.__new__ on Python 3.12 and was renamed to
-            # socket.socket in 3.13 — both are listed so every supported
-            # interpreter is covered (covers http.client, urllib, requests,
-            # raw ssl); connect/getaddrinfo close the direct-call gaps.
-            # socketpair's own internal socket()/connect calls are exempted
-            # (see _from_socketpair) so asyncio's self-pipe keeps working;
-            # getaddrinfo is never used by socketpair and stays blocked.
+            # Network policy follows _AGENT_NETWORK_MODE ("all" by default):
+            # "all" intercepts nothing; "localhost" allows loopback only
+            # (Playwright's WebSocket to its browser subprocess); "none"
+            # blocks everything, so a sandboxed script cannot read sessions
+            # or secrets from Redis/MSSQL/API on the compose network. The
+            # socket constructor event is named socket.__new__ on Python 3.12
+            # and was renamed to socket.socket in 3.13 - both are listed so
+            # every supported interpreter is covered (covers http.client,
+            # urllib, requests, raw ssl); connect/getaddrinfo close the
+            # direct-call gaps. socketpair's own internal socket()/connect
+            # calls are exempted (see _from_socketpair) so asyncio's self-pipe
+            # keeps working in every mode; getaddrinfo is never used by
+            # socketpair and stays gated by the mode below.
             if event != "socket.getaddrinfo" and _from_socketpair(sys._getframe(2)):
                 return
+            if _NETWORK_MODE == "all":
+                return
+            if _NETWORK_MODE == "localhost":
+                if event in ("socket.socket", "socket.__new__"):
+                    return
+                if event == "socket.connect" and len(args) >= 2:
+                    addr = args[1]
+                    if isinstance(addr, (tuple, list)) and addr:
+                        host = addr[0]
+                        if isinstance(host, str) and host in _LOCALHOST_HOSTS:
+                            return
+                if event == "socket.getaddrinfo" and args:
+                    host = args[0]
+                    if isinstance(host, str) and host in _LOCALHOST_HOSTS:
+                        return
+                raise PermissionError(
+                    "[agent-guard] network access is limited to localhost "
+                    "in this sandbox mode"
+                )
             raise PermissionError(
                 "[agent-guard] network access is blocked in the agent sandbox"
             )

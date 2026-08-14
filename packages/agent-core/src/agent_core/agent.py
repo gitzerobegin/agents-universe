@@ -37,7 +37,7 @@ import frontmatter
 from .knowledge.loader import KnowledgeContextResult
 from .providers.base import LLMProvider, Message, StopReason, ToolDefinition
 from .providers.registry import get_provider
-from .session import ConversationSession
+from .session import ConversationSession, UserInputEntry
 from .skills.registry import SkillRegistry
 from .tools.base import Tool, ToolContext
 from .tools.registry import build_tool_registry
@@ -118,6 +118,10 @@ class Agent:
     - Chat mode: single LLM call + tool loop
     - Task mode: plan_task → execute each task sequentially
     """
+
+    # Bound for awaiting the API handler's persistence ack of an injected
+    # user message. A timeout degrades to success (durability vs. progress).
+    _INJECT_PERSIST_TIMEOUT = 30.0
 
     def __init__(
         self,
@@ -555,6 +559,9 @@ class Agent:
             f"Your workspace root is `{workspace}`. "
             "All filesystem and shell paths are relative to this root. "
             "Key directories: `knowledge/`, `tests/generated/`, `.tmp/media/`, `.tmp/work/`. "
+            "Files you write to the code_executor `OUTPUT_DIR`, or hand over with the "
+            "`deliver_file` tool, appear in the chat as images or downloadable "
+            "attachments for the user. "
             "Never use `../`, absolute paths, or `projects/<slug>/` prefixes to access "
             "files outside this workspace - sibling project directories are invisible to you. "
             "Cross-project access is blocked by the filesystem, shell, and code_executor tools; "
@@ -689,6 +696,79 @@ class Agent:
         """Call when static knowledge changes (write to static file)."""
         self._static_prompt_cache = None
 
+    async def _consume_injected_input(
+        self,
+        session: ConversationSession,
+        messages: list[Message],
+        provider: LLMProvider,
+        message_id: str,
+    ) -> str | None:
+        """Consume every queued user message at a step boundary.
+
+        The current step's partial output is finalized as an "interrupted"
+        snapshot, the user messages are persisted by the API handler
+        (user_message_injected events), and the loop continues with the new
+        instructions appended to the message history. Returns the new message
+        id, or None when nothing was queued (or every message failed
+        validation — the handler already notified the client).
+        """
+        entries: list[UserInputEntry] = []
+        while True:
+            entry = session.dequeue_user_input()
+            if entry is None:
+                break
+            entries.append(entry)
+        if not entries:
+            return None
+
+        # Snapshot the current partial output as an interrupted message
+        # (persisted by forward_events). emitted_end stays False — the turn
+        # continues and must not be double-finalized by the finally block.
+        await session.emit(
+            "stream_end",
+            message_id=message_id,
+            total_tokens=session.tokens_used,
+            stop_reason="interrupted",
+        )
+
+        # Ask the handler to persist the user messages now — event order
+        # guarantees they land after the interrupted snapshot above.
+        for entry in entries:
+            await session.emit(
+                "user_message_injected",
+                message_id=entry.message_id,
+                content=entry.content,
+                attachments=entry.attachments,
+                agent_id=entry.agent_id,
+                config_id=entry.config_id,
+            )
+
+        async def _await_persist(entry: UserInputEntry) -> bool:
+            if entry.persisted is None:
+                return True
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(entry.persisted), timeout=self._INJECT_PERSIST_TIMEOUT
+                )
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                # Timeout only gates durability, not agent progress — degrade
+                # to success so a stuck handler never stalls the loop.
+                return True
+
+        oks = await asyncio.gather(*[_await_persist(e) for e in entries])
+        accepted = [e for e, ok in zip(entries, oks) if ok]
+        for entry in accepted:
+            messages.append(Message(
+                role="user",
+                content=build_user_content(
+                    entry.content, entry.attachment_records or [], provider.supports_vision
+                ),
+            ))
+            entry.consumed = True
+        if not accepted:
+            return None
+        return session.new_message()
+
     async def _run_loop(
         self,
         messages: list[Message],
@@ -712,7 +792,28 @@ class Agent:
         prompt_revision = self._prompt_revision
 
         try:
-            for iteration in range(max_iterations):
+            budget = max_iterations
+            # Safety valve: injections refresh budget but never total_budget,
+            # so a pathological stream of injections cannot loop forever.
+            total_budget = max_iterations * 5
+
+            async def _maybe_inject() -> bool:
+                """Consume queued user input at a step boundary and refresh
+                the iteration budget — an injection is a new user instruction."""
+                nonlocal message_id, budget
+                if session.is_aborted():
+                    return False
+                new_id = await self._consume_injected_input(
+                    session, messages, provider, message_id
+                )
+                if new_id is None:
+                    return False
+                message_id = new_id
+                budget = max_iterations
+                return True
+
+            exhausted = False
+            while True:
                 if session.is_aborted():
                     await session.emit("abort_ack", message_id=message_id)
                     # Persist whatever accumulated so an interrupted run stays
@@ -722,6 +823,23 @@ class Agent:
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="aborted")
                     emitted_end = True
                     break
+
+                if budget <= 0 or total_budget <= 0:
+                    # Budget exhausted. An injection that arrived since the
+                    # last check (e.g. while a tool was executing) refreshes
+                    # the budget; otherwise the loop ends. total_budget is the
+                    # hard safety valve and is never refreshed.
+                    if budget <= 0 and await _maybe_inject():
+                        continue
+                    exhausted = True
+                    break
+
+                budget -= 1
+                total_budget -= 1
+                iteration = max_iterations - budget
+
+                if await _maybe_inject():
+                    continue
 
                 if self._prompt_revision != prompt_revision:
                     messages[0] = Message(role="system", content=self._build_system_prompt())
@@ -800,8 +918,18 @@ class Agent:
                     emitted_end = True
                     break
 
-                # Append assistant message to history
-                tool_calls = list(tool_calls_buffer.values()) if tool_calls_buffer else None
+                # Append assistant message to history. A stream truncated
+                # mid-tool-call (finish_reason="length", pause_turn, dropped
+                # connection) can leave entries whose id/name never arrived —
+                # persisting them would orphan a tool_call without a matching
+                # tool_result and the next provider request 400s on it. Drop
+                # incomplete entries here (MAX_TOKENS/END_TURN then fall
+                # through to the plain-text path below).
+                tool_calls = (
+                    [tc for tc in tool_calls_buffer.values()
+                     if tc.get("id") and tc.get("function", {}).get("name")]
+                    if tool_calls_buffer else None
+                ) or None
                 assistant_msg = Message(role="assistant", content=full_text, tool_calls=tool_calls)
                 messages.append(assistant_msg)
 
@@ -826,6 +954,8 @@ class Agent:
 
                 if stop_reason == StopReason.MAX_TOKENS:
                     if not tool_calls:
+                        if await _maybe_inject():
+                            continue
                         await session.emit("warning", message="Response truncated (max_tokens reached)")
                         await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="max_tokens")
                         emitted_end = True
@@ -834,20 +964,28 @@ class Agent:
                 if stop_reason == StopReason.PAUSE_TURN:
                     pause_count += 1
                     if pause_count > max_pause_continuations:
+                        if await _maybe_inject():
+                            continue
                         await session.emit("warning", message="Too many pause_turn continuations, stopping")
                         await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="pause_turn_exhausted")
                         emitted_end = True
                         break
                     # Continue without tool processing — the model paused mid-generation
                     if not tool_calls:
+                        if await _maybe_inject():
+                            continue
                         continue
 
                 if stop_reason in (StopReason.END_TURN, StopReason.UNKNOWN) and not tool_calls:
+                    if await _maybe_inject():
+                        continue
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used)
                     emitted_end = True
                     break
 
                 if not tool_calls:
+                    if await _maybe_inject():
+                        continue
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used)
                     emitted_end = True
                     break
@@ -868,7 +1006,7 @@ class Agent:
                         continue
                     try:
                         args = json.loads(tc["function"].get("arguments", "{}"))
-                    except json.JSONDecodeError as _e:
+                    except (json.JSONDecodeError, TypeError) as _e:
                         # Keep the assistant tool call serializable for the next
                         # provider request; Anthropic reparses this field.
                         tc["function"]["arguments"] = "{}"
@@ -890,6 +1028,26 @@ class Agent:
                             result = {"error": "Tool execution interrupted"}
                             await session.emit("tool_call_end", tool=tool_name, output=result, call_id=tool_id, status="error")
                             raise
+                        except Exception as e:
+                            # Same degradation as the ordinary-tool path below:
+                            # a malformed plan (tasks not a list, entries without
+                            # id/title) must surface as a tool error the model
+                            # can see and self-correct, not crash the whole turn
+                            # into a generic "Agent execution failed".
+                            _log.warning("plan_task failed (call_id=%s): %s", tool_id, e, exc_info=True)
+                            # _run_task_mode may have died after arming
+                            # _current_task_id / _task_plan — reset them so the
+                            # stale task id is not re-injected into the shared
+                            # tool context next turn (dynamic knowledge would
+                            # bind to a task that never completes and leak) and
+                            # the snapshot below does not render stuck tasks.
+                            self._current_task_id = None
+                            self._tool_ctx.current_task_id = None
+                            for tp in self._task_plan or []:
+                                if tp["status"] in ("pending", "running"):
+                                    tp["status"] = "failed"
+                                    tp["error"] = "plan_task failed"
+                            result = {"error": f"plan_task failed: {str(e)[:500]}"}
                         # Attach the final plan snapshot to the tool output so
                         # finished messages can render the plan in history. The
                         # LLM-facing result below stays lean (no context bloat).
@@ -936,6 +1094,9 @@ class Agent:
                     if result.get("images"):
                         await session.emit("image_output", message_id=message_id, images=result["images"])
 
+                    if result.get("files"):
+                        await session.emit("file_output", message_id=message_id, files=result["files"])
+
                     if tool_name == "knowledge_rw" and self._project_context:
                         op = args.get("operation")
                         if op == "write" and not result.get("error"):
@@ -965,7 +1126,7 @@ class Agent:
                         tool_call_id=tool_id,
                         name=tool_name,
                     ))
-            else:
+            if exhausted:
                 if not emitted_end:
                     await session.emit("warning", message="Reached maximum loop iterations")
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, stop_reason="max_iterations")
@@ -1117,7 +1278,7 @@ class Agent:
                         tp["error"] = "Skipped: dependency failed"
                         break
                 self._mark_prompt_dirty()
-                await session.emit("task_failed", task_id=dep_tid, error="Skipped: dependency failed")
+                await session.emit("task_skipped", task_id=dep_tid, error="Skipped: dependency failed")
                 task_results[dep_tid] = f"[SKIPPED] {task_map[dep_tid]['title']}"
                 await _cascade_skip(dep_tid)
 
@@ -1127,7 +1288,9 @@ class Agent:
                 tid = str(t["id"])
                 if tid in dispatched:
                     continue
-                if session.is_aborted():
+                # An injection (or abort) stops new dispatch; in-flight tasks
+                # finish naturally and the loop below exits.
+                if session.is_aborted() or session.has_pending_user_input():
                     break
                 task_deps = deps.get(tid, set())
                 if not task_deps or task_deps <= completed:
@@ -1148,6 +1311,8 @@ class Agent:
                             tp["status"] = "skipped"
                             tp["error"] = "Aborted"
                             break
+                    self._mark_prompt_dirty()
+                    await session.emit("task_skipped", task_id=task_id, error="Aborted")
                     return
                 try:
                     result = await self._execute_single_task(
@@ -1200,6 +1365,33 @@ class Agent:
         while pending_futures:
             await asyncio.gather(*pending_futures, return_exceptions=True)
 
+        # In-flight injection: the user queued a message while tasks were
+        # running. Stop here (remaining tasks stay pending — the handler's
+        # stale-task sweep skips their ids), keep the plan in the dynamic
+        # prompt, and hand control back to _run_loop, whose step boundary
+        # consumes the queued message. Deferred tasks are NOT marked skipped:
+        # the user may resume them with the new instruction.
+        if session.has_pending_user_input():
+            deferred = [
+                str(t["id"]) for t in tasks
+                if str(t["id"]) not in completed and str(t["id"]) not in failed
+            ]
+            summary = (
+                f"Completed {len(completed)}/{len(tasks)} tasks. "
+                "User interrupted; remaining tasks kept pending."
+            )
+            await session.emit(
+                "agentic_loop_completed",
+                tasks_done=len(completed),
+                tasks_failed=len(failed),
+                summary=summary[:500],
+                interrupted=True,
+                deferred_task_ids=deferred,
+            )
+            self._current_task_id = None
+            self._tool_ctx.current_task_id = None
+            return summary
+
         # Abort: mark any remaining pending tasks as skipped
         if session.is_aborted():
             for t in tasks:
@@ -1212,6 +1404,7 @@ class Agent:
                             tp["error"] = "Aborted"
                             break
                     await session.emit("abort_ack", task_id=tid)
+                    await session.emit("task_skipped", task_id=tid, error="Aborted")
                     task_results.setdefault(tid, f"[ABORTED] {t['title']}")
 
         self._current_task_id = None
@@ -1328,12 +1521,6 @@ class Agent:
         finally:
             await _close_task_db()
 
-        # Success path (no exception raised in the try above): the finally
-        # branch already ran, but the per-task session must also be closed
-        # when the loop finished cleanly — this line is reached for both the
-        # aborted and completed cases below.
-        await _close_task_db()
-
         # An abort that fired mid-loop must not report the in-flight task as
         # completed — _run_task_mode's abort block marks the remaining pending
         # tasks "skipped", so keep the same semantics here. Otherwise this
@@ -1343,7 +1530,7 @@ class Agent:
         # message_id would finalize the frontend stream twice.
         if session.is_aborted():
             error_text = "Aborted"
-            await session.emit("task_failed", task_id=task_id, error=error_text)
+            await session.emit("task_skipped", task_id=task_id, error=error_text)
             for tp in self._task_plan:
                 if tp["id"] == task_id:
                     tp["status"] = "skipped"
@@ -1407,6 +1594,10 @@ class Agent:
         # clobbering).
         task_tool_ctx.current_message_id = message_id
         full_text = ""
+        # Text produced in EARLIER iterations of this task loop — each
+        # iteration resets full_text, but the task summary (task_completed)
+        # must reflect the whole task, not just the final turn.
+        full_text_total: list[str] = []
         # per-loop prompt revision (see _run_loop) — parallel tasks
         # each rebuild their own system prompt on the shared revision bump.
         prompt_revision = self._prompt_revision
@@ -1476,7 +1667,14 @@ class Agent:
                     f"messages={len(messages)}, error_type={type(api_err).__name__}"
                 ) from api_err
 
-            tool_calls = list(tool_calls_buffer.values()) if tool_calls_buffer else None
+            # Same truncation guard as the main loop: a task turn cut off
+            # mid-tool-call must not orphan an incomplete tool_call in
+            # history (next iteration would 400 on the message sequence).
+            tool_calls = (
+                [tc for tc in tool_calls_buffer.values()
+                 if tc.get("id") and tc.get("function", {}).get("name")]
+                if tool_calls_buffer else None
+            ) or None
             messages.append(Message(role="assistant", content=full_text, tool_calls=tool_calls))
 
             # ─── Stop Reason Handling ─────────────────────────────────
@@ -1492,21 +1690,23 @@ class Agent:
             if stop_reason == StopReason.MAX_TOKENS and not tool_calls:
                 await session.emit("warning", message="Task response truncated (max_tokens)")
                 await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
-                return full_text
+                return "".join([*full_text_total, full_text])
 
             if stop_reason == StopReason.PAUSE_TURN:
                 pause_count += 1
                 if pause_count > max_pause_continuations:
                     await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
-                    return full_text
+                    return "".join([*full_text_total, full_text])
                 if not tool_calls:
+                    full_text_total.append(full_text)
                     continue
 
             if not tool_calls:
                 await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
-                return full_text
+                return "".join([*full_text_total, full_text])
 
             # ─── Process Tool Calls ───────────────────────────────────
+            full_text_total.append(full_text)
             pause_count = 0
             progress = self._compute_task_progress(task_id)
 
@@ -1517,7 +1717,7 @@ class Agent:
                     continue
                 try:
                     args = json.loads(tc["function"].get("arguments", "{}"))
-                except json.JSONDecodeError as _e:
+                except (json.JSONDecodeError, TypeError) as _e:
                     # Preserve a valid provider history when the next tool-loop
                     # iteration serializes this assistant message.
                     tc["function"]["arguments"] = "{}"
@@ -1562,6 +1762,9 @@ class Agent:
                 if result.get("images"):
                     await session.emit("image_output", message_id=message_id, images=result["images"])
 
+                if result.get("files"):
+                    await session.emit("file_output", message_id=message_id, files=result["files"])
+
                 if tool_name == "knowledge_rw" and self._project_context:
                     op = args.get("operation")
                     if op == "write":
@@ -1591,4 +1794,4 @@ class Agent:
 
         # Loop exhausted (max_iterations)
         await session.emit("stream_end", message_id=message_id, total_tokens=session.tokens_used, task_id=task_id)
-        return full_text
+        return "".join(full_text_total)

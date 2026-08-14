@@ -281,7 +281,16 @@ async def _load_primary_from_disk(
     def _scan() -> tuple[list[tuple[Path, str, dict, str]], list[tuple[Path, str]]]:
         items = []
         overflow_scans = []
+        # A symlink inside knowledge/ may point outside it (a git clone or a
+        # user's file system can carry one) — resolve() follows links, so the
+        # containment check must run on the RESOLVED path or an external .md
+        # file's full content gets read into the project prompt.
+        base_resolved = knowledge_dir.resolve()
         for md_path in sorted(knowledge_dir.rglob("*.md")):
+            try:
+                md_path.resolve().relative_to(base_resolved)
+            except (OSError, ValueError):
+                continue
             # the dot-check must look at the path RELATIVE to the
             # knowledge dir — md_path.parts is absolute, so any dot-prefixed
             # ancestor of the deployment path (e.g. /srv/.data/projects/...)
@@ -305,7 +314,9 @@ async def _load_primary_from_disk(
                         continue
                     overflow_scans.append((md_path, head))
                     continue
-                content = md_path.read_text("utf-8")
+                # A UTF-8 BOM (Windows editors) would stick to the first
+                # frontmatter key (title) and break metadata parsing.
+                content = md_path.read_text("utf-8").lstrip("\ufeff")
             except (OSError, UnicodeDecodeError):
                 # File may be removed/renamed between rglob and stat (race),
                 # or replaced mid-read — skip it rather than crashing the load.
@@ -440,7 +451,9 @@ async def _try_read_file(
     if stat.st_size > MAX_FILE_SIZE:
         return None
     try:
-        return await asyncio.to_thread(p.read_text, "utf-8")
+        text = await asyncio.to_thread(p.read_text, "utf-8")
+        # Strip UTF-8 BOM so the loaded body matches the indexed hash.
+        return text.lstrip("\ufeff")
     except (OSError, UnicodeDecodeError):
         _log.debug("Cannot read knowledge file %s (slug=%s)", entry.fs_path, entry.slug, exc_info=True)
         return None
@@ -461,6 +474,10 @@ async def _fetch_all_entries(db_session: Any, project_id: str) -> list[Knowledge
             FROM knowledge_metadata
             WHERE (project_id = :pid OR project_id IS NULL)
               AND is_archived = 0
+            -- Project rows must shadow global rows with the same slug: the
+            -- caller folds rows into a dict keyed by slug (later wins), and
+            -- the row order here is otherwise undefined (GUID cluster keys).
+            ORDER BY CASE WHEN project_id IS NULL THEN 0 ELSE 1 END, slug
         """)
         rows = (await db_session.execute(query, {"pid": project_id})).mappings().all()
         entries = []

@@ -467,3 +467,76 @@ async def test_compress_tool_output_row_inside_recent_window(client, db, make_pr
     assert rows[0].content.startswith("[Earlier conversation summary")
     # seq 13 was summarized away — it must not linger as a row next to the summary
     assert not any("message 12 content" in (r.content or "") for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_compress_all_tool_tail_keeps_last_row(client, db, make_project, monkeypatch):
+    """A trailing assistant row with >= RECENT_TURNS_KEEP tool_calls and no
+    final text expands to all-tool messages that split_early_recent pops
+    EVERYTHING back into early — recent_msgs becomes empty. The old boundary
+    then fell on the last row's sequence_num and the DELETE removed the whole
+    history (the user's latest turn, e.g. a mid-plan Stop, vanished forever).
+    The fallback must retain at least the final row."""
+    from agent_core.compressor import RECENT_TURNS_KEEP
+
+    project = await make_project()
+    conv = Conversation(
+        project_id=project.project_id,
+        user_id="test-user",
+        token_budget=128000,
+    )
+    db.add(conv)
+    await db.commit()
+    await db.refresh(conv)
+
+    import api.services.compression as compression_service
+
+    async def _stub_resolve(db_, user_id):
+        return StubProvider()
+
+    monkeypatch.setattr(compression_service, "_resolve_provider", _stub_resolve)
+
+    cid = str(conv.conversation_id)
+    for i in range(17):  # seq 1-17: user/assistant alternation
+        db.add(DbMessage(
+            conversation_id=cid,
+            role="user" if i % 2 == 0 else "assistant",
+            content=f"message {i} content " * 20,
+            sequence_num=i + 1,
+        ))
+    # seq 18: assistant with RECENT_TURNS_KEEP tool_calls and NO final text —
+    # the mid-plan-Stop shape. Expands to 1 + N messages, all tool messages
+    # land in the last RECENT_TURNS_KEEP and get popped back to early.
+    db.add(DbMessage(
+        conversation_id=cid,
+        role="assistant",
+        content="",
+        tool_calls=json.dumps([{
+            "id": f"call_{i}",
+            "type": "function",
+            "function": {"name": "run_task", "arguments": "{}"},
+            "output": {"content": f"task {i} output"},
+        } for i in range(RECENT_TURNS_KEEP)]),
+        sequence_num=18,
+    ))
+    await db.commit()
+
+    resp = await client.post(f"/api/conversations/{cid}/compress")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    # 17 deleted, the final row survives
+    assert data["deleted_count"] == 17
+    assert data["kept_count"] == 1
+
+    from sqlalchemy import select
+
+    result = await db.execute(
+        select(DbMessage)
+        .where(DbMessage.conversation_id == cid)
+        .order_by(DbMessage.sequence_num)
+    )
+    rows = result.scalars().all()
+    assert len(rows) == 3  # summary pair + the retained final row
+    assert rows[0].content.startswith("[Earlier conversation summary")
+    assert rows[2].content == ""
+    assert rows[2].tool_calls is not None

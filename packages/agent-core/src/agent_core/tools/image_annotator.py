@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -251,8 +252,14 @@ class ImageAnnotatorTool(Tool):
         output_path = params.get("output_path")
         if not output_path:
             media_dir.mkdir(parents=True, exist_ok=True)
-            output_path = str(media_dir / f"{Path(image_path).stem}-annotated.png")
-            url = f"/api/media/{context.project_id}/{context.conversation_id}/{Path(output_path).name}"
+            # Server-generated name: the source stem (often Chinese or
+            # space-containing) violates the media URL whitelist and would
+            # render a 404 broken image. Mirror code_executor: uuid + clean
+            # suffix, source name rides in the record. The output is always
+            # saved as PNG, so the extension is fixed too.
+            fname = f"annotated_{uuid.uuid4().hex[:8]}.png"
+            output_path = str(media_dir / fname)
+            url = f"/api/media/{context.project_id}/{context.conversation_id}/{fname}"
         else:
             out = Path(output_path)
             if not out.is_absolute():

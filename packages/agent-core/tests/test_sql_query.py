@@ -30,13 +30,23 @@ def test_strip_comments_removes_real_comments():
     assert _strip_comments("-- lead\nSELECT 2") == " \nSELECT 2"
 
 
-def test_validate_keyword_inside_literal_rejected_conservatively():
-    # The keyword check scans the stripped text INCLUDING literals — a keyword
-    # inside '...' is a safe false positive (clear error, never corruption),
-    # and the literal itself must arrive intact.
+def test_validate_keyword_inside_literal_allowed():
+    # The keyword check runs against the literal-masked text — a keyword
+    # inside '...' is data, not a statement, and a legit read
+    # (`SELECT 'DROP TABLE' AS note`) must not be rejected. The literal
+    # itself still arrives intact (stripping never touches it).
     err, stripped = _validate_readonly_select("SELECT 'DROP TABLE x' AS note")
-    assert err == "Forbidden keyword in read-only query: DROP"
+    assert err is None
     assert stripped == "SELECT 'DROP TABLE x' AS note"
+
+
+def test_validate_keyword_outside_literal_still_rejected():
+    err, _ = _validate_readonly_select("SELECT 1 INTO #tmp")
+    assert err == "Forbidden keyword in read-only query: INTO"
+    err, _ = _validate_readonly_select("SELECT 'x' FROM t WHERE n='sp_help'")
+    assert err is None
+    err, _ = _validate_readonly_select("SELECT 'x' FROM sp_help")
+    assert err and "Forbidden keyword" in err
 
 
 def test_validate_keyword_only_in_comment_removed_by_strip():

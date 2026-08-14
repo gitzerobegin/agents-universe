@@ -245,6 +245,17 @@ def _step_to_action(step: str) -> str:
         return f"await page.getByRole('textbox').fill('test-value'); // {_escape_ts(step)}"
     if "wait" in s:
         return f"await page.waitForTimeout(2000); // {_escape_ts(step)}"
+    if "download" in s:
+        target = step.split("download", 1)[-1].strip().strip('"').strip("'").strip(".")
+        if target:
+            return (
+                f"const [download] = await Promise.all([\n"
+                f"      page.waitForDownload(),\n"
+                f"      page.getByRole('link', {{ name: /{_escape_ts_regex(target)}/i }}).click(),\n"
+                f"    ]);\n"
+                f"    await download.saveAs('test-results/{_escape_ts(step.split()[0])}-download' + download.suggested_filename());"
+            )
+        return f"// TODO: Download - use page.waitForDownload() before clicking the download trigger. // {_escape_ts(step)}"
     if "select" in s:
         return f"await page.getByRole('combobox').selectOption({{ index: 0 }}); // {_escape_ts(step)}"
     return f"await page.waitForTimeout(1000); // TODO: {_escape_ts(step)}"
@@ -295,6 +306,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
     trace: 'retain-on-failure',
+    acceptDownloads: true,
   },
   projects: [
     {

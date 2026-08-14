@@ -435,8 +435,17 @@ class ApiRequestTool(Tool):
         secret_ref: str | None = params.get("secret_ref")
         response_mode: str = params.get("response_mode", "json")
         response_json_path: str | None = params.get("response_json_path")
-        max_response_chars: int = min(max(params.get("max_response_chars", 20000), 1000), 100000)
-        timeout_seconds: int = min(max(params.get("timeout_seconds", 30), 1), 120)
+        # LLM 常把数字参数传成字符串（"30000"）——str/int 混比会抛 TypeError。
+        try:
+            max_response_chars = int(params.get("max_response_chars", 20000))
+        except (TypeError, ValueError):
+            max_response_chars = 20000
+        max_response_chars = min(max(max_response_chars, 1000), 100000)
+        try:
+            timeout_seconds = int(params.get("timeout_seconds", 30))
+        except (TypeError, ValueError):
+            timeout_seconds = 30
+        timeout_seconds = min(max(timeout_seconds, 1), 120)
         require_confirmation: bool = params.get("require_confirmation", False)
         allowed_hosts: list[str] | None = params.get("allowed_hosts")
         path_params: dict[str, str] = params.get("path_params") or {}
@@ -518,26 +527,32 @@ class ApiRequestTool(Tool):
         )
         if needs_confirmation:
             session = getattr(context, "session", None)
-            if session:
-                prompt_id = str(uuid.uuid4())
-                try:
-                    confirm_result = await session.request_user_selection(
-                        prompt_id=prompt_id,
-                        field_key=f"api_request_confirm_{prompt_id}",
-                        question=f"Allow {method} {full_url}?",
-                        kind="selection",
-                        options=[
-                            {"label": "Allow", "value": "allow"},
-                            {"label": "Deny", "value": "deny"},
-                        ],
-                        allow_other=False,
-                        task_id=context.current_task_id,
-                        timeout=120.0,
-                    )
-                except RuntimeError:
-                    return {"error": "Confirmation prompt timed out", "cancelled": True}
-                if confirm_result != "allow":
-                    return {"error": "Request denied by user", "cancelled": True}
+            if session is None:
+                # Fail closed like the MCP confirmation gate: a write/prod
+                # request with nobody to ask must not silently proceed.
+                return {
+                    "error": "Confirmation required but no interactive session is available",
+                    "cancelled": True,
+                }
+            prompt_id = str(uuid.uuid4())
+            try:
+                confirm_result = await session.request_user_selection(
+                    prompt_id=prompt_id,
+                    field_key=f"api_request_confirm_{prompt_id}",
+                    question=f"Allow {method} {full_url}?",
+                    kind="selection",
+                    options=[
+                        {"label": "Allow", "value": "allow"},
+                        {"label": "Deny", "value": "deny"},
+                    ],
+                    allow_other=False,
+                    task_id=context.current_task_id,
+                    timeout=120.0,
+                )
+            except RuntimeError:
+                return {"error": "Confirmation prompt timed out", "cancelled": True}
+            if confirm_result != "allow":
+                return {"error": "Request denied by user", "cancelled": True}
 
         # 8. Secret resolution - supports single secret_ref or multi secret_refs
         secrets: dict[str, str] = {}  # placeholder -> plaintext value
@@ -756,8 +771,12 @@ class ApiRequestTool(Tool):
             return result
 
         if response_mode == "headers_only":
+            # Header VALUES can echo secrets too — echo-anything gateways
+            # (httpbin-style debug endpoints, error pages echoing the
+            # authorization header) would otherwise leak them to the LLM,
+            # same as the text/json body scrub below.
             result["headers"] = {
-                k: v
+                k: redact_secrets(v, secrets)
                 for k, v in response_headers.items()
                 if k.lower() not in _SAFE_RESPONSE_HEADER_BLOCKLIST
             }

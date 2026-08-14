@@ -1,6 +1,7 @@
 """Jira tool — full Jira REST API access for the agent."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import os
@@ -116,7 +117,8 @@ class JiraTool(Tool):
             "issue_type": fields.get("issuetype", {}).get("name"),
             "assignee": (fields.get("assignee") or {}).get("displayName"),
             "labels": fields.get("labels", []),
-            "description": fields.get("description", ""),
+            # Cap the description — a giant body must not flood the LLM context.
+            "description": (fields.get("description", "") or "")[:20000],
             "acceptance_criteria": fields.get("customfield_10028", ""),
             "url": f"{client.base_url}/browse/{data.get('key')}",
         }
@@ -164,7 +166,9 @@ class JiraTool(Tool):
         }
 
     async def _op_create_issue(self, params: dict, client: "_JiraClient", ctx: ToolContext) -> dict:
-        project_key = params.get("project_key") or ctx.cfg("JIRA_PROJECT_KEY")
+        # JIRA_PROJECT_KEY is a project name, not a credential — cfg()'s
+        # credential-key guard (final segment "KEY") would never return it.
+        project_key = params.get("project_key") or ctx.integration_settings.get("JIRA_PROJECT_KEY")
         summary = params.get("summary", "")
         if not summary:
             return {"error": "summary is required"}
@@ -185,7 +189,9 @@ class JiraTool(Tool):
         summary = params.get("summary", "")
         if not target or not summary:
             return {"error": "target_issue_key and summary are required"}
-        project_key = params.get("project_key") or ctx.cfg("JIRA_PROJECT_KEY")
+        project_key = params.get("project_key") or ctx.integration_settings.get("JIRA_PROJECT_KEY")
+        if not project_key:
+            return {"error": "project_key is required"}
         issue_type = ctx.cfg("JIRA_TEST_ISSUE_TYPE", "Test")
         link_type = params.get("link_type") or ctx.cfg("JIRA_TEST_LINK_TYPE", "Tests")
 
@@ -302,6 +308,8 @@ class JiraTool(Tool):
 class _JiraClient:
     """Lightweight Jira client using shared httpx client."""
 
+    _MAX_RESPONSE = 2_000_000  # bytes — reads cap out far below confluence's
+
     def __init__(self, api_token: str, email: str, base_url: str,
                  jira_path: str, auth_type: str, http: httpx.AsyncClient):
         base = base_url.rstrip("/")
@@ -321,20 +329,42 @@ class _JiraClient:
             auth = f"Basic {cred}"
         return {"Authorization": auth, "Content-Type": "application/json", "Accept": "application/json"}
 
+    async def _get_capped(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        json_body: dict | None = None,
+    ) -> dict:
+        """Read a Jira response with a hard byte cap — a huge issue (giant
+        description, long comments) must not be buffered whole and stuffed
+        into the LLM context / persisted history."""
+        async with self._http.stream(
+            method, url, headers=self._headers, json=json_body
+        ) as resp:
+            resp.raise_for_status()
+            total = 0
+            chunks: list[bytes] = []
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > self._MAX_RESPONSE:
+                    raise ValueError(
+                        f"Jira response too large (>{self._MAX_RESPONSE} bytes)"
+                    )
+                chunks.append(chunk)
+        import json
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+
     async def get_issue(self, key: str) -> dict:
-        resp = await self._http.get(f"{self.base_url}/rest/api/2/issue/{key}", headers=self._headers)
-        resp.raise_for_status()
-        return resp.json()
+        return await self._get_capped(f"{self.base_url}/rest/api/2/issue/{key}")
 
     async def get_comments(self, key: str) -> list[dict]:
-        resp = await self._http.get(f"{self.base_url}/rest/api/2/issue/{key}/comment", headers=self._headers)
-        resp.raise_for_status()
-        return resp.json().get("comments", [])
+        return (await self._get_capped(
+            f"{self.base_url}/rest/api/2/issue/{key}/comment")).get("comments", [])
 
     async def get_transitions(self, key: str) -> list[dict]:
-        resp = await self._http.get(f"{self.base_url}/rest/api/2/issue/{key}/transitions", headers=self._headers)
-        resp.raise_for_status()
-        return resp.json().get("transitions", [])
+        return (await self._get_capped(
+            f"{self.base_url}/rest/api/2/issue/{key}/transitions")).get("transitions", [])
 
     async def create_issue(self, project_key: str, summary: str, description: str = "",
                            issue_type: str = "Task", labels: list[str] | None = None) -> dict:
@@ -380,21 +410,24 @@ class _JiraClient:
         headers.pop("Content-Type")
         headers["X-Atlassian-Token"] = "no-check"
         path = Path(file_path)
-        with open(file_path, "rb") as f:
-            resp = await self._http.post(
-                f"{self.base_url}/rest/api/2/issue/{key}/attachments",
-                headers=headers,
-                files={"file": (path.name, f, "application/octet-stream")},
-            )
+        # Read into memory on a worker thread: httpx's multipart stream
+        # calls file.read() synchronously inside the event loop, so a big
+        # attachment would block every concurrent task.
+        data = await asyncio.to_thread(path.read_bytes)
+        resp = await self._http.post(
+            f"{self.base_url}/rest/api/2/issue/{key}/attachments",
+            headers=headers,
+            files={"file": (path.name, data, "application/octet-stream")},
+        )
         resp.raise_for_status()
         return resp.json()
 
     async def search(self, jql: str, max_results: int = 50) -> list[dict]:
-        resp = await self._http.post(
-            f"{self.base_url}/rest/api/2/search", headers=self._headers,
-            json={"jql": jql, "maxResults": max_results})
-        resp.raise_for_status()
-        return resp.json().get("issues", [])
+        return (await self._get_capped(
+            f"{self.base_url}/rest/api/2/search",
+            method="POST",
+            json_body={"jql": jql, "maxResults": max_results},
+        )).get("issues", [])
 
     async def create_test_cycle(self, name: str, project_id: int, version_id: int,
                                 description: str = "") -> dict:

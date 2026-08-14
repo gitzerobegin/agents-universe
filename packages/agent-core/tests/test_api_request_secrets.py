@@ -11,13 +11,13 @@ from agent_core.tools.base import ToolContext
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, payload=None, text=""):
+    def __init__(self, status_code=200, payload=None, text="", headers=None):
         self.status_code = status_code
         self._payload = payload
         # Streaming reads consume self.text — default it from the payload so
         # fake responses without explicit text still carry a body.
         self.text = text if text else (json.dumps(payload) if payload is not None else "")
-        self.headers = {"content-type": "application/json"}
+        self.headers = headers or {"content-type": "application/json"}
         self.encoding = "utf-8"
 
     def json(self):
@@ -99,6 +99,53 @@ async def test_user_scope_bearer_resolves_token():
     assert result["status"] == 200
     assert _sent_headers(http)["Authorization"] == "Bearer tok-123"
     assert session.calls == []  # no prompt needed when token exists
+
+
+@pytest.mark.asyncio
+async def test_string_numeric_params_coerced_to_int():
+    """LLM 常把数字参数传成字符串（"30000"）——str/int 混比此前直接抛
+    TypeError 让整个调用失败。字符串必须被 int() 后再夹取。"""
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"ok": True}))
+
+    with patch("agent_core.tools._auth.get_token_optional", new=AsyncMock(return_value="tok")):
+        result = await _run(
+            {
+                "integration_key": "svc",
+                "method": "GET",
+                "path": "/health",
+                "base_url": "https://api.example.com",
+                "max_response_chars": "30000",
+                "timeout_seconds": "45",
+            },
+            http,
+            session=FakeSession(),
+        )
+
+    assert result["status"] == 200
+    assert http.stream.call_args.kwargs["timeout"] == 45.0
+
+
+@pytest.mark.asyncio
+async def test_string_numeric_params_fallback_on_garbage():
+    """不可解析的字符串（"abc"）回退默认值，而不是 500 或 TypeError。"""
+    http = _mock_stream_response(AsyncMock(), FakeResponse(200, {"ok": True}))
+
+    with patch("agent_core.tools._auth.get_token_optional", new=AsyncMock(return_value="tok")):
+        result = await _run(
+            {
+                "integration_key": "svc",
+                "method": "GET",
+                "path": "/health",
+                "base_url": "https://api.example.com",
+                "max_response_chars": "abc",
+                "timeout_seconds": None,
+            },
+            http,
+            session=FakeSession(),
+        )
+
+    assert result["status"] == 200
+    assert http.stream.call_args.kwargs["timeout"] == 30.0
 
 
 @pytest.mark.asyncio
@@ -234,6 +281,7 @@ async def test_body_field_auth_injects_json_body():
                 "json_body": {"q": 1},
             },
             http,
+            FakeSession(),  # POST → confirmation gate; auto-allow it
         )
 
     assert result["status"] == 200
@@ -260,3 +308,41 @@ async def test_missing_secret_after_prompt_returns_error():
         )
 
     assert "not available after prompt" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_headers_only_redacts_secret_values():
+    """headers_only responses must scrub resolved secret VALUES like the
+    text/json bodies — an echo-anything gateway would otherwise leak the
+    token via a header (Authorization echoed back, etc.)."""
+    http = _mock_stream_response(
+        AsyncMock(),
+        FakeResponse(
+            200,
+            headers={
+                "content-type": "application/json",
+                "x-echo": "Bearer tok-123",
+                "x-other": "harmless",
+                "set-cookie": "session=abc",
+            },
+        ),
+    )
+
+    with patch("agent_core.tools._auth.get_token_optional", new=AsyncMock(return_value="tok-123")):
+        result = await _run(
+            {
+                "integration_key": "svc",
+                "method": "GET",
+                "path": "/health",
+                "base_url": "https://api.example.com",
+                "auth_type": "bearer",
+                "secret_ref": "svc:token",
+                "secret_scope": "user",
+                "response_mode": "headers_only",
+            },
+            http,
+        )
+
+    assert result["headers"]["x-echo"] == "Bearer [REDACTED:_default]"
+    assert result["headers"]["x-other"] == "harmless"
+    assert "set-cookie" not in result["headers"]

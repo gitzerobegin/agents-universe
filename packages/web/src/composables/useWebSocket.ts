@@ -5,7 +5,7 @@ import { useKnowledgeStore } from '@/stores/knowledge'
 import { useMemoryStore } from '@/stores/memory'
 import { conversationsApi } from '@/api/conversations'
 import { apiBase } from '@/utils/basePath'
-import type { WsStatus, WsMessage, ToolCallRecord, ImageRecord, SelectionPrompt, PersonalMemory, EpisodicMemory } from '@/types'
+import type { WsStatus, WsMessage, ToolCallRecord, ImageRecord, AttachmentRecord, SelectionPrompt, PersonalMemory, EpisodicMemory } from '@/types'
 
 const MAX_RETRIES = 3
 const BACKOFF_MS = [1000, 2000, 4000]
@@ -280,7 +280,21 @@ export function useWebSocket(conversationId: Ref<string | null>) {
       case 'sync':
         conv.applySync(convId, {
           streamingContent: (msg.streaming_text as string) || '',
-          toolCalls: (msg.tool_calls as ToolCallRecord[]) || [],
+          // The server sends snake_case tool-call fields (call_id, task_id,
+          // current_step, next_step). Passed through unmapped, callId would
+          // be undefined on every card: completeToolCall and the
+          // user_selection_required match would never resolve them, and the
+          // end-of-turn snapshot would flag live successful tools as errors.
+          toolCalls: ((msg.tool_calls as Array<Record<string, unknown>> | null | undefined) ?? []).map((tc) => ({
+            callId: tc.call_id as string,
+            tool: (tc.tool as string) ?? '',
+            input: (tc.input ?? {}) as Record<string, unknown>,
+            output: tc.output as Record<string, unknown> | undefined,
+            status: (tc.status as ToolCallRecord['status']) ?? 'running',
+            taskId: tc.task_id as string | undefined,
+            currentStep: tc.current_step as string | undefined,
+            nextStep: tc.next_step as string | undefined,
+          })),
         })
         break
       case 'stream_delta':
@@ -289,20 +303,46 @@ export function useWebSocket(conversationId: Ref<string | null>) {
       case 'stream_end': {
         const messageId = msg.message_id as string | undefined
         const taskId = msg.task_id as string | undefined
+        const interrupted = (msg.stop_reason as string) === 'interrupted'
         if (messageId && messageId === entry.terminalMessageId) {
           entry.terminalMessageId = null
           break
         }
         if (taskId) {
           // Task stream end: route to per-task finalize
-          conv.finalizeStreaming(messageId ?? `task-${Date.now()}`, taskId, convId)
+          conv.finalizeStreaming(messageId ?? `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, taskId, convId)
         } else if (conv.hasStreamingContent(convId)) {
-          conv.finalizeStreaming(messageId ?? `assistant-${Date.now()}`, undefined, convId)
+          // interrupted: snapshot the partial output as an "interrupted"
+          // message (the agent keeps going with the injected instruction).
+          conv.finalizeStreaming(messageId ?? `assistant-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, undefined, convId, { interrupted })
+        } else if (interrupted) {
+          // Empty interrupted snapshot (injection consumed at the first step
+          // boundary — nothing had streamed yet). The agent is still running;
+          // do not stop the streaming flag, no partial content to snapshot.
+          break
         } else {
           conv.stopStreaming(convId)
         }
         break
       }
+      case 'input_queued':
+        // Injection accepted into the queue — backfill the optimistic
+        // message's server id (null in the claim-window buffer path).
+        conv.markInputQueued((msg.message_id as string | null) ?? null, (msg.content as string) ?? '', convId)
+        break
+      case 'user_message_injected':
+        // The message was persisted AND consumed by the agent — replace the
+        // optimistic id and move it after the interrupted snapshot.
+        conv.confirmInjected((msg.message_id as string) ?? '', (msg.content as string) ?? '', convId)
+        break
+      case 'input_rejected':
+      case 'input_not_processed':
+        // Settled without the agent consuming it (validation failure, or the
+        // turn ended first) — attach the server's notice to the message.
+        // Unlike 'error', the streaming state is NOT cleared: the turn may
+        // still be running.
+        conv.rejectInjected((msg.content as string) ?? '', (msg.message as string) ?? 'Message was not processed.', convId)
+        break
       case 'token_update':
         conv.setTokens(msg.used as number, msg.budget as number, convId)
         break
@@ -338,6 +378,9 @@ export function useWebSocket(conversationId: Ref<string | null>) {
         break
       case 'task_failed':
         conv.updateTask(msg.task_id as string, { status: 'failed', error: msg.error as string | undefined }, convId)
+        break
+      case 'task_skipped':
+        conv.updateTask(msg.task_id as string, { status: 'skipped', error: msg.error as string | undefined }, convId)
         break
       case 'tool_call_preparing':
         conv.addToolCall({
@@ -390,12 +433,19 @@ export function useWebSocket(conversationId: Ref<string | null>) {
         conv.setModelInfo((msg.provider ?? msg.tier) as string, msg.model as string, convId)
         break
       case 'image_output': {
-        const images = msg.images as ImageRecord[]
-        conv.addStreamingImages(images, convId)
+        // Guard against a malformed/partial payload — addStreamingImages
+        // would otherwise push undefined into the store's list.
+        const images = Array.isArray(msg.images) ? (msg.images as ImageRecord[]) : []
+        if (images.length > 0) conv.addStreamingImages(images, convId)
         // removed the IndexedDB cache write here — cacheImages
         // downloaded every image to an object store that nothing ever read
         // (display goes straight through /api/media), so it was pure network
         // + storage waste. Delete utils/imageCache.ts too.
+        break
+      }
+      case 'file_output': {
+        const files = Array.isArray(msg.files) ? (msg.files as AttachmentRecord[]) : []
+        if (files.length > 0) conv.addStreamingFiles(files, convId)
         break
       }
       case 'user_selection_required':
@@ -460,9 +510,23 @@ export function useWebSocket(conversationId: Ref<string | null>) {
       case 'budget_exceeded':
         conv.setTokens(msg.used as number, msg.budget as number, convId)
         break
+      case 'abort_ack':
+        // The agent session died (TTL expiry / user stop): the server
+        // cancelled the task loop, so no further task stream events will
+        // arrive — leaving streamingByTask/activeToolCalls alive here would
+        // strand the conversation in a permanent "running" state. Tear down
+        // every in-flight streaming state; prompts awaiting user input can
+        // never be answered either, so drop those dialogs too.
+        conv.clearStreamingState(convId)
+        conv.clearPendingPrompts(convId)
+        break
       case 'error': {
-        const messageId = (msg.stream_message_id as string) ?? `err-${Date.now()}`
+        const messageId = (msg.stream_message_id as string) ?? `err-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
         entry.terminalMessageId = messageId
+        // A server-side error settles the turn: injections still pending were
+        // never consumed — surface the failure on each optimistic message
+        // instead of leaving the entry stuck in pendingInjected forever.
+        conv.rejectAllPendingInjected('服务器错误，消息未处理', convId)
         conv.clearStreamingState(convId)
         conv.addMessage({
           id: messageId,
