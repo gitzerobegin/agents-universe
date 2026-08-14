@@ -27,14 +27,25 @@
       <!-- Streaming -->
       <div v-if="convStore.isStreaming || convStore.isThinking" class="message message-assistant streaming">
         <StreamingStatus :hide-step-info="convStore.tasks.length > 0" />
+        <!-- Tool calls leading up to the plan (incl. plan_task) -->
+        <div v-if="callsBeforePlan.length" class="streaming-tool-calls">
+          <ToolCallCard
+            v-for="tc in callsBeforePlan"
+            :key="tc.callId"
+            :call="tc"
+            :default-expanded="true"
+          />
+        </div>
+        <!-- Task plan — rendered right after the plan_task call that created it -->
         <TaskPlanCard
           v-if="convStore.tasks.length > 0"
           :tasks="convStore.tasks"
           :tool-calls="convStore.activeToolCalls"
         />
-        <div v-if="untaskedToolCalls.length" class="streaming-tool-calls">
+        <!-- Tool calls after the plan -->
+        <div v-if="callsAfterPlan.length" class="streaming-tool-calls">
           <ToolCallCard
-            v-for="tc in untaskedToolCalls"
+            v-for="tc in callsAfterPlan"
             :key="tc.callId"
             :call="tc"
             :default-expanded="true"
@@ -104,6 +115,25 @@ const projectId = computed(() => projectStore.currentProject?.project_id ?? '')
 const untaskedToolCalls = computed(() =>
   convStore.activeToolCalls.filter((tc) => !tc.taskId),
 )
+
+// Split untasked calls around the first plan_task call so the plan card
+// renders right after the call that created it (chronological order). Before
+// the plan exists, callsBeforePlan = all untasked calls, order unchanged.
+const streamingPlanIndex = computed(() =>
+  untaskedToolCalls.value.findIndex((tc) => tc.tool === 'plan_task'),
+)
+
+const callsBeforePlan = computed(() => {
+  const calls = untaskedToolCalls.value
+  const i = streamingPlanIndex.value
+  return i === -1 ? calls : calls.slice(0, i + 1) // includes plan_task itself
+})
+
+const callsAfterPlan = computed(() => {
+  const calls = untaskedToolCalls.value
+  const i = streamingPlanIndex.value
+  return i === -1 ? [] : calls.slice(i + 1)
+})
 
 const runningTaskCount = computed(() =>
   convStore.tasks.filter(t => t.status === 'running').length,

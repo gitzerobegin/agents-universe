@@ -12,16 +12,23 @@
       <span class="message-time">{{ relativeTime(message.timestamp) }}</span>
     </div>
 
-    <!-- Task plan (from plan_task tool call output) -->
+    <!-- Tool calls leading up to the plan (including plan_task itself) -->
+    <ToolCallCard
+      v-for="tc in callsBeforePlan"
+      :key="tc.callId"
+      :call="tc"
+    />
+
+    <!-- Task plan — rendered right after the plan_task call that created it -->
     <TaskPlanCard
       v-if="historicTasks.length > 0"
       :tasks="historicTasks"
       :tool-calls="nonPlanToolCalls"
     />
 
-    <!-- Tool calls (excluding plan_task calls which are shown in TaskPlanCard) -->
+    <!-- Tool calls after the plan -->
     <ToolCallCard
-      v-for="tc in nonPlanToolCalls"
+      v-for="tc in callsAfterPlan"
       :key="tc.callId"
       :call="tc"
     />
@@ -130,6 +137,25 @@ let tx = 0
 let ty = 0
 let dragging = false
 let dragStart = { x: 0, y: 0 }
+
+// Split tool calls around the first plan_task call so the plan card renders
+// right after the call that created it (chronological order). Messages without
+// a plan_task call keep callsBeforePlan = all calls, order unchanged.
+const firstPlanIndex = computed(() =>
+  (props.message.toolCalls ?? []).findIndex((tc) => tc.tool === 'plan_task'),
+)
+
+const callsBeforePlan = computed<ToolCallRecord[]>(() => {
+  const calls = props.message.toolCalls ?? []
+  const i = firstPlanIndex.value
+  return i === -1 ? calls : calls.slice(0, i + 1) // includes plan_task itself
+})
+
+const callsAfterPlan = computed<ToolCallRecord[]>(() => {
+  const calls = props.message.toolCalls ?? []
+  const i = firstPlanIndex.value
+  return i === -1 ? [] : calls.slice(i + 1)
+})
 
 const nonPlanToolCalls = computed<ToolCallRecord[]>(() =>
   (props.message.toolCalls ?? []).filter((tc) => tc.tool !== 'plan_task'),
